@@ -1,0 +1,217 @@
+"""[report] 与 [pdf] 插件离线单测。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+from tidaltolabs.agent_core import (
+    AgentRuntimeApp,
+    CoreError,
+    ExitForceContinue,
+    ModeSpec,
+    TurnInput,
+)
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_protocol import AsyncTaskCreatedPayload
+
+from tidaltolabs.agent_plugins import (
+    PdfCapability,
+    PdfRenderClient,
+    PdfRenderRequest,
+    ReportCapability,
+    SingleReportPerTurnGateHook,
+    sanitize_report_markdown,
+)
+
+
+def _sse(chunks: list[dict[str, object]]) -> httpx.Response:
+    lines = [f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks]
+    lines.append("data: [DONE]\n\n")
+    return httpx.Response(200, text="".join(lines), headers={"content-type": "text/event-stream"})
+
+
+async def test_sanitize_report_markdown_echarts_and_mermaid() -> None:
+    """验证 report 围栏净化器同时保留合法图表/结构图并拦截非法 ECharts/Mermaid。"""
+    md = (
+        "# 年度巡检\n\n"
+        "```echarts\n"
+        "version: 1\n"
+        "option:\n"
+        "  title:\n"
+        "    text: 月度趋势\n"
+        "  xAxis:\n"
+        "    type: category\n"
+        "    data: [1月, 2月]\n"
+        "  yAxis:\n"
+        "    type: value\n"
+        "  series:\n"
+        "    - name: 指标\n"
+        "      type: bar\n"
+        "      data: [10, 20]\n"
+        "```\n\n"
+        "```echarts\n"
+        "type: invalid_unknown\n"
+        "```\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "  A[开始] --> B[结束]\n"
+        "```\n\n"
+        "```mermaid\n"
+        "   \n"
+        "```\n"
+    )
+    cleaned, chart_cnt, mermaid_cnt = sanitize_report_markdown(md)
+    assert chart_cnt == 1
+    assert mermaid_cnt == 1
+    assert "月度趋势" in cleaned
+    assert "已拦截不合规 ECharts" in cleaned
+    assert "已拦截不合规 Mermaid" in cleaned
+
+
+async def test_pdf_client_and_capability_end_to_end() -> None:
+    """验证 PdfRenderClient、PdfCapability 与异常处理。"""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/healthz":
+            return httpx.Response(200, json={"ok": True})
+        if req.url.path == "/render":
+            body = json.loads(req.content.decode("utf-8"))
+            if body.get("title") == "FAIL":
+                return httpx.Response(500, text="render boom")
+            return httpx.Response(200, content=b"%PDF-1.4\nMOCK_PDF")
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pdf_client = PdfRenderClient("http://pdf.local", http_client=http)
+    assert await pdf_client.health_check() is True
+
+    raw = await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="月报"))
+    assert raw.startswith(b"%PDF-1.4")
+
+    with pytest.raises(CoreError):
+        await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="FAIL"))
+
+    app = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    app.register_capability(PdfCapability(pdf_client))
+
+    executor = app.get_executor("pdf_export")
+    assert executor is not None
+    steps: list[str] = []
+
+    async def prog(stage: str, pct: int, msg: str) -> None:
+        _ = (pct, msg)
+        steps.append(stage)
+
+    ctx = app.create_context(user_id="u1", username="alice")
+    res = await executor.run("t_pdf", {"markdown": "# 正文", "title": "演示文档"}, ctx, prog)
+    assert res.filename == "演示文档.pdf"
+    assert res.mime_type == "application/pdf"
+    assert res.content.startswith(b"%PDF-1.4")
+    assert "rendering_pdf" in steps
+
+    await pdf_client.aclose()
+
+
+async def test_report_capability_four_stages_fast_route_and_gate() -> None:
+    """验证 ReportCapability 全链路（直连路由、四阶段 LLM/Collector 产出、PDF/MD 输出及防空承诺门控）。"""
+    llm_calls = 0
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        _ = req
+        llm_calls += 1
+        if llm_calls == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "## 大纲\n1. 总览"}}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "# Q4 报告\n\n```echarts\nversion: 1\noption:\n  xAxis:\n    type: category\n"
+                                "    data: [A, B]\n  yAxis:\n    type: value\n  series:\n    - name: S\n"
+                                "      type: line\n      data: [1, 2]\n```\n"
+                            ),
+                        }
+                    }
+                ]
+            },
+        )
+
+    def pdf_handler(req: httpx.Request) -> httpx.Response:
+        _ = req
+        return httpx.Response(200, content=b"%PDF-1.4\nREPORT_PDF")
+
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
+            models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
+        ),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)),
+    )
+    pdf_client = PdfRenderClient(
+        "http://pdf.local",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(pdf_handler)),
+    )
+
+    async def collector(topic: str, payload: dict[str, Any], ctx: object) -> str:
+        _ = (payload, ctx)
+        return f"采集到专题「{topic}」的 3 条权威指标。"
+
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    app.register_capability(ReportCapability(evidence_collector=collector, pdf_client=pdf_client))
+
+    # 1. 快车道路由命中 "生成专项报告" 直接下发 async_task_created
+    frames = [
+        f
+        async for f in app.run_turn(
+            TurnInput(message="请生成专项报告分析Q4核心指标"),
+            user_id="u1",
+            username="alice",
+        )
+    ]
+    assert any(isinstance(f.payload, AsyncTaskCreatedPayload) and f.payload.task_type == "deep_report" for f in frames)
+
+    # 2. 执行 4 阶段报告（Markdown 与 PDF 双格式验证）
+    executor = app.get_executor("deep_report")
+    assert executor is not None
+    stages: list[str] = []
+
+    async def prog(stage: str, pct: int, msg: str) -> None:
+        _ = (pct, msg)
+        stages.append(stage)
+
+    ctx = app.create_context(user_id="u1", username="alice")
+    md_res = await executor.run("r1", {"topic": "营收分析", "title": "Q4分析"}, ctx, prog)
+    assert stages == ["plan", "gather", "draft", "validate_and_export"]
+    assert md_res.filename.endswith(".md")
+    assert md_res.summary_payload["chartCount"] == 1
+
+    pdf_res = await executor.run(
+        "r2",
+        {"topic": "营收分析", "title": "Q4分析", "output_format": "pdf"},
+        ctx,
+        prog,
+    )
+    assert pdf_res.mime_type == "application/pdf" and pdf_res.content.startswith(b"%PDF-1.4")
+
+    # 3. 验证 SingleReportPerTurnGateHook 拦截空口承诺未调用工具的退出草稿
+    gate = SingleReportPerTurnGateHook()
+    mode = app.get_mode("default")
+    fresh_ctx = app.create_context(user_id="u1", username="alice")
+    verdict = await gate.check_exit("好的，报告已加入后台生成，请稍候。", mode, fresh_ctx)
+    assert isinstance(verdict, ExitForceContinue)
+
+    await pdf_client.aclose()
+    await app.aclose()
