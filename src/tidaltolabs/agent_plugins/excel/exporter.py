@@ -7,7 +7,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
-from openpyxl import Workbook
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
@@ -66,6 +65,14 @@ class ExcelExportExecutor:
             raise CoreError("EXCEL_EMPTY_COLUMNS", "导出表头列不能为空", status_code=400)
 
         await progress("writing_workbook", 70, "正在以流式写入方式构建 Excel 工作簿")
+        try:
+            from openpyxl import Workbook
+        except ImportError as exc:
+            raise CoreError(
+                "EXCEL_DEPENDENCY_MISSING",
+                "缺少 openpyxl 依赖，请执行 `pip install tidaltolabs-agent-plugins[excel]`。",
+                status_code=500,
+            ) from exc
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title=sheet_name)
         ws.append([sanitize_spreadsheet_cell(c) for c in columns])

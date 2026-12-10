@@ -12,6 +12,7 @@ from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
     ArtifactResult,
+    CoreError,
     ExitAccept,
     ExitForceContinue,
     ExitVerdict,
@@ -27,12 +28,6 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 from tidaltolabs.agent_llm import ChatOptions, LlmMessage
-from tidaltolabs.markdown_echarts import (
-    EChartsFenceError,
-    extract_and_validate_echarts_fences,
-    parse_echarts_fence,
-)
-from tidaltolabs.markdown_mermaid import MermaidDiagramError, normalize_mermaid_code
 
 from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient, PdfRenderRequest
 
@@ -48,6 +43,19 @@ def sanitize_report_markdown(markdown_text: str) -> tuple[str, int, int]:
     """校验并净化报告中的 ECharts 与 Mermaid 围栏，返回 `(净化正文, 合法图表数, 合法结构图数)`。"""
     if not markdown_text:
         return "", 0, 0
+    try:
+        from tidaltolabs.markdown_echarts import (
+            EChartsFenceError,
+            extract_and_validate_echarts_fences,
+            parse_echarts_fence,
+        )
+        from tidaltolabs.markdown_mermaid import MermaidDiagramError, normalize_mermaid_code
+    except ImportError as exc:
+        raise CoreError(
+            "REPORT_DEPENDENCY_MISSING",
+            "缺少报告图表校验依赖，请执行 `pip install tidaltolabs-agent-plugins[report]`。",
+            status_code=500,
+        ) from exc
 
     def _clean_echarts(match: re.Match[str]) -> str:
         raw_yaml = match.group(1)
