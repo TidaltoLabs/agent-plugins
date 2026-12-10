@@ -78,12 +78,6 @@ Homepage = "https://github.com/TidaltoLabs/agent-plugins"
 Repository = "https://github.com/TidaltoLabs/agent-plugins"
 Issues = "https://github.com/TidaltoLabs/agent-plugins/issues"
 
-[tool.uv.sources]
-tidaltolabs-agent-protocol = { git = "https://github.com/TidaltoLabs/agent-protocol.git", subdirectory = "python", branch = "main" }
-tidaltolabs-agent-llm = { git = "https://github.com/TidaltoLabs/agent-llm.git", branch = "main" }
-tidaltolabs-agent-core = { git = "https://github.com/TidaltoLabs/agent-core.git", branch = "main" }
-tidaltolabs-agent-runtime = { git = "https://github.com/TidaltoLabs/agent-runtime.git", branch = "main" }
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/tidaltolabs"]
 
