@@ -1042,7 +1042,7 @@ wheels = [
 [[package]]
 name = "tidaltolabs-agent-core"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-core.git?branch=main#98470772a1b660f617ad8a62fbdce0274c0b82aa" }
+source = { git = "https://github.com/TidaltoLabs/agent-core.git?branch=main#504709d0406dc664b4d51143d63a8dcafdbbf0bf" }
 dependencies = [
     { name = "httpx" },
     { name = "tidaltolabs-agent-llm" },
@@ -1052,7 +1052,7 @@ dependencies = [
 [[package]]
 name = "tidaltolabs-agent-llm"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-llm.git?branch=main#568f2d5c481bf653eb23fc2ef8f9bccda93cbcb8" }
+source = { git = "https://github.com/TidaltoLabs/agent-llm.git?branch=main#e526965a458059bac852a50dd405ab7c7c8b353f" }
 dependencies = [
     { name = "httpx" },
     { name = "pyyaml" },
@@ -1131,7 +1131,7 @@ provides-extras = ["report", "excel", "pdf", "scheduler", "eval", "all", "dev"]
 [[package]]
 name = "tidaltolabs-agent-protocol"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-protocol.git?subdirectory=python&branch=main#8505aef0e2f177b650803e5bf19ef1a40118b3a4" }
+source = { git = "https://github.com/TidaltoLabs/agent-protocol.git?subdirectory=python&branch=main#eca2ada1bd676b365b686b446c8e6acab5cf3a9d" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -1139,7 +1139,7 @@ dependencies = [
 [[package]]
 name = "tidaltolabs-agent-runtime"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-runtime.git?branch=main#3c110d389b5c2c8656ffcf7d48dcff20ce0ef447" }
+source = { git = "https://github.com/TidaltoLabs/agent-runtime.git?branch=main#9f9043eed1a31ecc812ff20e1ed3957d36afa181" }
 dependencies = [
     { name = "tidaltolabs-agent-core" },
     { name = "tidaltolabs-agent-protocol" },

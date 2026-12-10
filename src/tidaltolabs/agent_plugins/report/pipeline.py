@@ -22,6 +22,7 @@ from tidaltolabs.agent_core import (
     ToolCallRequest,
     ToolResult,
     ToolRiskLevel,
+    ToolSpec,
     TurnInput,
     local_tool,
 )
@@ -211,8 +212,11 @@ class SingleReportPerTurnGateHook:
         self,
         call: ToolCallRequest,
         result: ToolResult,
+        spec: ToolSpec,
+        mode: ModeSpec,
         ctx: AgentContext,
     ) -> AfterToolOutcome:
+        _ = (spec, mode)
         if call.name == "delegate_deep_report" and result.ok:
             ctx.extras[_REPORT_DISPATCHED_KEY] = True
         return AfterToolOutcome(observation_text=result.text)

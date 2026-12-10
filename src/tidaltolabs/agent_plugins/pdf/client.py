@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -169,12 +170,15 @@ class PdfCapability:
         )
         async def delegate_pdf_export(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
             _ = ctx
+            task_uid = f"pdf_{uuid.uuid4().hex[:10]}"
+            doc_title = str(args.get("title") or "导出文档")
             return ToolResult(
                 ok=True,
                 text="已登记 PDF 排版导出任务。",
                 data={
+                    "taskUid": task_uid,
                     "task_kind": "pdf_export",
-                    "title": str(args.get("title") or "导出文档"),
+                    "title": doc_title,
                     "markdown": str(args.get("markdown") or ""),
                     "theme": str(args.get("theme") or self._default_theme),
                 },
@@ -182,9 +186,9 @@ class PdfCapability:
                     {
                         "event": "async_task_created",
                         "data": {
-                            "taskUid": f"pdf_{args.get('title', 'doc')}",
+                            "taskUid": task_uid,
                             "taskType": "pdf_export",
-                            "title": str(args.get("title") or "导出 PDF"),
+                            "title": doc_title,
                             "status": "queued",
                             "summaryPayload": dict(args),
                         },
