@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.4.0] - 2026-12-11
+
+### Changed
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=0.4.0`、`tidaltolabs-agent-core>=0.5.0` 与 `tidaltolabs-agent-runtime>=0.4.0`；
+- 全栈装配集成测试新增 `InMemoryAuditStore` 审计落库与 `TurnSnapshot` 持久化快照联合校验，验证与控制平面扩展能力端到端兼容。
+
 ## [0.3.0] - 2026-12-11
 
 ### Changed & Added

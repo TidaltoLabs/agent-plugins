@@ -22,6 +22,7 @@ from tidaltolabs.agent_protocol import (
 from tidaltolabs.agent_runtime import (
     AgentSessionService,
     InMemoryArtifactStore,
+    InMemoryAuditStore,
     InMemoryConversationStore,
     InMemoryRunBroker,
     InMemoryScheduleStore,
@@ -94,7 +95,7 @@ def _build_scripted_llm(script: list[list[dict[str, object]]]) -> LlmRouter:
 
 
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.4.0"
 
     pdf_http = httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -236,12 +237,14 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     convs = InMemoryConversationStore()
     ledger = InMemoryTaskLedgerStore()
     artifacts = InMemoryArtifactStore()
+    audits = InMemoryAuditStore()
     svc = AgentSessionService(
         app=app,
         broker=InMemoryRunBroker(),
         conversations=convs,
         task_ledger=ledger,
         artifacts=artifacts,
+        audits=audits,
     )
 
     # 1. 验证 ReAct 工具委派报告无 TypeError、单轮仅 1 个 async_task_created 且后台交付卡片落地
@@ -303,6 +306,17 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     jobs = await schedule_store.list_due_jobs(now=datetime(2099, 1, 1, tzinfo=timezone.utc))
     assert len(jobs) == 1
     assert jobs[0].name == "每日巡检"
+
+    # 校验 TurnSnapshot 自动写入 assistant 消息且双审计均已入库（含 HITL 暂停轮次）
+    saved_msgs = await convs.get_messages(cid)
+    assistant_msgs = [m for m in saved_msgs if m.role == "assistant"]
+    assert any(isinstance(m.metadata.get("turnSnapshot"), dict) for m in assistant_msgs)
+    turn_audits = await audits.list_turn_audits(user_id="u1")
+    tool_audits = await audits.list_tool_audits(user_id="u1")
+    assert len(turn_audits) >= 3
+    assert any(t.status == "hitl_paused" for t in turn_audits)
+    assert any(t.tool_name == "delegate_deep_report" for t in tool_audits)
+    assert any(t.tool_name == "schedule_create_job" for t in tool_audits)
 
     await svc.shutdown()
     await app.aclose()
