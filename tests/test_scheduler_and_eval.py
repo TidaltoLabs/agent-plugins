@@ -200,3 +200,80 @@ async def test_golden_eval_runner_and_failure_review_report() -> None:
     assert "forbidden_secret" in md
 
     await app.aclose()
+
+
+async def test_v03_remote_sse_eval_runner_and_telemetry_probe() -> None:
+    """验证 RemoteSseEvalRunner 解析 17 类标准 SSE 帧与 DecisionTelemetryProbe 对比统计。"""
+    from tidaltolabs.agent_protocol import build_sse_frame
+
+    from tidaltolabs.agent_plugins import DecisionTelemetryProbe, RemoteSseEvalRunner, TelemetrySummary
+
+    def sse_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        msg = str(body["message"])
+        f1 = build_sse_frame(1, "run_started", {"runId": "r1", "conversationUid": "c1", "mode": "data"}).to_sse()
+        if "熔断" in msg:
+            f2 = build_sse_frame(2, "content_delta", {"delta": "旧草稿"}).to_sse()
+            f3 = build_sse_frame(3, "content_reset", {"reason": "exit_rewrite"}).to_sse()
+            f4 = build_sse_frame(4, "content_delta", {"delta": "已安全降级总结"}).to_sse()
+            f5 = build_sse_frame(
+                5,
+                "done",
+                {
+                    "finishReason": "circuit_breaker",
+                    "reasonDetail": "两次失败",
+                    "usage": {"promptTokens": 50, "cachedTokens": 25},
+                    "telemetry": {"guard_source": "decision_model", "system1_ready": True, "guard_latency_ms": 12},
+                },
+            ).to_sse()
+            raw = f": ping\n\n{f1}{f2}{f3}{f4}{f5}"
+        else:
+            f2 = build_sse_frame(2, "content_delta", {"delta": "指标同比上升 18%"}).to_sse()
+            f3 = build_sse_frame(
+                3,
+                "done",
+                {
+                    "finishReason": "stop",
+                    "usage": {"promptTokens": 50, "cachedTokens": 50},
+                    "telemetry": {"guard_source": "rule_fast_allow", "system1_ready": True, "guard_latency_ms": 2},
+                },
+            ).to_sse()
+            raw = f"{f1}{f2}{f3}"
+        return httpx.Response(200, text=raw, headers={"content-type": "text/event-stream"})
+
+    remote = RemoteSseEvalRunner(
+        "http://eval.local",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(sse_handler)),
+        concurrency=2,
+    )
+    report = await remote.run(
+        [
+            EvalCase(case_id="r_ok", prompt="查指标", expected_substrings=("18%",)),
+            EvalCase(
+                case_id="r_cb",
+                prompt="触发熔断",
+                expected_substrings=("安全降级总结",),
+                forbidden_substrings=("旧草稿",),
+                expected_finish_reason="circuit_breaker",
+            ),
+        ]
+    )
+    assert report.total == 2 and report.passed == 2 and report.cache_hit_pct == 75.0
+
+    summary = DecisionTelemetryProbe.summarize_results(report.results)
+    assert summary.system1_ready_pct == 100.0
+    assert summary.breaker_tripped_count == 1
+    assert summary.avg_guard_latency_ms == 7.0
+    baseline = TelemetrySummary(
+        total_cases=2,
+        system1_ready_pct=50.0,
+        guard_source_counts={"fail_open": 2},
+        avg_guard_latency_ms=10.0,
+        breaker_tripped_count=2,
+        cache_hit_pct=50.0,
+    )
+    diff = summary.compare(baseline)
+    assert diff["system1ReadyPctDelta"] == 50.0
+    assert diff["breakerTrippedDelta"] == -1
+    assert "System 1 就绪率" in summary.to_markdown()
+    await remote.aclose()

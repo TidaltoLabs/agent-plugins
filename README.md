@@ -20,10 +20,10 @@ pip install "tidaltolabs-agent-plugins[all]"
 | Extra / 子模块 | 核心类与挂载机制 | 职责说明 |
 | --- | --- | --- |
 | `report` | `ReportCapability`、`DeepReportExecutor`、`ReportFastRouteHook`、`SingleReportPerTurnGateHook` | 4 阶段深度专项报告流水线、ECharts/Mermaid 围栏保护、快车道直派与单轮防重门禁 |
-| `excel` | `ExcelExportCapability`、`ExcelExportExecutor`、`sanitize_spreadsheet_cell` | 基于 `openpyxl` `write_only` 的流式大表导出、行数阈值分流与公式注入转义防护 |
-| `pdf` | `PdfCapability`、`PdfRenderClient`、`PdfExportExecutor` | 对接 `TidaltoLabs/paging-pdf`（或内网 `report-pdf-service`）执行同源分页 PDF 排版渲染 |
+| `excel` | `ExcelExportCapability`、`ExcelExportExecutor`、`StreamingCoverageProfiler` | 基于 `XlsxWriter` (`constant_memory=True`) 的双 Sheet 流式导出（明细 + 覆盖率与字段画像）与公式注入防护 |
+| `pdf` | `PdfCapability`、`PdfRenderClient`、`PdfExportExecutor` | 底层委托 `tidaltolabs-morphdoc`，对接 `TidaltoLabs/morphdoc-server` 执行同源分页 PDF 排版渲染 |
 | `scheduler` | `SchedulerCapability`、`build_headless_schedule_trigger` | 定时任务管理与 `APPROVAL_REQUIRED` HITL 审批门禁，到期由 `ScheduleRunner` 无头触发执行 |
-| `eval` | `GoldenEvalRunner`、`EvalCase`、`EvalSuiteReport` | 黄金评测用例批量回放、工具链/终态断言、上下文前缀缓存评估与 Markdown 报告生成 |
+| `eval` | `GoldenEvalRunner`、`RemoteSseEvalRunner`、`DecisionTelemetryProbe` | 本地/远端黄金评测用例回放、17 类 SSE 断言、前缀缓存与 System 1 决策遥测画像对比 |
 
 ## 一站式搭积木装配示例
 

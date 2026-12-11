@@ -87,11 +87,28 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
     assert stages == ["querying_data", "writing_workbook"]
 
     wb = load_workbook(io.BytesIO(res.content), read_only=True)
+    assert "数据覆盖率与字段画像" in wb.sheetnames
     ws = wb["Ledger"]
     loaded_rows = list(ws.iter_rows(values_only=True))
     assert len(loaded_rows) == 4  # 1 表头 + 3 数据行
     assert loaded_rows[1][1] == "'=HYPERLINK(\"http://evil\")"
     assert loaded_rows[2][1] == "'+200"
+
+    ws_prof = wb["数据覆盖率与字段画像"]
+    prof_rows = list(ws_prof.iter_rows(values_only=True))
+    assert prof_rows[0][0] == "字段名"
+    assert prof_rows[1][0] == "姓名" and prof_rows[1][3] == 100.0
+    assert res.summary_payload["columnProfiles"][2]["inferredType"] == "number"
+
+    # 验证独立 StreamingCoverageProfiler 空值与混合类型统计
+    from tidaltolabs.agent_plugins import StreamingCoverageProfiler
+
+    profiler = StreamingCoverageProfiler(["部门", "评分"])
+    profiler.observe_row(["研发", 95])
+    profiler.observe_row(["", "N/A"])
+    profs = profiler.finalize()
+    assert profs[0].coverage_pct == 50.0
+    assert profs[1].inferred_type == "mixed"
 
     # 空表头应抛 CoreError
     async def bad_fetcher(payload: dict[str, Any], ctx: AgentContext) -> tuple[list[str], Iterable[Sequence[Any]]]:

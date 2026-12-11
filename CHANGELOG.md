@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.3.0] - 2026-12-11
+
+### Changed & Added
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=0.3.0`、`tidaltolabs-agent-core>=0.4.0` 与 `tidaltolabs-agent-runtime>=0.3.0`；
+- `[pdf]`：`PdfRenderClient` 底层重构为直接委托 `tidaltolabs.morphdoc.MorphdocClient`（可选依赖 `tidaltolabs-morphdoc>=0.1.0`），保持全部公开契约与 `PDF_*` 错误码向后兼容；
+- `[excel]`：新增 `ColumnCoverageProfile` 与单遍流式画像器 `StreamingCoverageProfiler`，`ExcelExportExecutor` 升级为基于 `XlsxWriter` (`constant_memory=True`) 的双 Sheet（明细 + 数据覆盖率与字段画像）流式导出；
+- `[eval]`：新增面向远端 SSE 服务端的并发评测器 `RemoteSseEvalRunner` 与 `DecisionTelemetryProbe` / `TelemetrySummary` 遥测对比探针。
+
 ## [0.2.0] - 2026-12-11
 
 ### Changed & Added

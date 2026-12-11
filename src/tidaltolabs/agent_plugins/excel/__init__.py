@@ -1,8 +1,10 @@
 """Excel 导出积木导出入口。"""
 
 from tidaltolabs.agent_plugins.excel.exporter import (
+    ColumnCoverageProfile,
     ExcelExportCapability,
     ExcelExportExecutor,
+    StreamingCoverageProfiler,
     TabularBatchFetcher,
     display_width,
     normalize_excel_cell,
@@ -11,8 +13,10 @@ from tidaltolabs.agent_plugins.excel.exporter import (
 )
 
 __all__ = [
+    "ColumnCoverageProfile",
     "ExcelExportCapability",
     "ExcelExportExecutor",
+    "StreamingCoverageProfiler",
     "TabularBatchFetcher",
     "display_width",
     "normalize_excel_cell",

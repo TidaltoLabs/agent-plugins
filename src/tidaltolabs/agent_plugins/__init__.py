@@ -1,14 +1,19 @@
 """TidaltoLabs Agent Plugins（五大官方可插拔能力积木统一导出入口）。"""
 
 from tidaltolabs.agent_plugins.eval import (
+    DecisionTelemetryProbe,
     EvalCase,
     EvalCaseResult,
     EvalSuiteReport,
     GoldenEvalRunner,
+    RemoteSseEvalRunner,
+    TelemetrySummary,
 )
 from tidaltolabs.agent_plugins.excel import (
+    ColumnCoverageProfile,
     ExcelExportCapability,
     ExcelExportExecutor,
+    StreamingCoverageProfiler,
     TabularBatchFetcher,
     display_width,
     normalize_excel_cell,
@@ -39,11 +44,13 @@ from tidaltolabs.agent_plugins.scheduler import (
     build_headless_schedule_trigger,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
+    "ColumnCoverageProfile",
     "DEFAULT_MARGINS",
+    "DecisionTelemetryProbe",
     "DeepReportExecutor",
     "EvalCase",
     "EvalCaseResult",
@@ -56,6 +63,7 @@ __all__ = [
     "PdfExportExecutor",
     "PdfRenderClient",
     "PdfRenderRequest",
+    "RemoteSseEvalRunner",
     "RenderedPdf",
     "RenderedPreviewHtml",
     "ReportCapability",
@@ -63,7 +71,9 @@ __all__ = [
     "ReportThemeSummary",
     "SchedulerCapability",
     "SingleReportPerTurnGateHook",
+    "StreamingCoverageProfiler",
     "TabularBatchFetcher",
+    "TelemetrySummary",
     "build_headless_schedule_trigger",
     "display_width",
     "normalize_excel_cell",

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from tidaltolabs.agent_core import (
@@ -18,6 +17,9 @@ from tidaltolabs.agent_core import (
     ToolRiskLevel,
     local_tool,
 )
+
+if TYPE_CHECKING:
+    from tidaltolabs.morphdoc import MorphdocClient, MorphdocError, RenderRequest
 
 DEFAULT_MARGINS: dict[str, str] = {
     "top": "16mm",
@@ -160,7 +162,7 @@ def _normalize_themes_payload(
 
 
 class PdfRenderClient:
-    """对接 TidaltoLabs morphdoc-server v0.5.0 HTTP 接口的异步客户端。"""
+    """对接 TidaltoLabs morphdoc-server v0.5.0+ 的异步客户端（底层委托 MorphdocClient）。"""
 
     def __init__(
         self,
@@ -171,122 +173,53 @@ class PdfRenderClient:
         timeout_seconds: float = 60.0,
         max_concurrency: int | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
-        self._api_key = (api_key or "").strip()
-        self._timeout_seconds = float(timeout_seconds)
-        self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=self._timeout_seconds)
-        self._sem: asyncio.Semaphore | None = (
-            asyncio.Semaphore(max(1, int(max_concurrency))) if max_concurrency is not None else None
-        )
-
-    def _headers(self) -> dict[str, str]:
-        if not self._api_key:
-            return {}
-        return {
-            "Authorization": f"Bearer {self._api_key}",
-            "X-API-Key": self._api_key,
-        }
-
-    @staticmethod
-    def _extract_error_message(resp: httpx.Response, default_msg: str) -> str:
         try:
-            data = resp.json()
-            if isinstance(data, Mapping) and data.get("message"):
-                return str(data["message"])
-        except Exception:
-            pass
-        return default_msg
-
-    @classmethod
-    def _map_upstream_error(cls, resp: httpx.Response) -> CoreError:
-        st = int(resp.status_code)
-        if st in (400, 422):
-            return CoreError(
-                "PDF_INVALID_PARAMS",
-                cls._extract_error_message(resp, "报告排版参数非法"),
-                status_code=400,
-            )
-        if st == 413:
-            return CoreError("PDF_PAYLOAD_TOO_LARGE", "报告 Markdown 正文体积过大，无法渲染为分页 PDF", status_code=413)
-        if st == 429:
-            return CoreError("PDF_QUEUE_FULL", "PDF 渲染服务当前排队较满，请稍后再试", status_code=429)
-        if st == 504:
-            return CoreError("PDF_RENDER_TIMEOUT", "报告分页渲染超时，请适当缩减篇幅或稍后重试", status_code=504)
-        return CoreError(
-            "PDF_RENDER_FAILED",
-            cls._extract_error_message(resp, f"PDF 渲染服务返回异常状态 HTTP {st}"),
-            status_code=502,
+            from tidaltolabs.morphdoc import MorphdocClient as _MorphdocClient
+        except ImportError as exc:
+            raise CoreError(
+                "PDF_DEPENDENCY_MISSING",
+                "缺少 tidaltolabs-morphdoc 依赖，请执行 `pip install tidaltolabs-agent-plugins[pdf]`。",
+                status_code=500,
+            ) from exc
+        self._morphdoc: MorphdocClient = _MorphdocClient(
+            base_url,
+            api_key=api_key,
+            http_client=http_client,
+            timeout_seconds=timeout_seconds,
+            max_concurrency=max_concurrency,
         )
 
     @staticmethod
-    def _build_payload(request: PdfRenderRequest) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "markdown": request.markdown,
-            "theme": request.theme,
-            "paperSize": request.paper_size or request.page_size or "A4",
-        }
-        if request.orientation:
-            payload["orientation"] = request.orientation
-        if request.margins is not None:
-            payload["margins"] = {str(k): str(v) for k, v in request.margins.items()}
-        if request.include_cover is not None:
-            payload["includeCover"] = bool(request.include_cover)
-        if request.scale is not None:
-            payload["scale"] = float(request.scale)
-        if request.file_name:
-            payload["fileName"] = request.file_name
-        elif request.title:
-            payload["fileName"] = normalize_pdf_filename(request.title, request.title)
-        if request.export_config is not None:
-            payload["exportConfig"] = dict(request.export_config)
-        if request.echarts_auto_polish is not None:
-            payload["echartsAutoPolish"] = bool(request.echarts_auto_polish)
-        if request.mermaid_auto_fallback is not None:
-            payload["mermaidAutoFallback"] = bool(request.mermaid_auto_fallback)
-        if request.extra_css:
-            payload["extraCss"] = request.extra_css
-        if request.header_text:
-            payload["headerText"] = request.header_text
-        if request.footer_text:
-            payload["footerText"] = request.footer_text
-        return payload
+    def _to_core_error(exc: MorphdocError) -> CoreError:
+        code = exc.error_code.replace("MORPHDOC_", "PDF_")
+        return CoreError(code, exc.message, status_code=exc.status_code)
 
-    async def _post(
-        self,
-        path: str,
-        payload: dict[str, Any],
-        *,
-        timeout_seconds: float | None = None,
-    ) -> httpx.Response:
-        url = f"{self._base_url}{path}"
-        eff_timeout = float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds)
+    @staticmethod
+    def _to_render_request(request: PdfRenderRequest) -> RenderRequest:
+        from tidaltolabs.morphdoc import RenderRequest as _RenderRequest
 
-        async def _send() -> httpx.Response:
-            return await self._client.post(url, json=payload, headers=self._headers(), timeout=eff_timeout)
-
-        try:
-            if self._sem is not None:
-                async with self._sem:
-                    resp = await _send()
-            else:
-                resp = await _send()
-        except httpx.TimeoutException as exc:
-            raise CoreError("PDF_RENDER_TIMEOUT", f"调用 PDF 渲染服务超时: {exc}", status_code=504) from exc
-        except httpx.HTTPError as exc:
-            raise CoreError("PDF_SERVICE_UNAVAILABLE", f"连接 PDF 渲染服务失败: {exc}", status_code=503) from exc
-
-        if resp.status_code >= 400:
-            raise self._map_upstream_error(resp)
-        return resp
+        return _RenderRequest(
+            markdown=request.markdown,
+            title=request.title,
+            theme=request.theme,
+            page_size=request.page_size,
+            header_text=request.header_text,
+            footer_text=request.footer_text,
+            paper_size=request.paper_size,
+            orientation=request.orientation,
+            margins=request.margins,
+            include_cover=request.include_cover,
+            scale=request.scale,
+            file_name=request.file_name,
+            export_config=request.export_config,
+            echarts_auto_polish=request.echarts_auto_polish,
+            mermaid_auto_fallback=request.mermaid_auto_fallback,
+            extra_css=request.extra_css,
+        )
 
     async def health_check(self) -> bool:
         """检查分页 PDF 渲染服务是否健康就绪（GET /health/ready）。"""
-        try:
-            resp = await self._client.get(f"{self._base_url}/health/ready", headers=self._headers(), timeout=5.0)
-            return resp.status_code == 200
-        except httpx.HTTPError:
-            return False
+        return bool(await self._morphdoc.health_check())
 
     async def list_themes(
         self,
@@ -296,27 +229,12 @@ class PdfRenderClient:
         timeout_seconds: float = 5.0,
     ) -> list[dict[str, Any]]:
         """获取可用排版主题列表（支持白名单排序过滤、边距归一化与静态兜底）。"""
-        try:
-            resp = await self._client.get(
-                f"{self._base_url}/api/v1/themes",
-                headers=self._headers(),
-                timeout=timeout_seconds,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                raw_themes = data.get("themes") if isinstance(data, Mapping) else None
-                if isinstance(raw_themes, Sequence) and not isinstance(raw_themes, (str, bytes)):
-                    normalized = _normalize_themes_payload(
-                        raw_themes,
-                        allowed_theme_ids=allowed_theme_ids,
-                    )
-                    if normalized:
-                        return normalized
-        except Exception:
-            pass
-        if fallback_themes is not None:
-            return [dict(item) for item in fallback_themes]
-        return []
+        themes: list[dict[str, Any]] = await self._morphdoc.list_themes(
+            allowed_theme_ids=allowed_theme_ids,
+            fallback_themes=fallback_themes,
+            timeout_seconds=timeout_seconds,
+        )
+        return themes
 
     async def render_preview_html(
         self,
@@ -325,37 +243,23 @@ class PdfRenderClient:
         timeout_seconds: float | None = None,
     ) -> RenderedPreviewHtml:
         """调用 morphdoc-server 生成同源独立分页预览 HTML。"""
-        resp = await self._post(
-            "/api/v1/render/preview-html",
-            self._build_payload(request),
-            timeout_seconds=timeout_seconds,
-        )
+        from tidaltolabs.morphdoc import MorphdocError as _MorphdocError
+
         try:
-            data = resp.json()
-        except Exception as exc:
-            raise CoreError("PDF_INVALID_ARTIFACT", "报告分页预览响应格式无效", status_code=502) from exc
-
-        if not isinstance(data, Mapping):
-            raise CoreError("PDF_INVALID_ARTIFACT", "报告分页预览响应格式无效", status_code=502)
-
-        html = str(data.get("html") or "")
-        if not html:
-            raise CoreError("PDF_INVALID_ARTIFACT", "未能生成有效的分页预览 HTML", status_code=502)
-
-        raw_diags = data.get("diagnostics")
-        diags = (
-            tuple(dict(d) for d in raw_diags if isinstance(d, Mapping))
-            if isinstance(raw_diags, Sequence) and not isinstance(raw_diags, (str, bytes))
-            else ()
-        )
+            art = await self._morphdoc.render_preview_html(
+                self._to_render_request(request),
+                timeout_seconds=timeout_seconds,
+            )
+        except _MorphdocError as exc:
+            raise self._to_core_error(exc) from exc
         return RenderedPreviewHtml(
-            html=html,
-            page_count=max(1, _safe_int(data.get("pageCount"), 1)),
-            body_page_count=max(1, _safe_int(data.get("bodyPageCount") or data.get("pageCount"), 1)),
-            theme_id=str(data.get("themeId") or request.theme),
-            render_ms=max(0, _safe_int(data.get("renderMs"), 0)),
-            blocked_requests=max(0, _safe_int(data.get("blockedRequests"), 0)),
-            diagnostics=diags,
+            html=art.html,
+            page_count=art.page_count,
+            body_page_count=art.body_page_count,
+            theme_id=art.theme_id,
+            render_ms=art.render_ms,
+            blocked_requests=art.blocked_requests,
+            diagnostics=art.diagnostics,
         )
 
     async def render_pdf_artifact(
@@ -365,23 +269,22 @@ class PdfRenderClient:
         timeout_seconds: float | None = None,
     ) -> RenderedPdf:
         """调用 morphdoc-server 生成可搜索矢量 PDF 并强校验 `%PDF-` 魔数与响应头。"""
-        target_name = normalize_pdf_filename(request.file_name or request.title, request.title)
-        payload = self._build_payload(request)
-        payload["fileName"] = target_name
-        resp = await self._post("/api/v1/render/pdf", payload, timeout_seconds=timeout_seconds)
+        from tidaltolabs.morphdoc import MorphdocError as _MorphdocError
 
-        pdf_bytes = bytes(resp.content)
-        if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
-            raise CoreError("PDF_INVALID_ARTIFACT", "PDF 渲染容器未返回有效 `%PDF-` 文件流", status_code=502)
-
-        hdrs = resp.headers
+        try:
+            art = await self._morphdoc.render_pdf_artifact(
+                self._to_render_request(request),
+                timeout_seconds=timeout_seconds,
+            )
+        except _MorphdocError as exc:
+            raise self._to_core_error(exc) from exc
         return RenderedPdf(
-            pdf_bytes=pdf_bytes,
-            file_name=target_name,
-            page_count=max(1, _safe_int(hdrs.get("x-page-count"), 1)),
-            body_page_count=max(1, _safe_int(hdrs.get("x-body-page-count") or hdrs.get("x-page-count"), 1)),
-            theme_id=str(hdrs.get("x-theme-id") or request.theme),
-            render_ms=max(0, _safe_int(hdrs.get("x-render-ms"), 0)),
+            pdf_bytes=art.pdf_bytes,
+            file_name=art.file_name,
+            page_count=art.page_count,
+            body_page_count=art.body_page_count,
+            theme_id=art.theme_id,
+            render_ms=art.render_ms,
         )
 
     async def render_pdf(self, request: PdfRenderRequest, *, timeout_seconds: float | None = None) -> bytes:
@@ -391,8 +294,7 @@ class PdfRenderClient:
 
     async def aclose(self) -> None:
         """释放自持的异步 HTTP 连接池。"""
-        if self._owns_client:
-            await self._client.aclose()
+        await self._morphdoc.aclose()
 
 
 class PdfExportExecutor:
@@ -457,7 +359,7 @@ class PdfCapability:
 
     @property
     def version(self) -> str:
-        return "0.2.0"
+        return "0.3.0"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面注册 PDF 异步执行器与委派工具。"""
