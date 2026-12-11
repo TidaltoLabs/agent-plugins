@@ -118,3 +118,64 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
     bad_exec = ExcelExportExecutor(bad_fetcher)
     with pytest.raises(CoreError):
         await bad_exec.run("x_bad", {"title": "空表"}, ctx, prog)
+
+
+def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
+    """验证 RichCoverageProfiler、StreamingDualSheetWorkbookWriter 与时间戳文件名生成。"""
+    from datetime import datetime, timedelta, timezone
+
+    from tidaltolabs.agent_plugins import (
+        RichCoverageProfiler,
+        StreamingDualSheetWorkbookWriter,
+        build_timestamped_export_filename,
+    )
+
+    ts = datetime(2026, 12, 11, 14, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+    fname = build_timestamped_export_filename("月度明细:汇总/v2", now=ts)
+    assert fname == "月度明细_汇总_v2_20261211_143000.xlsx"
+
+    out_file = tmp_path / "dual_sheet.xlsx"
+    writer = StreamingDualSheetWorkbookWriter(
+        out_file,
+        display_headers=["统计日期", "分厂名称", "员工编号", "考勤分", "手机号"],
+        raw_headers=["dt", "factory", "emp_no", "score", "mobile"],
+        masked_headers=["mobile"],
+        title="月度在册考勤全量导出",
+        space_name="健康台账",
+        max_rows_limit=50000,
+        limit_meta={"limit_mode": "full_export_capped"},
+        escape_formulas=False,
+    )
+    rows: list[list[Any]] = [
+        ["2026-12-01", "一厂", "00102", "=SUM(A1)", "138****0001"],
+        ["2026-12-02", "二厂", "2072123362235691009", 95, "138****0002"],
+        ["2026-12-03", "一厂", "E0003", None, "138****0003"],
+    ]
+    assert writer.write_rows(rows) == 3
+    summary = writer.close(truncated=False)
+
+    assert isinstance(writer.profiler, RichCoverageProfiler)
+    assert summary["row_count"] == 3
+    assert summary["period_coverage"][0]["min"] == "2026-12-01"
+    assert summary["period_coverage"][0]["max"] == "2026-12-03"
+    assert summary["dimension_distributions"][0]["column"] == "分厂名称"
+    assert summary["dimension_distributions"][0]["top_values"][0]["value"] == "一厂"
+    assert summary["masked_columns"] == ["手机号（已脱敏）"]
+
+    wb = load_workbook(out_file, read_only=True)
+    assert wb.sheetnames == ["数据明细", "数据说明与覆盖摘要"]
+    data_rows = list(wb["数据明细"].iter_rows(values_only=True))
+    assert data_rows[0] == ("统计日期", "分厂名称", "员工编号", "考勤分", "手机号（已脱敏）")
+    assert data_rows[1][2] == "00102"
+    assert data_rows[2][2] == "2072123362235691009"
+    assert data_rows[1][3] == "=SUM(A1)"
+
+    abort_file = tmp_path / "aborted.xlsx"
+    writer2 = StreamingDualSheetWorkbookWriter(
+        abort_file,
+        display_headers=["列1"],
+        raw_headers=["col1"],
+    )
+    writer2.write_rows([["val"]])
+    writer2.abort()
+    assert not abort_file.exists()

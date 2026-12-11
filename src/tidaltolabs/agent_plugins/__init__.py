@@ -13,8 +13,11 @@ from tidaltolabs.agent_plugins.excel import (
     ColumnCoverageProfile,
     ExcelExportCapability,
     ExcelExportExecutor,
+    RichCoverageProfiler,
     StreamingCoverageProfiler,
+    StreamingDualSheetWorkbookWriter,
     TabularBatchFetcher,
+    build_timestamped_export_filename,
     display_width,
     normalize_excel_cell,
     sanitize_export_filename,
@@ -44,7 +47,7 @@ from tidaltolabs.agent_plugins.scheduler import (
     build_headless_schedule_trigger,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -69,12 +72,15 @@ __all__ = [
     "ReportCapability",
     "ReportFastRouteHook",
     "ReportThemeSummary",
+    "RichCoverageProfiler",
     "SchedulerCapability",
     "SingleReportPerTurnGateHook",
     "StreamingCoverageProfiler",
+    "StreamingDualSheetWorkbookWriter",
     "TabularBatchFetcher",
     "TelemetrySummary",
     "build_headless_schedule_trigger",
+    "build_timestamped_export_filename",
     "display_width",
     "normalize_excel_cell",
     "normalize_pdf_filename",

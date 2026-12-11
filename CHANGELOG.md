@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.5.0] - 2026-12-11
+
+### Added & Changed
+- `[excel]`：将双 Sheet 流式专业导出与丰富字段分布/周期覆盖画像下沉为通用底座：
+  - 新增 `RichCoverageProfiler`：单趟流式 O(1) 内存采集日期周期范围（`period_coverage`）、低基数分类维度 Top-5 分布（`dimension_distributions`）、字段完整性（`column_completeness`）与自适应列宽，`build_summary()` 输出标准覆盖摘要字典；
+  - 新增 `StreamingDualSheetWorkbookWriter`：基于 `XlsxWriter` (`constant_memory=True`, `strings_to_formulas=False`) 写入 `数据明细` 与 `数据说明与覆盖摘要` 四段式专业双 Sheet `.xlsx` 文件，内置脱敏列头标注、ID 防丢精与 `abort()` 异常清理；
+  - 新增 `build_timestamped_export_filename()` 并在 `normalize_excel_cell()` 与 `StreamingDualSheetWorkbookWriter` 支持 `escape_formulas` 开关（兼顾 CSV 防注入转义与 `strings_to_formulas=False` 原文保真场景）。
+
 ## [0.4.0] - 2026-12-11
 
 ### Changed

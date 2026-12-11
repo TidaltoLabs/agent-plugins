@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from tidaltolabs.agent_core import (
@@ -28,6 +31,22 @@ TabularBatchFetcher = Callable[
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 _NUMERIC_TEXT_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_CST_TZ = timezone(timedelta(hours=8))
+_MAX_DISTINCT_TRACK = 2000
+_MAX_PERIOD_TRACK = 500
+_WIDTH_SAMPLE_ROWS = 200
+_DATE_STR_RE = re.compile(r"^\d{4}[-/]\d{2}(?:[-/]\d{2})?(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$")
+_YEAR_STR_RE = re.compile(r"^(?:19|20)\d{2}$")
+
+_DEFAULT_PERIOD_HEADER_KEYWORDS = ("日期", "时间", "年份", "年月", "月份", "周次", "统计周期")
+_DEFAULT_PERIOD_RAW_KEYS = frozenset(
+    {
+        "dt", "etl_date", "stat_date", "check_date",
+        "yr", "year", "exam_year", "stat_year",
+        "ym", "year_month", "month", "week",
+    }
+)
+_DEFAULT_ID_HEADER_KEYWORDS = ("编号", "编码", "工号", "id", "手机", "电话", "身份证", "证件")
 
 
 def display_width(text: str) -> int:
@@ -59,15 +78,20 @@ def normalize_excel_cell(
     *,
     id_like: bool = False,
     bool_labels: tuple[str, str] = ("是", "否"),
+    escape_formulas: bool = True,
 ) -> Any:
-    """规范化电子表格单元格值：防长数字/前导零丢精、防 NaN/Inf、防公式注入。"""
+    """规范化电子表格单元格值：防长数字/前导零丢精、防 NaN/Inf、可选公式前缀安全转义。"""
+
+    def _safe_str(raw: str) -> str:
+        return str(sanitize_spreadsheet_cell(raw)) if escape_formulas else raw
+
     if value is None:
         return ""
     if isinstance(value, bool):
         return bool_labels[0] if value else bool_labels[1]
     if isinstance(value, int):
         if abs(value) > 99_999_999_999 or id_like:
-            return sanitize_spreadsheet_cell(str(value))
+            return _safe_str(str(value))
         return value
     if isinstance(value, float):
         return "" if (math.isnan(value) or math.isinf(value)) else value
@@ -77,25 +101,505 @@ def normalize_excel_cell(
     if not stripped:
         return ""
     if id_like:
-        return sanitize_spreadsheet_cell(text)
+        return _safe_str(text)
     if stripped.startswith("0") and len(stripped) > 1 and not stripped.startswith(("0.", "-0.")):
-        return sanitize_spreadsheet_cell(text)
+        return _safe_str(text)
     if _NUMERIC_TEXT_RE.match(stripped):
         digits_only = stripped.lstrip("-").split(".", 1)[0]
         if len(digits_only) > 11:
-            return sanitize_spreadsheet_cell(text)
+            return _safe_str(text)
         if "." in stripped:
             try:
                 num_val = float(stripped)
                 return "" if (math.isnan(num_val) or math.isinf(num_val)) else num_val
             except ValueError:
-                return sanitize_spreadsheet_cell(text)
+                return _safe_str(text)
         try:
             int_val = int(stripped)
-            return sanitize_spreadsheet_cell(text) if abs(int_val) > 99_999_999_999 else int_val
+            return _safe_str(text) if abs(int_val) > 99_999_999_999 else int_val
         except ValueError:
-            return sanitize_spreadsheet_cell(text)
-    return sanitize_spreadsheet_cell(text)
+            return _safe_str(text)
+    return _safe_str(text)
+
+
+def build_timestamped_export_filename(
+    title: str,
+    *,
+    ext: str = ".xlsx",
+    fallback: str = "全量数据导出",
+    max_len: int = 60,
+    now: datetime | None = None,
+) -> str:
+    """生成经过路径字符清洗且附带时间戳的导出文件名。"""
+    clean = sanitize_export_filename(title, fallback=fallback, max_len=max_len)
+    ts = now or datetime.now(_CST_TZ)
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    return f"{clean}_{ts:%Y%m%d_%H%M%S}{suffix}"
+
+
+class RichCoverageProfiler:
+    """面向双 Sheet 专业导出工作簿的单遍流式 O(1) 覆盖率与周期/维度分布画像器。"""
+
+    def __init__(
+        self,
+        *,
+        display_headers: Sequence[str],
+        raw_headers: Sequence[str],
+        masked_flags: Sequence[bool] = (),
+        period_header_keywords: Sequence[str] = _DEFAULT_PERIOD_HEADER_KEYWORDS,
+        period_raw_keys: Iterable[str] = _DEFAULT_PERIOD_RAW_KEYS,
+        id_header_keywords: Sequence[str] = _DEFAULT_ID_HEADER_KEYWORDS,
+        scope_name_sanitizer: Callable[[str], str] | None = None,
+    ) -> None:
+        self.display_headers = [str(h) for h in display_headers]
+        self.raw_headers = [str(h) for h in raw_headers]
+        n = len(self.display_headers)
+        if len(self.raw_headers) != n:
+            raise ValueError("display_headers and raw_headers must have equal length")
+        self.col_count = n
+        self.masked_flags = (
+            [bool(m) for m in masked_flags] if len(masked_flags) == n else [False] * n
+        )
+        self._scope_sanitizer = scope_name_sanitizer
+        period_raw_set = {str(k).strip().lower() for k in period_raw_keys}
+        id_kw = tuple(str(k).lower() for k in id_header_keywords)
+
+        self.total_rows = 0
+        self.non_null_counts = [0] * n
+        self.width_max = [max(12, min(48, display_width(h) + 4)) for h in self.display_headers]
+
+        self._period_candidates: list[bool] = [
+            any(kw in h for kw in period_header_keywords) or r.strip().lower() in period_raw_set
+            for h, r in zip(self.display_headers, self.raw_headers, strict=True)
+        ]
+        self._id_like: list[bool] = [
+            any(kw in h.lower() for kw in id_kw)
+            for h in self.display_headers
+        ]
+        self._period_min: list[str | None] = [None] * n
+        self._period_max: list[str | None] = [None] * n
+        self._period_distinct: list[set[str]] = [set() for _ in range(n)]
+        self._period_overflow: list[bool] = [False] * n
+
+        self._dim_counts: list[dict[str, int]] = [{} for _ in range(n)]
+        self._dim_disabled: list[bool] = [
+            masked or is_period or is_id
+            for masked, is_period, is_id in zip(
+                self.masked_flags, self._period_candidates, self._id_like, strict=True
+            )
+        ]
+        self._numeric_hits: list[int] = [0] * n
+
+    def observe_row(self, row: Sequence[Any]) -> None:
+        """流式消费一行数据，更新字段宽度采样、周期极值与维度频次分布。"""
+        self.total_rows += 1
+        row_idx = self.total_rows
+        for i in range(self.col_count):
+            raw_val = row[i] if i < len(row) else None
+            text = "" if raw_val is None else str(raw_val).strip()
+            if not text:
+                continue
+            self.non_null_counts[i] += 1
+
+            if row_idx <= _WIDTH_SAMPLE_ROWS:
+                w = display_width(text[:80]) + 3
+                if w > self.width_max[i]:
+                    self.width_max[i] = min(48, w)
+
+            is_date_val = bool(_DATE_STR_RE.match(text))
+            is_year_val = bool(_YEAR_STR_RE.match(text)) and self._period_candidates[i]
+            if self._period_candidates[i] and (is_date_val or is_year_val or len(text) <= 20):
+                norm_p = text[:10] if is_date_val and len(text) > 10 else text
+                pmin = self._period_min[i]
+                pmax = self._period_max[i]
+                if pmin is None or norm_p < pmin:
+                    self._period_min[i] = norm_p
+                if pmax is None or norm_p > pmax:
+                    self._period_max[i] = norm_p
+                if not self._period_overflow[i]:
+                    pset = self._period_distinct[i]
+                    if norm_p in pset or len(pset) < _MAX_PERIOD_TRACK:
+                        pset.add(norm_p)
+                    else:
+                        self._period_overflow[i] = True
+                continue
+
+            if self._dim_disabled[i]:
+                continue
+            if _NUMERIC_TEXT_RE.match(text):
+                self._numeric_hits[i] += 1
+                if self._numeric_hits[i] >= 5 and len(self._dim_counts[i]) <= 5:
+                    self._dim_disabled[i] = True
+                    self._dim_counts[i].clear()
+                continue
+
+            cmap = self._dim_counts[i]
+            if text in cmap:
+                cmap[text] += 1
+            elif len(cmap) < _MAX_DISTINCT_TRACK:
+                cmap[text] = 1
+            else:
+                self._dim_disabled[i] = True
+                cmap.clear()
+
+    def build_summary(
+        self,
+        *,
+        title: str,
+        space_name: str,
+        truncated: bool,
+        max_rows_limit: int,
+        limit_meta: Mapping[str, Any] | None = None,
+        masked_headers: Sequence[str] = (),
+        now_cst: datetime | None = None,
+    ) -> dict[str, Any]:
+        """汇总覆盖摘要字典，兼容摘要 Sheet 渲染与异步任务摘要 JSON。"""
+        ts = now_cst or datetime.now(_CST_TZ)
+        total = self.total_rows
+        meta = dict(limit_meta or {})
+        limit_mode = str(meta.get("limit_mode") or "full_export_capped")
+        top_n_limit = meta.get("top_n_limit")
+
+        periods: list[dict[str, Any]] = []
+        for i, h in enumerate(self.display_headers):
+            if self._period_min[i] is not None and self._period_max[i] is not None:
+                periods.append(
+                    {
+                        "column": h,
+                        "min": self._period_min[i],
+                        "max": self._period_max[i],
+                        "distinct_count": len(self._period_distinct[i]),
+                        "distinct_overflow": self._period_overflow[i],
+                    }
+                )
+
+        dims: list[dict[str, Any]] = []
+        for i, h in enumerate(self.display_headers):
+            cmap = self._dim_counts[i]
+            if self._dim_disabled[i] or not cmap:
+                continue
+            distinct_cnt = len(cmap)
+            if 2 <= distinct_cnt <= 200 and total > 0:
+                top_items = sorted(cmap.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+                dims.append(
+                    {
+                        "column": h,
+                        "distinct_count": distinct_cnt,
+                        "top_values": [
+                            {"value": k, "count": v, "pct": round(v / total * 100.0, 1)}
+                            for k, v in top_items
+                        ],
+                    }
+                )
+            if len(dims) >= 6:
+                break
+
+        completeness = [
+            {
+                "column": h,
+                "non_null": self.non_null_counts[i],
+                "null_count": max(0, total - self.non_null_counts[i]),
+                "non_null_rate": round(self.non_null_counts[i] / total * 100.0, 1) if total > 0 else 0.0,
+            }
+            for i, h in enumerate(self.display_headers)
+        ]
+
+        if limit_mode == "preserved_top_n" and top_n_limit:
+            caliber_note = f"按排行榜单口径保留前 {int(top_n_limit)} 条"
+        elif truncated:
+            caliber_note = (
+                f"已达单次导出上限 {max_rows_limit:,} 行，结果已按上限截断"
+                "（可通过缩小时间范围或筛选条件分批导出）"
+            )
+        else:
+            caliber_note = f"完整导出全量结果（单次上限 {max_rows_limit:,} 行，未触发截断）"
+
+        period_brief = "未识别独立日期周期列"
+        if periods:
+            p0 = periods[0]
+            span = f"{p0['min']} 至 {p0['max']}" if p0["min"] != p0["max"] else str(p0["min"])
+            cnt_txt = f"{p0['distinct_count']}+ 个周期" if p0["distinct_overflow"] else f"{p0['distinct_count']} 个"
+            period_brief = f"{p0['column']}覆盖 {span}（共 {cnt_txt}）"
+
+        dim_brief = ""
+        if dims:
+            d0 = dims[0]
+            top_str = "、".join(f"{it['value']}({it['count']})" for it in d0["top_values"][:3])
+            dim_brief = f"{d0['column']}共 {d0['distinct_count']} 项（主要：{top_str}）"
+
+        safe_space = (
+            self._scope_sanitizer(space_name)
+            if self._scope_sanitizer is not None
+            else (str(space_name or "").strip() or "授权数据空间")
+        )
+        return {
+            "title": title,
+            "space_name": safe_space,
+            "generated_at_cst": ts.strftime("%Y-%m-%d %H:%M:%S (UTC+8)"),
+            "row_count": total,
+            "col_count": self.col_count,
+            "truncated": bool(truncated),
+            "max_rows_limit": int(max_rows_limit),
+            "limit_mode": limit_mode,
+            "top_n_limit": int(top_n_limit) if top_n_limit else None,
+            "caliber_note": caliber_note,
+            "period_coverage": periods,
+            "dimension_distributions": dims,
+            "column_completeness": completeness,
+            "masked_columns": [str(m) for m in masked_headers if m],
+            "period_brief": period_brief,
+            "dimension_brief": dim_brief,
+        }
+
+
+class StreamingDualSheetWorkbookWriter:
+    """流式双 Sheet（数据明细 + 数据说明与覆盖摘要）`.xlsx` 写入器（`constant_memory=True`）。"""
+
+    def __init__(
+        self,
+        output_path: Path | str,
+        *,
+        display_headers: Sequence[str],
+        raw_headers: Sequence[str],
+        masked_headers: Sequence[str] = (),
+        title: str = "全量数据导出",
+        space_name: str = "",
+        max_rows_limit: int = 50000,
+        limit_meta: Mapping[str, Any] | None = None,
+        data_sheet_name: str = "数据明细",
+        summary_sheet_name: str = "数据说明与覆盖摘要",
+        escape_formulas: bool = True,
+        id_header_keywords: Sequence[str] = _DEFAULT_ID_HEADER_KEYWORDS,
+        scope_name_sanitizer: Callable[[str], str] | None = None,
+    ) -> None:
+        try:
+            import xlsxwriter
+        except ImportError as exc:
+            raise CoreError(
+                "EXCEL_DEPENDENCY_MISSING",
+                "缺少 XlsxWriter 依赖，请执行 `pip install tidaltolabs-agent-plugins[excel]`。",
+                status_code=500,
+            ) from exc
+
+        self.output_path = Path(output_path)
+        self.title = str(title or "全量数据导出")
+        self.space_name = (
+            scope_name_sanitizer(space_name)
+            if scope_name_sanitizer is not None
+            else (str(space_name or "").strip() or "授权数据空间")
+        )
+        self.max_rows_limit = int(max_rows_limit)
+        self.limit_meta = dict(limit_meta or {})
+        self._data_sheet_name = str(data_sheet_name or "数据明细")[:31]
+        self._summary_sheet_name = str(summary_sheet_name or "数据说明与覆盖摘要")[:31]
+        self._escape_formulas = escape_formulas
+        self.masked_set = {str(m).strip() for m in masked_headers if str(m).strip()}
+        self.masked_set_lower = {m.lower() for m in self.masked_set}
+
+        self.masked_flags: list[bool] = []
+        self.sheet_headers: list[str] = []
+        for disp, raw in zip(display_headers, raw_headers, strict=True):
+            is_masked = (
+                str(disp).strip() in self.masked_set
+                or str(disp).strip().lower() in self.masked_set_lower
+                or str(raw).strip() in self.masked_set
+                or str(raw).strip().lower() in self.masked_set_lower
+            )
+            self.masked_flags.append(is_masked)
+            hdr = str(disp)
+            if is_masked and "脱敏" not in hdr:
+                hdr = f"{hdr}（已脱敏）"
+            self.sheet_headers.append(hdr)
+
+        self.profiler = RichCoverageProfiler(
+            display_headers=self.sheet_headers,
+            raw_headers=raw_headers,
+            masked_flags=self.masked_flags,
+            id_header_keywords=id_header_keywords,
+            scope_name_sanitizer=scope_name_sanitizer,
+        )
+        id_kw = tuple(str(k).lower() for k in id_header_keywords)
+        self._id_flags = [
+            any(kw in h.lower() for kw in id_kw)
+            for h in self.sheet_headers
+        ]
+        self._closed = False
+        self._workbook: Any = xlsxwriter.Workbook(
+            str(self.output_path),
+            {
+                "constant_memory": True,
+                "strings_to_urls": False,
+                "strings_to_formulas": False,
+            },
+        )
+        self._hdr_fmt = self._workbook.add_format(
+            {
+                "bold": True,
+                "font_name": "Microsoft YaHei",
+                "font_size": 10,
+                "font_color": "#0F172A",
+                "bg_color": "#F1F5F9",
+                "border": 1,
+                "border_color": "#CBD5E1",
+                "align": "left",
+                "valign": "vcenter",
+            }
+        )
+        self._sec_fmt = self._workbook.add_format(
+            {
+                "bold": True,
+                "font_name": "Microsoft YaHei",
+                "font_size": 11,
+                "font_color": "#0F172A",
+                "bg_color": "#E2E8F0",
+            }
+        )
+        self._cell_fmt = self._workbook.add_format({"font_name": "Microsoft YaHei", "font_size": 10})
+
+        self._ws_data = self._workbook.add_worksheet(self._data_sheet_name)
+        self._ws_data.freeze_panes(1, 0)
+        for col_idx, header_text in enumerate(self.sheet_headers):
+            init_width = max(14, min(42, display_width(header_text) + 6))
+            self._ws_data.set_column(col_idx, col_idx, init_width)
+            self._ws_data.write_string(0, col_idx, header_text, self._hdr_fmt)
+        self._next_row = 1
+
+    def write_rows(self, rows: Sequence[Sequence[Any]]) -> int:
+        """流式写入一批明细行并更新覆盖率画像，返回当前累计写入总行数。"""
+        for row in rows:
+            self.profiler.observe_row(row)
+            r_idx = self._next_row
+            for c_idx in range(self.profiler.col_count):
+                val = row[c_idx] if c_idx < len(row) else None
+                norm = normalize_excel_cell(
+                    val,
+                    id_like=self._id_flags[c_idx],
+                    escape_formulas=self._escape_formulas,
+                )
+                if isinstance(norm, str):
+                    self._ws_data.write_string(r_idx, c_idx, norm, self._cell_fmt)
+                else:
+                    self._ws_data.write_number(r_idx, c_idx, norm, self._cell_fmt)
+            self._next_row += 1
+        return self.profiler.total_rows
+
+    def _write_summary_sheet(self, summary: dict[str, Any]) -> None:
+        ws = self._workbook.add_worksheet(self._summary_sheet_name)
+        ws.set_column(0, 0, 26)
+        ws.set_column(1, 1, 24)
+        ws.set_column(2, 2, 24)
+        ws.set_column(3, 3, 44)
+
+        r = 0
+        ws.write_string(r, 0, "一、数据概览与导出说明", self._sec_fmt)
+        ws.write_blank(r, 1, None, self._sec_fmt)
+        ws.write_blank(r, 2, None, self._sec_fmt)
+        ws.write_blank(r, 3, None, self._sec_fmt)
+        r += 1
+
+        masked_text = (
+            "、".join(summary["masked_columns"])
+            if summary["masked_columns"]
+            else "无敏感字段脱敏（已按当前账号数据域权限受控导出）"
+        )
+        overview_rows = [
+            ("报表业务名称", summary["title"]),
+            ("所属业务主题", summary["space_name"]),
+            ("生成时间", summary["generated_at_cst"]),
+            ("导出总行数", f"{summary['row_count']:,} 行"),
+            ("导出字段数", f"{summary['col_count']} 列"),
+            ("量级与口径说明", summary["caliber_note"]),
+            ("时间周期覆盖", summary["period_brief"]),
+            ("脱敏保护说明", masked_text),
+        ]
+        for k, v in overview_rows:
+            ws.write_string(r, 0, k, self._hdr_fmt)
+            ws.write_string(r, 1, str(v), self._cell_fmt)
+            r += 1
+
+        if summary["period_coverage"]:
+            r += 1
+            ws.write_string(r, 0, "二、时间周期覆盖明细", self._sec_fmt)
+            ws.write_blank(r, 1, None, self._sec_fmt)
+            ws.write_blank(r, 2, None, self._sec_fmt)
+            ws.write_blank(r, 3, None, self._sec_fmt)
+            r += 1
+            for ci, label in enumerate(("周期字段", "起始值", "结束值", "覆盖周期数")):
+                ws.write_string(r, ci, label, self._hdr_fmt)
+            r += 1
+            for p in summary["period_coverage"]:
+                cnt_s = f"{p['distinct_count']}+ 个" if p["distinct_overflow"] else f"{p['distinct_count']} 个"
+                ws.write_string(r, 0, str(p["column"]), self._cell_fmt)
+                ws.write_string(r, 1, str(p["min"]), self._cell_fmt)
+                ws.write_string(r, 2, str(p["max"]), self._cell_fmt)
+                ws.write_string(r, 3, cnt_s, self._cell_fmt)
+                r += 1
+
+        if summary["dimension_distributions"]:
+            r += 1
+            ws.write_string(r, 0, "三、核心维度分类覆盖分布（Top 5）", self._sec_fmt)
+            ws.write_blank(r, 1, None, self._sec_fmt)
+            ws.write_blank(r, 2, None, self._sec_fmt)
+            ws.write_blank(r, 3, None, self._sec_fmt)
+            r += 1
+            for ci, label in enumerate(("分类维度", "去重项数", "主要分布（前 5 项及占比）", "说明")):
+                ws.write_string(r, ci, label, self._hdr_fmt)
+            r += 1
+            for d in summary["dimension_distributions"]:
+                top_text = "；".join(f"{it['value']}：{it['count']:,} ({it['pct']}%)" for it in d["top_values"])
+                ws.write_string(r, 0, str(d["column"]), self._cell_fmt)
+                ws.write_string(r, 1, f"{d['distinct_count']} 项", self._cell_fmt)
+                ws.write_string(r, 2, top_text, self._cell_fmt)
+                ws.write_string(r, 3, "按全量导出结果实时统计", self._cell_fmt)
+                r += 1
+
+        r += 1
+        ws.write_string(r, 0, "四、字段完整性（非空率）体检", self._sec_fmt)
+        ws.write_blank(r, 1, None, self._sec_fmt)
+        ws.write_blank(r, 2, None, self._sec_fmt)
+        ws.write_blank(r, 3, None, self._sec_fmt)
+        r += 1
+        for ci, label in enumerate(("业务列名", "有效非空行数", "空值行数", "非空率")):
+            ws.write_string(r, ci, label, self._hdr_fmt)
+        r += 1
+        for item in summary["column_completeness"]:
+            ws.write_string(r, 0, str(item["column"]), self._cell_fmt)
+            ws.write_number(r, 1, int(item["non_null"]), self._cell_fmt)
+            ws.write_number(r, 2, int(item["null_count"]), self._cell_fmt)
+            ws.write_string(r, 3, f"{item['non_null_rate']:.1f}%", self._cell_fmt)
+            r += 1
+
+    def close(self, *, truncated: bool = False) -> dict[str, Any]:
+        """写入第二页覆盖率摘要、关闭并落盘 `.xlsx`，返回摘要字典。"""
+        if self._closed:
+            raise RuntimeError("StreamingDualSheetWorkbookWriter already closed")
+        self._closed = True
+        masked_hdrs = [h for h, flagged in zip(self.sheet_headers, self.masked_flags, strict=True) if flagged]
+        summary = self.profiler.build_summary(
+            title=self.title,
+            space_name=self.space_name,
+            truncated=truncated,
+            max_rows_limit=self.max_rows_limit,
+            limit_meta=self.limit_meta,
+            masked_headers=masked_hdrs,
+        )
+        self._write_summary_sheet(summary)
+        self._workbook.close()
+        return summary
+
+    def abort(self) -> None:
+        """异常或取消时安全关闭工作簿句柄并删除残缺临时文件。"""
+        if not self._closed:
+            self._closed = True
+            try:
+                self._workbook.close()
+            except Exception:
+                pass
+        try:
+            if self.output_path.exists():
+                os.unlink(self.output_path)
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True)

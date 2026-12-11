@@ -95,7 +95,7 @@ def _build_scripted_llm(script: list[list[dict[str, object]]]) -> LlmRouter:
 
 
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.5.0"
 
     pdf_http = httpx.AsyncClient(
         transport=httpx.MockTransport(
