@@ -4,6 +4,9 @@ from tidaltolabs.agent_plugins.excel.exporter import (
     ExcelExportCapability,
     ExcelExportExecutor,
     TabularBatchFetcher,
+    display_width,
+    normalize_excel_cell,
+    sanitize_export_filename,
     sanitize_spreadsheet_cell,
 )
 
@@ -11,5 +14,8 @@ __all__ = [
     "ExcelExportCapability",
     "ExcelExportExecutor",
     "TabularBatchFetcher",
+    "display_width",
+    "normalize_excel_cell",
+    "sanitize_export_filename",
     "sanitize_spreadsheet_cell",
 ]

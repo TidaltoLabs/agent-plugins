@@ -72,27 +72,118 @@ async def test_sanitize_report_markdown_echarts_and_mermaid() -> None:
 
 
 async def test_pdf_client_and_capability_end_to_end() -> None:
-    """验证 PdfRenderClient、PdfCapability 与异常处理。"""
+    """验证 PdfRenderClient（morphdoc-server v0.5.0 契约）、PdfCapability 与异常处理。"""
+    from tidaltolabs.agent_plugins import DEFAULT_MARGINS, normalize_pdf_filename
+
+    assert normalize_pdf_filename("各单位月报_202612.md") == "各单位月报_202612.pdf"
+    assert normalize_pdf_filename(None, "周度/巡检:报告") == "周度_巡检_报告.pdf"
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path == "/healthz":
-            return httpx.Response(200, json={"ok": True})
-        if req.url.path == "/render":
+        if req.url.path == "/health/ready":
+            return httpx.Response(200, json={"ready": True})
+        if req.url.path == "/api/v1/themes":
+            return httpx.Response(
+                200,
+                json={
+                    "themes": [
+                        {
+                            "id": "github",
+                            "name": "GitHub",
+                            "pageDefaults": {
+                                "margins": {"top": "20mm", "right": "20mm", "bottom": "20mm", "left": "20mm"}
+                            },
+                        },
+                        {
+                            "id": "slate",
+                            "name": "Slate",
+                            "description": "轻量主题",
+                            "compatibleProfiles": ["project-report"],
+                            "pageDefaults": {
+                                "margins": {"top": "16mm", "right": "16mm", "bottom": "16mm", "left": "16mm"}
+                            },
+                            "defaultCover": False,
+                        },
+                        {
+                            "id": "formal-feasibility",
+                            "name": "政企正式·可研报告",
+                            "compatibleProfiles": ["project-report"],
+                            "pageDefaults": {
+                                "margins": {"top": "25mm", "right": "20mm", "bottom": "25mm", "left": "30mm"}
+                            },
+                            "defaultCover": True,
+                        },
+                    ]
+                },
+            )
+        if req.url.path == "/api/v1/render/preview-html":
+            return httpx.Response(
+                200,
+                json={
+                    "html": "<html><div class='pagedjs_page'>P1</div></html>",
+                    "pageCount": 3,
+                    "bodyPageCount": 2,
+                    "themeId": "formal-feasibility",
+                    "renderMs": 210,
+                    "blockedRequests": 0,
+                    "diagnostics": [],
+                },
+            )
+        if req.url.path == "/api/v1/render/pdf":
             body = json.loads(req.content.decode("utf-8"))
-            if body.get("title") == "FAIL":
-                return httpx.Response(500, text="render boom")
-            return httpx.Response(200, content=b"%PDF-1.4\nMOCK_PDF")
+            if body.get("fileName") == "FAIL.pdf":
+                return httpx.Response(429, json={"message": "queue full"})
+            if body.get("fileName") == "TOO_LARGE.pdf":
+                return httpx.Response(413, json={"message": "too large"})
+            if body.get("fileName") == "BAD_MAGIC.pdf":
+                return httpx.Response(200, content=b"<html>not-pdf</html>")
+            return httpx.Response(
+                200,
+                content=b"%PDF-1.7\nMOCK_PDF",
+                headers={"x-page-count": "4", "x-body-page-count": "3", "x-theme-id": "slate", "x-render-ms": "320"},
+            )
         return httpx.Response(404)
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    pdf_client = PdfRenderClient("http://pdf.local", http_client=http)
+    pdf_client = PdfRenderClient("http://pdf.local", api_key="k1", http_client=http, max_concurrency=2)
     assert await pdf_client.health_check() is True
 
-    raw = await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="月报"))
-    assert raw.startswith(b"%PDF-1.4")
+    themes = await pdf_client.list_themes(allowed_theme_ids=("formal-feasibility", "slate"))
+    assert [t["id"] for t in themes] == ["formal-feasibility", "slate"]
+    assert themes[0]["defaultMargins"]["top"] == "25mm"
+    assert themes[1]["defaultMargins"] == DEFAULT_MARGINS
 
-    with pytest.raises(CoreError):
+    prev = await pdf_client.render_preview_html(
+        PdfRenderRequest(markdown="# 预览", theme="formal-feasibility", margins=DEFAULT_MARGINS)
+    )
+    assert prev.page_count == 3 and prev.body_page_count == 2 and "pagedjs_page" in prev.html
+
+    art = await pdf_client.render_pdf_artifact(PdfRenderRequest(markdown="# 测试", title="月报", theme="slate"))
+    assert art.pdf_bytes.startswith(b"%PDF-1.7") and art.page_count == 4 and art.theme_id == "slate"
+
+    raw = await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="月报"))
+    assert raw.startswith(b"%PDF-1.7")
+
+    with pytest.raises(CoreError) as exc_429:
         await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="FAIL"))
+    assert exc_429.value.status_code == 429
+
+    with pytest.raises(CoreError) as exc_413:
+        await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="TOO_LARGE"))
+    assert exc_413.value.status_code == 413
+
+    with pytest.raises(CoreError) as exc_bad:
+        await pdf_client.render_pdf(PdfRenderRequest(markdown="# 测试", title="BAD_MAGIC"))
+    assert exc_bad.value.error_code == "PDF_INVALID_ARTIFACT"
+
+    # 测试离线回退主题列表
+    down_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: (_ for _ in ()).throw(httpx.ConnectError("down")))
+    )
+    down_client = PdfRenderClient("http://down.local", http_client=down_http)
+    assert await down_client.health_check() is False
+    fb = await down_client.list_themes(fallback_themes=[{"id": "slate", "name": "Slate"}])
+    assert fb == [{"id": "slate", "name": "Slate"}]
+    await down_client.aclose()
 
     app = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -110,7 +201,7 @@ async def test_pdf_client_and_capability_end_to_end() -> None:
     res = await executor.run("t_pdf", {"markdown": "# 正文", "title": "演示文档"}, ctx, prog)
     assert res.filename == "演示文档.pdf"
     assert res.mime_type == "application/pdf"
-    assert res.content.startswith(b"%PDF-1.4")
+    assert res.content.startswith(b"%PDF-1.7")
     assert "rendering_pdf" in steps
 
     await pdf_client.aclose()

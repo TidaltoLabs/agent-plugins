@@ -14,6 +14,9 @@ from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter
 from tidaltolabs.agent_plugins import (
     ExcelExportCapability,
     ExcelExportExecutor,
+    display_width,
+    normalize_excel_cell,
+    sanitize_export_filename,
     sanitize_spreadsheet_cell,
 )
 
@@ -26,6 +29,25 @@ def test_sanitize_spreadsheet_cell() -> None:
     assert sanitize_spreadsheet_cell("@evil") == "'@evil"
     assert sanitize_spreadsheet_cell(123.45) == 123.45
     assert sanitize_spreadsheet_cell("正常单元格") == "正常单元格"
+
+
+def test_excel_cell_helpers_and_filename_sanitizer() -> None:
+    """验证 display_width、normalize_excel_cell（长整型/前导零/NaN）与安全文件名清洗。"""
+    assert display_width("员工ID") == 6
+    assert sanitize_export_filename("各单位/月度:汇总*表?") == "各单位_月度_汇总_表"
+    assert sanitize_export_filename("///", fallback="默认导出") == "默认导出"
+
+    assert normalize_excel_cell(None) == ""
+    assert normalize_excel_cell(True) == "是"
+    assert normalize_excel_cell(False) == "否"
+    assert normalize_excel_cell(float("nan")) == ""
+    assert normalize_excel_cell("00123") == "00123"
+    assert normalize_excel_cell("1234567890123") == "1234567890123"
+    assert normalize_excel_cell(1234567890123) == "1234567890123"
+    assert normalize_excel_cell("42") == 42
+    assert normalize_excel_cell("3.14") == 3.14
+    assert normalize_excel_cell("1001", id_like=True) == "1001"
+    assert normalize_excel_cell("=SUM(A1)") == "'=SUM(A1)"
 
 
 async def test_excel_export_streaming_truncation_and_capability() -> None:

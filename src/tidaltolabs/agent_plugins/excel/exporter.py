@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import math
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
@@ -23,6 +25,25 @@ TabularBatchFetcher = Callable[
 ]
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_NUMERIC_TEXT_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def display_width(text: str) -> int:
+    """按全角汉字计 2、ASCII 计 1 估算电子表格列宽。"""
+    w = 0
+    for ch in text:
+        w += 2 if ord(ch) > 127 else 1
+    return w
+
+
+def sanitize_export_filename(title: str, *, fallback: str = "export", max_len: int = 60) -> str:
+    """将任意标题清洗为安全的无路径注入导出文件基名。"""
+    clean = _UNSAFE_FILENAME_RE.sub("_", str(title or "").strip())
+    clean = re.sub(r"_+", "_", clean).strip(" ._")
+    if not clean:
+        return fallback
+    return clean[: max(1, int(max_len))].rstrip(" ._") or fallback
 
 
 def sanitize_spreadsheet_cell(value: Any) -> Any:
@@ -30,6 +51,50 @@ def sanitize_spreadsheet_cell(value: Any) -> Any:
     if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
         return f"'{value}"
     return value
+
+
+def normalize_excel_cell(
+    value: Any,
+    *,
+    id_like: bool = False,
+    bool_labels: tuple[str, str] = ("是", "否"),
+) -> Any:
+    """规范化电子表格单元格值：防长数字/前导零丢精、防 NaN/Inf、防公式注入。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return bool_labels[0] if value else bool_labels[1]
+    if isinstance(value, int):
+        if abs(value) > 99_999_999_999 or id_like:
+            return sanitize_spreadsheet_cell(str(value))
+        return value
+    if isinstance(value, float):
+        return "" if (math.isnan(value) or math.isinf(value)) else value
+
+    text = str(value)
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if id_like:
+        return sanitize_spreadsheet_cell(text)
+    if stripped.startswith("0") and len(stripped) > 1 and not stripped.startswith(("0.", "-0.")):
+        return sanitize_spreadsheet_cell(text)
+    if _NUMERIC_TEXT_RE.match(stripped):
+        digits_only = stripped.lstrip("-").split(".", 1)[0]
+        if len(digits_only) > 11:
+            return sanitize_spreadsheet_cell(text)
+        if "." in stripped:
+            try:
+                num_val = float(stripped)
+                return "" if (math.isnan(num_val) or math.isinf(num_val)) else num_val
+            except ValueError:
+                return sanitize_spreadsheet_cell(text)
+        try:
+            int_val = int(stripped)
+            return sanitize_spreadsheet_cell(text) if abs(int_val) > 99_999_999_999 else int_val
+        except ValueError:
+            return sanitize_spreadsheet_cell(text)
+    return sanitize_spreadsheet_cell(text)
 
 
 class ExcelExportExecutor:

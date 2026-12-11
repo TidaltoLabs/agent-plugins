@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.2.0] - 2026-12-11
+
+### Changed & Added
+- `[pdf]`：升级 `PdfRenderClient` 全面对齐 `morphdoc-server v0.5.0` HTTP 契约（`/health/ready`、`/api/v1/themes` 白名单过滤与 `pageDefaults.margins -> defaultMargins` 归一化、`/api/v1/render/preview-html`、`/api/v1/render/pdf` 强 `%PDF-` 魔数校验、响应头页数提取、400/413/429/504/503 精确异常映射与并发信号量控制），新增导出 `DEFAULT_MARGINS`、`ReportThemeSummary`、`RenderedPreviewHtml`、`RenderedPdf` 与 `normalize_pdf_filename`。
+- `[excel]`：新增并导出零 `openpyxl` 依赖的通用安全原语 `display_width`、`normalize_excel_cell`（长整型/前导零防丢精、NaN 清洗与公式转义）及 `sanitize_export_filename`；同步依赖升级至 `tidaltolabs-agent-llm>=0.2.0` 与 `tidaltolabs-agent-core>=0.2.0`。
+
 ## [0.1.0] - 2026-12-10
 
 ### Added
