@@ -1,4 +1,4 @@
-"""TidaltoLabs Agent Plugins（七大官方可插拔能力积木统一导出入口）。"""
+"""TidaltoLabs Agent Plugins（八大官方可插拔能力积木统一导出入口）。"""
 
 from tidaltolabs.agent_plugins.eval import (
     BASELINE_SCHEMA_VERSION,
