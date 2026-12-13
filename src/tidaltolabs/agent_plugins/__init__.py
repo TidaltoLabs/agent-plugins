@@ -72,6 +72,7 @@ from tidaltolabs.agent_plugins.gateway import (
     CommandSpec,
     DailyTurnQuotaGuard,
     DebounceBatch,
+    GatewayQuotaReconciler,
     InFlightRegistry,
     InMemoryQuotaStore,
     LoopAwareConcurrencyGate,
@@ -138,7 +139,7 @@ from tidaltolabs.agent_plugins.scheduler import (
     build_headless_schedule_trigger,
 )
 
-__version__ = "1.0.0b1"
+__version__ = "1.0.0b2"
 
 __all__ = [
     "__version__",
@@ -178,6 +179,7 @@ __all__ = [
     "ExcelExportCapability",
     "ExcelExportExecutor",
     "FeishuProcessCardRenderer",
+    "GatewayQuotaReconciler",
     "GoldenEvalRunner",
     "InFlightRegistry",
     "InMemoryQuotaStore",

@@ -55,6 +55,9 @@ class ProcessCardRenderer(Protocol[CardT_co]):
         ...
 
 
+_DEFAULT_PREVIEW_BUFFER_MAX_CHARS = 3000
+
+
 class ThrottledCardStreamSink:
     """消费 `agent-protocol` SSE v1 帧流，延迟懒建卡并按节流间隔原地刷新过程卡片。"""
 
@@ -68,6 +71,7 @@ class ThrottledCardStreamSink:
         initial_delay_seconds: float = 2.5,
         min_patch_interval_seconds: float = 0.6,
         max_visible_steps: int = 6,
+        max_preview_chars: int = _DEFAULT_PREVIEW_BUFFER_MAX_CHARS,
         step_visibility_resolver: StepVisibilityResolver | None = None,
         step_title_resolver: StepTitleResolver | None = None,
         clock: Callable[[], float] | None = None,
@@ -78,6 +82,7 @@ class ThrottledCardStreamSink:
         self._initial_delay = max(0.0, float(initial_delay_seconds))
         self._min_patch_interval = max(0.0, float(min_patch_interval_seconds))
         self._max_visible_steps = max(1, int(max_visible_steps))
+        self._max_preview_chars = max(1, int(max_preview_chars))
         self._step_visibility_resolver = step_visibility_resolver
         self._step_title_resolver = step_title_resolver
         self._clock = clock or time.monotonic
@@ -98,6 +103,7 @@ class ThrottledCardStreamSink:
         self._active_step_ids_by_goal: dict[int, set[str]] = {}
         self._hidden_step_ids: set[str] = set()
         self._preview_parts: list[str] = []
+        self._preview_len: int = 0
 
     def _cancel_timer(self) -> None:
         # 仅在延迟等待阶段取消定时器；已启动的 HTTP 建卡任务通过 `_await_inflight_create` 保护不拦腰打断
@@ -308,14 +314,18 @@ class ThrottledCardStreamSink:
 
         if ev == "content_delta":
             delta = str(getattr(payload, "delta", "") or "")
-            if delta:
-                self._preview_parts.append(delta)
+            if delta and self._preview_len < self._max_preview_chars:
+                remain = self._max_preview_chars - self._preview_len
+                accepted = delta[:remain]
+                self._preview_parts.append(accepted)
+                self._preview_len += len(accepted)
                 if self.card_message_id is not None:
                     await self._maybe_patch()
             return
 
         if ev == "content_reset":
             self._preview_parts.clear()
+            self._preview_len = 0
             if self.card_message_id is not None:
                 await self._maybe_patch(force=True)
             return
@@ -325,6 +335,15 @@ class ThrottledCardStreamSink:
             await self._await_inflight_create()
             self._paused_for_hitl = True
             await self._maybe_patch(force=True)
+            return
+
+        if ev == "error":
+            self._cancel_timer()
+            await self._await_inflight_create()
+            self._error_text = str(getattr(payload, "message", "") or "处理异常")
+            self._closed = True
+            if self.card_message_id is not None:
+                await self._maybe_patch(force=True)
             return
 
         if ev == "done":

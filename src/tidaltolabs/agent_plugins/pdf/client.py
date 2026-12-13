@@ -29,15 +29,6 @@ DEFAULT_MARGINS: dict[str, str] = {
 }
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        if value is None or str(value).strip() == "":
-            return default
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def normalize_pdf_filename(source_file_name: str | None, fallback_title: str | None = None) -> str:
     """将源 `.md` 文件名或标题清洗为安全的 `.pdf` 下载文件名。"""
     raw = (source_file_name or fallback_title or "专项报告").strip()
@@ -106,59 +97,6 @@ class RenderedPdf:
     body_page_count: int
     theme_id: str
     render_ms: int
-
-
-def _normalize_themes_payload(
-    raw_themes: Sequence[Any],
-    *,
-    allowed_theme_ids: Sequence[str] | None,
-) -> list[dict[str, Any]]:
-    order_map: dict[str, int] | None = (
-        {tid: idx for idx, tid in enumerate(allowed_theme_ids)} if allowed_theme_ids is not None else None
-    )
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for raw in raw_themes:
-        if not isinstance(raw, Mapping):
-            continue
-        tid = str(raw.get("id") or "").strip()
-        if not tid or tid in seen:
-            continue
-        if order_map is not None and tid not in order_map:
-            continue
-        seen.add(tid)
-
-        raw_margins = raw.get("defaultMargins")
-        if not isinstance(raw_margins, Mapping):
-            page_defaults = raw.get("pageDefaults")
-            if isinstance(page_defaults, Mapping) and isinstance(page_defaults.get("margins"), Mapping):
-                raw_margins = page_defaults["margins"]
-        margins = dict(DEFAULT_MARGINS)
-        if isinstance(raw_margins, Mapping):
-            for edge in ("top", "right", "bottom", "left"):
-                val = raw_margins.get(edge)
-                if val is not None and str(val).strip():
-                    margins[edge] = str(val).strip()
-
-        raw_profiles = raw.get("compatibleProfiles")
-        profiles = (
-            [str(p) for p in raw_profiles]
-            if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, (str, bytes))
-            else []
-        )
-        out.append(
-            {
-                "id": tid,
-                "name": str(raw.get("name") or tid),
-                "description": str(raw.get("description") or ""),
-                "compatibleProfiles": profiles,
-                "defaultMargins": margins,
-                "defaultCover": bool(raw.get("defaultCover", False)),
-            }
-        )
-    if order_map is not None:
-        out.sort(key=lambda item: order_map[str(item["id"])])
-    return out
 
 
 class PdfRenderClient:
@@ -330,9 +268,8 @@ class PdfExportExecutor:
                 page_size=str(payload.get("page_size") or "A4"),
             )
         )
-        safe_title = title.replace("/", "_").strip() or "report"
         return ArtifactResult(
-            filename=f"{safe_title}.pdf",
+            filename=normalize_pdf_filename(None, fallback_title=title),
             mime_type="application/pdf",
             content=pdf_bytes,
             summary_payload={"title": title, "theme": theme, "sizeBytes": len(pdf_bytes)},
@@ -359,7 +296,7 @@ class PdfCapability:
 
     @property
     def version(self) -> str:
-        return "0.3.0"
+        return "1.0.0b2"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面注册 PDF 异步执行器与委派工具。"""

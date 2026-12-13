@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tidaltolabs.agent_core import (
     AgentContext,
@@ -155,7 +155,7 @@ class RichCoverageProfiler:
         self.raw_headers = [str(h) for h in raw_headers]
         n = len(self.display_headers)
         if len(self.raw_headers) != n:
-            raise ValueError("display_headers and raw_headers must have equal length")
+            raise ValueError("display_headers 与 raw_headers 长度必须一致")
         self.col_count = n
         self.masked_flags = (
             [bool(m) for m in masked_flags] if len(masked_flags) == n else [False] * n
@@ -357,7 +357,7 @@ class StreamingDualSheetWorkbookWriter:
 
     def __init__(
         self,
-        output_path: Path | str,
+        output_path: Path | str | io.BytesIO,
         *,
         display_headers: Sequence[str],
         raw_headers: Sequence[str],
@@ -371,6 +371,7 @@ class StreamingDualSheetWorkbookWriter:
         escape_formulas: bool = True,
         id_header_keywords: Sequence[str] = _DEFAULT_ID_HEADER_KEYWORDS,
         scope_name_sanitizer: Callable[[str], str] | None = None,
+        summary_style: Literal["rich", "profile"] = "rich",
     ) -> None:
         try:
             import xlsxwriter
@@ -381,7 +382,10 @@ class StreamingDualSheetWorkbookWriter:
                 status_code=500,
             ) from exc
 
-        self.output_path = Path(output_path)
+        self._in_memory = isinstance(output_path, io.BytesIO)
+        self.output_path: Path | None = None if self._in_memory else Path(output_path)  # type: ignore[arg-type]
+        self._summary_style: Literal["rich", "profile"] = summary_style
+        self._column_profiler = StreamingCoverageProfiler(display_headers) if summary_style == "profile" else None
         self.title = str(title or "全量数据导出")
         self.space_name = (
             scope_name_sanitizer(space_name)
@@ -424,13 +428,16 @@ class StreamingDualSheetWorkbookWriter:
             for h in self.sheet_headers
         ]
         self._closed = False
+        wb_opts: dict[str, Any] = {
+            "constant_memory": True,
+            "strings_to_urls": False,
+            "strings_to_formulas": False,
+        }
+        if self._in_memory:
+            wb_opts["in_memory"] = True
         self._workbook: Any = xlsxwriter.Workbook(
-            str(self.output_path),
-            {
-                "constant_memory": True,
-                "strings_to_urls": False,
-                "strings_to_formulas": False,
-            },
+            output_path if self._in_memory else str(self.output_path),
+            wb_opts,
         )
         self._hdr_fmt = self._workbook.add_format(
             {
@@ -468,6 +475,8 @@ class StreamingDualSheetWorkbookWriter:
         """流式写入一批明细行并更新覆盖率画像，返回当前累计写入总行数。"""
         for row in rows:
             self.profiler.observe_row(row)
+            if self._column_profiler is not None:
+                self._column_profiler.observe_row(row)
             r_idx = self._next_row
             for c_idx in range(self.profiler.col_count):
                 val = row[c_idx] if c_idx < len(row) else None
@@ -569,10 +578,41 @@ class StreamingDualSheetWorkbookWriter:
             ws.write_string(r, 3, f"{item['non_null_rate']:.1f}%", self._cell_fmt)
             r += 1
 
+    def _write_profile_sheet(self, *, truncated: bool) -> list[dict[str, Any]]:
+        assert self._column_profiler is not None
+        profiles = self._column_profiler.finalize()
+        ws_prof = self._workbook.add_worksheet(self._summary_sheet_name)
+        ws_prof.freeze_panes(1, 0)
+        prof_headers = ["字段名", "非空行数", "总导出行数", "覆盖率(%)", "推断类型", "首条示例值"]
+        for c_idx, h in enumerate(prof_headers):
+            ws_prof.set_column(c_idx, c_idx, 18 if c_idx < 5 else 30)
+            ws_prof.write_string(0, c_idx, h, self._hdr_fmt)
+        for p_idx, prof in enumerate(profiles, start=1):
+            ws_prof.write_string(p_idx, 0, prof.column_name, self._cell_fmt)
+            ws_prof.write_number(p_idx, 1, prof.non_null_count, self._cell_fmt)
+            ws_prof.write_number(p_idx, 2, prof.total_rows, self._cell_fmt)
+            ws_prof.write_number(p_idx, 3, prof.coverage_pct, self._cell_fmt)
+            ws_prof.write_string(p_idx, 4, prof.inferred_type, self._cell_fmt)
+            ws_prof.write_string(p_idx, 5, prof.sample_value, self._cell_fmt)
+        meta_start = len(profiles) + 2
+        ws_prof.write_string(meta_start, 0, "导出标题", self._cell_fmt)
+        ws_prof.write_string(meta_start, 1, str(sanitize_spreadsheet_cell(self.title)), self._cell_fmt)
+        ws_prof.write_string(meta_start + 1, 0, "是否截断", self._cell_fmt)
+        ws_prof.write_string(meta_start + 1, 1, "是" if truncated else "否", self._cell_fmt)
+        return [
+            {
+                "column": p.column_name,
+                "nonNullCount": p.non_null_count,
+                "coveragePct": p.coverage_pct,
+                "inferredType": p.inferred_type,
+            }
+            for p in profiles
+        ]
+
     def close(self, *, truncated: bool = False) -> dict[str, Any]:
         """写入第二页覆盖率摘要、关闭并落盘 `.xlsx`，返回摘要字典。"""
         if self._closed:
-            raise RuntimeError("StreamingDualSheetWorkbookWriter already closed")
+            raise RuntimeError("StreamingDualSheetWorkbookWriter 已关闭，禁止重复调用")
         self._closed = True
         masked_hdrs = [h for h, flagged in zip(self.sheet_headers, self.masked_flags, strict=True) if flagged]
         summary = self.profiler.build_summary(
@@ -583,7 +623,10 @@ class StreamingDualSheetWorkbookWriter:
             limit_meta=self.limit_meta,
             masked_headers=masked_hdrs,
         )
-        self._write_summary_sheet(summary)
+        if self._summary_style == "profile" and self._column_profiler is not None:
+            summary["columnProfiles"] = self._write_profile_sheet(truncated=truncated)
+        else:
+            self._write_summary_sheet(summary)
         self._workbook.close()
         return summary
 
@@ -595,11 +638,12 @@ class StreamingDualSheetWorkbookWriter:
                 self._workbook.close()
             except Exception:
                 pass
-        try:
-            if self.output_path.exists():
-                os.unlink(self.output_path)
-        except OSError:
-            pass
+        if self.output_path is not None:
+            try:
+                if self.output_path.exists():
+                    os.unlink(self.output_path)
+            except OSError:
+                pass
 
 
 @dataclass(frozen=True)
@@ -701,80 +745,40 @@ class ExcelExportExecutor:
         if not columns:
             raise CoreError("EXCEL_EMPTY_COLUMNS", "导出表头列不能为空", status_code=400)
 
-        await progress("writing_workbook", 70, "正在以 XlsxWriter 流式双 Sheet 方式构建 Excel 工作簿")
-        try:
-            import xlsxwriter
-        except ImportError as exc:
-            raise CoreError(
-                "EXCEL_DEPENDENCY_MISSING",
-                "缺少 XlsxWriter 依赖，请执行 `pip install tidaltolabs-agent-plugins[excel]`。",
-                status_code=500,
-            ) from exc
-
+        await progress("writing_workbook", 70, "正在以 StreamingDualSheetWorkbookWriter 流式构建 Excel 工作簿")
         buf = io.BytesIO()
-        wb = xlsxwriter.Workbook(
+        writer = StreamingDualSheetWorkbookWriter(
             buf,
-            {
-                "constant_memory": True,
-                "in_memory": True,
-                "strings_to_formulas": False,
-                "strings_to_urls": False,
-            },
+            display_headers=columns,
+            raw_headers=columns,
+            title=title,
+            max_rows_limit=self._max_rows,
+            data_sheet_name=sheet_name,
+            summary_sheet_name=profile_sheet,
+            escape_formulas=True,
+            summary_style="profile",
         )
-        header_fmt = wb.add_format({"bold": True, "bg_color": "#F1F5F9", "border": 1})
-        ws = wb.add_worksheet(sheet_name)
-        ws.freeze_panes(1, 0)
-        for c_idx, col_name in enumerate(columns):
-            ws.set_column(c_idx, c_idx, max(12, min(42, display_width(str(col_name)) + 6)))
-            ws.write_string(0, c_idx, str(sanitize_spreadsheet_cell(col_name)), header_fmt)
 
-        profiler = StreamingCoverageProfiler(columns)
         exported_rows = 0
         truncated = False
-        for row in rows_iter:
-            if exported_rows >= self._max_rows:
-                truncated = True
-                break
-            row_seq = list(row)
-            profiler.observe_row(row_seq)
-            r_idx = exported_rows + 1
-            for c_idx in range(len(columns)):
-                raw_cell = row_seq[c_idx] if c_idx < len(row_seq) else ""
-                safe_cell = sanitize_spreadsheet_cell(raw_cell)
-                if isinstance(safe_cell, (int, float)) and not isinstance(safe_cell, bool):
-                    if math.isnan(safe_cell) or math.isinf(safe_cell):
-                        ws.write_string(r_idx, c_idx, "")
-                    else:
-                        ws.write_number(r_idx, c_idx, float(safe_cell) if isinstance(safe_cell, float) else safe_cell)
-                elif safe_cell is None:
-                    ws.write_string(r_idx, c_idx, "")
-                else:
-                    ws.write_string(r_idx, c_idx, str(safe_cell))
-            exported_rows += 1
+        batch: list[Sequence[Any]] = []
+        try:
+            for row in rows_iter:
+                if exported_rows >= self._max_rows:
+                    truncated = True
+                    break
+                batch.append(list(row))
+                exported_rows += 1
+                if len(batch) >= 256:
+                    writer.write_rows(batch)
+                    batch.clear()
+            if batch:
+                writer.write_rows(batch)
+            summary = writer.close(truncated=truncated)
+        except Exception:
+            writer.abort()
+            raise
 
-        # Sheet 2：数据覆盖率与字段画像
-        profiles = profiler.finalize()
-        ws_prof = wb.add_worksheet(profile_sheet)
-        ws_prof.freeze_panes(1, 0)
-        prof_headers = ["字段名", "非空行数", "总导出行数", "覆盖率(%)", "推断类型", "首条示例值"]
-        for c_idx, h in enumerate(prof_headers):
-            ws_prof.set_column(c_idx, c_idx, 18 if c_idx < 5 else 30)
-            ws_prof.write_string(0, c_idx, h, header_fmt)
-        for p_idx, prof in enumerate(profiles, start=1):
-            ws_prof.write_string(p_idx, 0, prof.column_name)
-            ws_prof.write_number(p_idx, 1, prof.non_null_count)
-            ws_prof.write_number(p_idx, 2, prof.total_rows)
-            ws_prof.write_number(p_idx, 3, prof.coverage_pct)
-            ws_prof.write_string(p_idx, 4, prof.inferred_type)
-            ws_prof.write_string(p_idx, 5, prof.sample_value)
-
-        meta_start = len(profiles) + 2
-        ws_prof.write_string(meta_start, 0, "导出标题")
-        ws_prof.write_string(meta_start, 1, str(sanitize_spreadsheet_cell(title)))
-        ws_prof.write_string(meta_start + 1, 0, "是否截断")
-        ws_prof.write_string(meta_start + 1, 1, "是" if truncated else "否")
-
-        wb.close()
         raw_bytes = buf.getvalue()
         safe_title = sanitize_export_filename(title, fallback="export")
         return ArtifactResult(
@@ -786,15 +790,7 @@ class ExcelExportExecutor:
                 "exportedRows": exported_rows,
                 "truncated": truncated,
                 "maxRowsLimit": self._max_rows,
-                "columnProfiles": [
-                    {
-                        "column": p.column_name,
-                        "nonNullCount": p.non_null_count,
-                        "coveragePct": p.coverage_pct,
-                        "inferredType": p.inferred_type,
-                    }
-                    for p in profiles
-                ],
+                "columnProfiles": summary.get("columnProfiles", []),
             },
         )
 
@@ -819,7 +815,7 @@ class ExcelExportCapability:
 
     @property
     def version(self) -> str:
-        return "0.3.0"
+        return "1.0.0b2"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """注册 Excel 执行器与全量导出委派工具。"""

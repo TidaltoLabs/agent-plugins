@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -53,26 +54,44 @@ class BoundedTtlCache(Generic[K, V]):
         ttl_seconds: float = 300.0,
         high_memory_ratio: float | None = 0.85,
         memory_ratio_reader: Callable[[], float | None] | None = None,
+        memory_check_interval_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._max_entries = max(1, int(max_entries))
         self._ttl_seconds = max(0.0, float(ttl_seconds))
         self._high_memory_ratio = high_memory_ratio
         self._memory_reader = memory_ratio_reader or read_cgroup_memory_ratio
+        default_interval = 5.0 if memory_ratio_reader is None else 0.0
+        self._memory_check_interval = max(
+            0.0,
+            float(default_interval if memory_check_interval_seconds is None else memory_check_interval_seconds),
+        )
         self._clock = clock or time.monotonic
+        self._lock = threading.RLock()
+        self._last_mem_check_at: float | None = None
+        self._last_mem_ratio: float | None = None
         self._entries: OrderedDict[K, tuple[V, float]] = OrderedDict()
 
     def _evict_expired(self, now: float) -> None:
-        if self._ttl_seconds <= 0:
-            return
         expired_keys = [k for k, (_, exp) in self._entries.items() if exp <= now]
         for k in expired_keys:
             self._entries.pop(k, None)
 
-    def _evict_if_memory_pressure(self) -> None:
+    def _evict_if_memory_pressure(self, now: float) -> None:
         if self._high_memory_ratio is None:
             return
-        ratio = self._memory_reader()
+        sampled = False
+        if (
+            self._last_mem_check_at is None
+            or self._memory_check_interval <= 0.0
+            or (now - self._last_mem_check_at) >= self._memory_check_interval
+        ):
+            self._last_mem_ratio = self._memory_reader()
+            self._last_mem_check_at = now
+            sampled = True
+        if not sampled:
+            return
+        ratio = self._last_mem_ratio
         if ratio is not None and ratio >= self._high_memory_ratio and len(self._entries) > 1:
             target = max(1, len(self._entries) // 2)
             while len(self._entries) > target:
@@ -80,38 +99,50 @@ class BoundedTtlCache(Generic[K, V]):
 
     def get(self, key: K) -> V | None:
         """读取有效缓存并刷新 LRU 访问序；过期或不存在返回 `None`。"""
-        item = self._entries.get(key)
-        if item is None:
-            return None
-        val, expires_at = item
-        now = self._clock()
-        if self._ttl_seconds > 0 and expires_at <= now:
-            self._entries.pop(key, None)
-            return None
-        self._entries.move_to_end(key)
-        return val
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            val, expires_at = item
+            now = self._clock()
+            if expires_at <= now:
+                self._entries.pop(key, None)
+                return None
+            self._entries.move_to_end(key)
+            return val
 
     def set(self, key: K, value: V, *, ttl_seconds: float | None = None) -> None:
         """写入或刷新缓存条目，按 TTL 与最大条目数/内存高水位执行驱逐。"""
-        now = self._clock()
-        self._evict_expired(now)
-        self._evict_if_memory_pressure()
-        eff_ttl = self._ttl_seconds if ttl_seconds is None else max(0.0, float(ttl_seconds))
-        expires_at = now + eff_ttl if eff_ttl > 0 else float("inf")
-        if key in self._entries:
-            self._entries.move_to_end(key)
-        self._entries[key] = (value, expires_at)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
+        with self._lock:
+            now = self._clock()
+            self._evict_expired(now)
+            self._evict_if_memory_pressure(now)
+            if ttl_seconds is None:
+                expires_at = now + self._ttl_seconds if self._ttl_seconds > 0 else float("inf")
+            else:
+                eff_ttl = max(0.0, float(ttl_seconds))
+                # ttl_seconds <= 0 直接删除旧条目并返回，避免先插入再挤出其他活跃键
+                if eff_ttl <= 0.0:
+                    self._entries.pop(key, None)
+                    return
+                expires_at = now + eff_ttl
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            self._entries[key] = (value, expires_at)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def delete(self, key: K) -> bool:
         """移除指定键，存在返回 `True`。"""
-        return self._entries.pop(key, None) is not None
+        with self._lock:
+            return self._entries.pop(key, None) is not None
 
     def clear(self) -> None:
         """清空全部缓存条目。"""
-        self._entries.clear()
+        with self._lock:
+            self._entries.clear()
 
     def __len__(self) -> int:
-        self._evict_expired(self._clock())
-        return len(self._entries)
+        with self._lock:
+            self._evict_expired(self._clock())
+            return len(self._entries)

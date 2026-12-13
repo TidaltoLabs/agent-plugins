@@ -147,6 +147,9 @@ class SessionDebounceBatcher(Generic[ItemT]):
         self._pending: dict[str, _PendingBatchState[ItemT]] = {}
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
+        self._draining = False
+        self._permanently_drained = False
+        self._drain_count = 0
 
     async def _resolve_delay(self, session_key: str) -> float:
         if callable(self._delay_resolver):
@@ -165,7 +168,15 @@ class SessionDebounceBatcher(Generic[ItemT]):
                 )
                 return
             if self._ack_fn is not None and batch.entry_ids:
-                await self._ack_fn(tuple(batch.entry_ids))
+                try:
+                    await self._ack_fn(tuple(batch.entry_ids))
+                except Exception:
+                    logger.warning(
+                        "[gateway_batcher] 会话 %s ACK 确认异常：%d 条",
+                        batch.session_key,
+                        len(batch.entry_ids),
+                        exc_info=True,
+                    )
         finally:
             # 必须在 ACK 之后才从在途登记簿注销；失败留 PEL 同样需注销避免阻塞后续重试
             if self._in_flight is not None and batch.entry_ids:
@@ -188,6 +199,8 @@ class SessionDebounceBatcher(Generic[ItemT]):
         """将新消息追加进会话去抖窗口，取消旧计时器并按动态延迟重排。"""
         delay = await self._resolve_delay(session_key)
         async with self._lock:
+            if self._draining:
+                raise RuntimeError("SessionDebounceBatcher 已进入排空状态，拒绝接收新消息。")
             if self._in_flight is not None and entry_id is not None:
                 self._in_flight.mark(entry_id)
 
@@ -216,35 +229,51 @@ class SessionDebounceBatcher(Generic[ItemT]):
         *,
         timeout_seconds: float = 25.0,
         cancel_grace_seconds: float = 5.0,
+        permanent: bool = False,
     ) -> int:
-        """优雅排空：立即消化还在睡眠的去抖批次，随后等待已开跑批次收尾或带宽限取消。"""
+        """优雅排空：支持并发 drain 计数保护，并将待处理批次纳入 `timeout_seconds` 超时监管。"""
         async with self._lock:
+            self._drain_count += 1
+            self._draining = True
+            if permanent:
+                self._permanently_drained = True
             pending_items = list(self._pending.items())
             self._pending.clear()
             for _, state in pending_items:
                 if state.timer is not None and not state.timer.done():
                     state.timer.cancel()
 
-        for _, state in pending_items:
-            if state.timer is not None:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await state.timer
+        try:
+            for _, state in pending_items:
+                if state.timer is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await state.timer
 
-        processed_pending = 0
-        for _, state in pending_items:
-            processed_pending += 1
-            await self._process_batch(state.batch)
+            drain_tasks: list[asyncio.Task[Any]] = []
+            for _, state in pending_items:
+                t = asyncio.create_task(self._process_batch(state.batch))
+                drain_tasks.append(t)
+                self._active_tasks.add(t)
+                t.add_done_callback(self._active_tasks.discard)
 
-        running = [t for t in self._active_tasks if not t.done()]
-        if running:
-            _, timed_out = await asyncio.wait(running, timeout=max(0.0, float(timeout_seconds)))
-            if timed_out:
-                for task in timed_out:
-                    task.cancel()
-                await asyncio.wait(timed_out, timeout=max(0.0, float(cancel_grace_seconds)))
-                logger.warning("[gateway_batcher] drain 超时强制取消 %d 个在途批次任务", len(timed_out))
+            running = list({t for t in self._active_tasks if not t.done()})
+            if running:
+                done, timed_out = await asyncio.wait(running, timeout=max(0.0, float(timeout_seconds)))
+                if timed_out:
+                    for task in timed_out:
+                        task.cancel()
+                    await asyncio.wait(timed_out, timeout=max(0.0, float(cancel_grace_seconds)))
+                    logger.warning("[gateway_batcher] drain 超时强制取消 %d 个在途批次任务", len(timed_out))
+                for t in done:
+                    if not t.cancelled():
+                        _ = t.result()
 
-        return processed_pending
+            return len(drain_tasks)
+        finally:
+            async with self._lock:
+                self._drain_count = max(0, self._drain_count - 1)
+                if not self._permanently_drained and self._drain_count == 0:
+                    self._draining = False
 
 
 class TurnClaimHeartbeat:

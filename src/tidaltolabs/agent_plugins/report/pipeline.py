@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection
@@ -100,6 +101,7 @@ class DeepReportExecutor:
         draft_prompt_builder: DraftPromptBuilderFn | None = None,
         chat_options_builder: ReportChatOptionsBuilderFn | None = None,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+        allow_fallback_on_error: bool = False,
     ) -> None:
         self._chat_slot = chat_slot
         self._collector = evidence_collector
@@ -109,16 +111,23 @@ class DeepReportExecutor:
         self._draft_prompt_builder = draft_prompt_builder
         self._chat_options_builder = chat_options_builder
         self._is_cancelled = is_cancelled
+        self._allow_fallback_on_error = allow_fallback_on_error
 
     @property
     def task_kind(self) -> str:
         return "deep_report"
 
-    async def _check_cancelled(self) -> None:
-        if self._is_cancelled is not None and await self._is_cancelled():
-            raise asyncio.CancelledError("深度报告任务已被取消")
+    async def _check_cancelled(self, ctx: AgentContext | None = None) -> None:
+        cancel_probe = ctx.extras.get("_is_cancelled") if ctx is not None else None
+        probe = cancel_probe if callable(cancel_probe) else self._is_cancelled
+        if callable(probe):
+            res = probe()
+            if inspect.isawaitable(res):
+                res = await res
+            if res:
+                raise asyncio.CancelledError("深度报告任务已被取消")
 
-    async def _try_complete_llm(
+    async def _complete_llm(
         self,
         ctx: AgentContext,
         system_prompt: str,
@@ -138,8 +147,13 @@ class DeepReportExecutor:
                 [LlmMessage.text("system", system_prompt), LlmMessage.text("user", user_prompt)],
                 options=opts,
             )
-            return resp.content.strip() or None
+            text = resp.content.strip()
+            if not text and not self._allow_fallback_on_error:
+                raise CoreError("REPORT_EMPTY_LLM_RESPONSE", f"深度报告 {stage} 阶段模型返回空响应", status_code=502)
+            return text or None
         except Exception:
+            if not self._allow_fallback_on_error:
+                raise
             return None
 
     async def run(
@@ -154,7 +168,7 @@ class DeepReportExecutor:
         output_format = str(payload.get("output_format") or "markdown").lower()
         title = str(payload.get("title") or f"{topic[:24]}专项报告")
 
-        await self._check_cancelled()
+        await self._check_cancelled(ctx)
         # 阶段 1：规划分析大纲
         await progress("plan", 15, f"正在规划《{title}》分析提纲")
         plan_sys, plan_usr = (
@@ -165,11 +179,11 @@ class DeepReportExecutor:
                 f"专题：{topic}",
             )
         )
-        outline = await self._try_complete_llm(ctx, plan_sys, plan_usr, stage="plan", payload=payload)
+        outline = await self._complete_llm(ctx, plan_sys, plan_usr, stage="plan", payload=payload)
         if outline is None:
             outline = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 结论与行动建议"
 
-        await self._check_cancelled()
+        await self._check_cancelled(ctx)
         # 阶段 2：外部证据采集（完全通过注入回调解锁特定业务数据）
         await progress("gather", 45, "正在采集并整合多维分析证据")
         if self._collector is not None:
@@ -177,7 +191,7 @@ class DeepReportExecutor:
         else:
             evidence = str(payload.get("evidence_context") or f"围绕「{topic}」的核查上下文与既定事实。")
 
-        await self._check_cancelled()
+        await self._check_cancelled(ctx)
         # 阶段 3：成稿生成
         await progress("draft", 75, "正在撰写正文并合成可视化图表")
         draft_sys, draft_usr = (
@@ -188,11 +202,11 @@ class DeepReportExecutor:
                 f"标题：{title}\n提纲：\n{outline}\n\n事实证据：\n{evidence}",
             )
         )
-        draft = await self._try_complete_llm(ctx, draft_sys, draft_usr, stage="draft", payload=payload)
+        draft = await self._complete_llm(ctx, draft_sys, draft_usr, stage="draft", payload=payload)
         if draft is None:
             draft = f"# {title}\n\n## 一、规划大纲\n{outline}\n\n## 二、事实证据\n{evidence}\n"
 
-        await self._check_cancelled()
+        await self._check_cancelled(ctx)
         # 阶段 4：图表与结构图围栏安全校验及产物导出
         await progress("validate_and_export", 95, "正在校验图表/结构图安全性并封装交付物")
         cleaned_md, chart_cnt, mermaid_cnt = sanitize_report_markdown(draft)
@@ -203,19 +217,20 @@ class DeepReportExecutor:
             "format": output_format,
         }
 
+        safe_name = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", title).replace("..", "_").strip(" ._") or "report"
         if output_format == "pdf" and self._pdf_client is not None:
             pdf_bytes = await self._pdf_client.render_pdf(
                 PdfRenderRequest(markdown=cleaned_md, title=title, theme=self._default_theme)
             )
             return ArtifactResult(
-                filename=f"{title}.pdf",
+                filename=f"{safe_name}.pdf",
                 mime_type="application/pdf",
                 content=pdf_bytes,
                 summary_payload=summary_meta,
             )
 
         return ArtifactResult(
-            filename=f"{title}.md",
+            filename=f"{safe_name}.md",
             mime_type="text/markdown",
             content=cleaned_md.encode("utf-8"),
             summary_payload=summary_meta,
@@ -304,7 +319,7 @@ class ReportCapability:
         chat_slot: str = "chat.main",
         evidence_collector: EvidenceCollectorFn | None = None,
         pdf_client: PdfRenderClient | None = None,
-        enable_fast_route: bool = True,
+        enable_fast_route: bool = False,
         modes: tuple[str, ...] = (),
     ) -> None:
         self._chat_slot = chat_slot
@@ -319,7 +334,7 @@ class ReportCapability:
 
     @property
     def version(self) -> str:
-        return "0.1.0"
+        return "1.0.0b2"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面挂载深度报告异步执行器、委派工具及去重守卫 Hook。"""

@@ -13,17 +13,28 @@ _KEPT_CONTROLS = frozenset({"\t", "\n", "\r"})
 _INVISIBLE_FILLERS = frozenset({"\u115f", "\u1160", "\u2800"})
 
 
+def _normalize_with_mapping(text: str) -> tuple[str, list[int]]:
+    """执行 NFKC 归一化与不可见符剔除，并同步记录每个归一化字符对应的原文索引范围起点。"""
+    if not text:
+        return "", []
+    chars: list[str] = []
+    orig_indices: list[int] = []
+    for orig_idx, raw_ch in enumerate(text):
+        # 先 NFKC 展开再统一小写，再剔除隐形字符与音标（防土语 \u0130 -> i\u0307 破坏长度对称或绕过）
+        folded = unicodedata.normalize("NFKC", raw_ch).lower()
+        for ch in folded:
+            if ch not in _INVISIBLE_FILLERS and (
+                unicodedata.category(ch) not in _STRIPPED_CATEGORIES or ch in _KEPT_CONTROLS
+            ):
+                chars.append(ch)
+                orig_indices.append(orig_idx)
+    return "".join(chars), orig_indices
+
+
 def normalize_for_safety(text: str) -> str:
     """对文本执行 NFKC 归一化、剔除不可见混淆码点并统一小写，用于安全匹配副本。"""
-    if not text:
-        return ""
-    folded = unicodedata.normalize("NFKC", text)
-    return "".join(
-        ch
-        for ch in folded
-        if ch not in _INVISIBLE_FILLERS
-        and (unicodedata.category(ch) not in _STRIPPED_CATEGORIES or ch in _KEPT_CONTROLS)
-    ).lower()
+    normalized, _ = _normalize_with_mapping(text)
+    return normalized
 
 
 class AhoCorasickMatcher:
@@ -72,17 +83,26 @@ class AhoCorasickMatcher:
                     if pat not in self._output[child]:
                         self._output[child].append(pat)
 
-    def scan(self, text: str) -> list[str]:
-        """扫描输入文本并返回命中的归一化词条有序列表（空列表表示未命中）。"""
-        normalized = normalize_for_safety(text)
+    def scan_spans(self, text: str) -> list[tuple[int, int, str]]:
+        """扫描输入文本并返回映射回原文坐标的 `(orig_start, orig_end, hit_word)` 有序命中区间列表。"""
+        normalized, orig_indices = _normalize_with_mapping(text)
         if not normalized:
             return []
         node = 0
-        hits: set[str] = set()
-        for ch in normalized:
+        spans: list[tuple[int, int, str]] = []
+        n_orig = len(text)
+        for idx, ch in enumerate(normalized):
             while node != 0 and ch not in self._children[node]:
                 node = self._fail[node]
             node = self._children[node].get(ch, 0)
-            if self._output[node]:
-                hits.update(self._output[node])
-        return sorted(hits)
+            for pat in self._output[node]:
+                norm_start = max(0, idx - len(pat) + 1)
+                orig_start = orig_indices[norm_start]
+                orig_end = min(n_orig, orig_indices[idx] + 1)
+                spans.append((orig_start, orig_end, pat))
+        spans.sort(key=lambda item: (item[0], item[1], item[2]))
+        return spans
+
+    def scan(self, text: str) -> list[str]:
+        """扫描输入文本并返回命中的归一化词条有序列表（空列表表示未命中）。"""
+        return sorted({pat for _, _, pat in self.scan_spans(text)})

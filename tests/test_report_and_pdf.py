@@ -261,7 +261,9 @@ async def test_report_capability_four_stages_fast_route_and_gate() -> None:
 
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    app.register_capability(ReportCapability(evidence_collector=collector, pdf_client=pdf_client))
+    app.register_capability(
+        ReportCapability(evidence_collector=collector, pdf_client=pdf_client, enable_fast_route=True)
+    )
 
     # 1. 快车道路由命中 "生成专项报告" 直接下发 async_task_created
     frames = [

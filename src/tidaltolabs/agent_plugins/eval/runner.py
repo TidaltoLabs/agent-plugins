@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,9 @@ from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
     DonePayload,
     ErrorPayload,
+    HitlRequestEventPayload,
+    HitlRequestPayload,
+    PhaseChangedPayload,
     StepEndPayload,
     StepStartPayload,
     parse_sse_frame,
@@ -29,6 +33,7 @@ from tidaltolabs.agent_plugins.eval.rules import (
     EvalUsageSummary,
     RuleTurnResult,
 )
+from tidaltolabs.agent_plugins.eval.trace import DecisionTraceCollector, summarize_trace_events
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,10 @@ class EvalCaseResult:
     tool_results: tuple[tuple[str, str], ...] = ()
     completion_tokens: int = 0
     case_metadata: dict[str, Any] = field(default_factory=dict)
+    pending_confirm: tuple[str, dict[str, Any]] | None = None
+    trace_events: tuple[dict[str, Any], ...] = ()
+    transitions: tuple[dict[str, Any], ...] = ()
+    llm_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -147,15 +156,24 @@ def case_result_to_rule_turn(
 ) -> RuleTurnResult:
     """将 EvalCaseResult 无损转换为 EvalRuleEngine 所需的 RuleTurnResult 载体。"""
     telem = result.telemetry or {}
-    llm_calls = int(telem.get("llmCalls") or telem.get("llm_calls") or 0)
+    llm_calls = result.llm_calls or int(telem.get("llmCalls") or telem.get("llm_calls") or 0)
+    trace_list: list[dict[str, Any]] = [dict(ev) for ev in result.trace_events]
+    seen_event_names = {str(ev.get("event") or ev.get("name") or "") for ev in trace_list}
+    for ev_name in result.events:
+        if ev_name not in seen_event_names:
+            trace_list.append({"event": ev_name})
+            seen_event_names.add(ev_name)
+    for tr in result.transitions:
+        trace_list.append({"event": "phase_changed", **tr})
+
     # 追踪事件为空时不得传入空 EvalTraceView，避免 EvalRuleEngine 误判追踪缺失
     trace = (
         EvalTraceView(
-            events=tuple({"event": e} for e in result.events),
+            events=tuple(trace_list),
             tool_sequence=tuple(name for name, _ in result.tool_calls),
             model_calls=llm_calls,
         )
-        if result.events
+        if trace_list
         else None
     )
     usage = EvalUsageSummary(
@@ -167,6 +185,7 @@ def case_result_to_rule_turn(
         reply=result.response_text,
         user_text=result.user_text if user_text is None else user_text,
         tool_calls=result.tool_calls,
+        pending_confirm=result.pending_confirm,
         seconds=result.latency_ms / 1000.0,
         tool_results=result.tool_results,
         trace=trace,
@@ -228,7 +247,7 @@ def suite_report_to_baseline(
             f"{r.case_id}:{r.user_text}".encode()
         ).hexdigest()[:16]
         telem = r.telemetry or {}
-        llm_calls = int(telem.get("llmCalls") or telem.get("llm_calls") or 0)
+        llm_calls = int(r.llm_calls or telem.get("llmCalls") or telem.get("llm_calls") or 0)
         judge_obj = telem.get("judge")
 
         run_entry: dict[str, Any] = {
@@ -259,6 +278,15 @@ def suite_report_to_baseline(
     return build_eval_baseline(runs, suite=suite, note=note, harness_sha=harness_sha)
 
 
+def _extract_hitl_pending_confirm(payload: HitlRequestPayload | HitlRequestEventPayload) -> tuple[str, dict[str, Any]]:
+    """从 HITL 请求载荷（流式事件或快照）提取 `(tool_name, args_map)` 用于规则引擎 `pending_confirm` 核验。"""
+    hitl_meta = dict(payload.metadata or {})
+    tool_name = str(hitl_meta.get("toolName") or hitl_meta.get("tool_name") or payload.kind)
+    raw_args = hitl_meta.get("args") or hitl_meta.get("arguments")
+    args_map = dict(raw_args) if isinstance(raw_args, Mapping) else hitl_meta
+    return tool_name, args_map
+
+
 class GoldenEvalRunner:
     """并发驱动 AgentRuntimeApp.run_turn 执行黄金评测集并生成诊断报告。"""
 
@@ -269,15 +297,26 @@ class GoldenEvalRunner:
         concurrency: int = 4,
         rule_engine: EvalRuleEngine | None = None,
         judge: LlmReplyJudge | None = None,
+        trace_collector: DecisionTraceCollector | None = None,
+        judge_timeout_seconds: float = 30.0,
     ) -> None:
         self._app = app
         self._concurrency = max(1, concurrency)
         self._rule_engine = rule_engine
         self._judge = judge
+        self._trace_collector = trace_collector
+        self._judge_timeout_seconds = max(0.05, float(judge_timeout_seconds))
 
-    async def _run_one(self, case: EvalCase, sem: asyncio.Semaphore) -> EvalCaseResult:
+    async def _run_one(
+        self,
+        case: EvalCase,
+        sem: asyncio.Semaphore,
+        *,
+        suite_collector: DecisionTraceCollector | None = None,
+    ) -> EvalCaseResult:
         async with sem:
             t0 = time.perf_counter()
+            run_id = f"eval_{uuid.uuid4().hex[:10]}"
             events: list[str] = []
             chunks: list[str] = []
             finish_reason: str | None = None
@@ -289,18 +328,34 @@ class GoldenEvalRunner:
             tool_calls: list[tuple[str, dict[str, Any]]] = []
             tool_results: list[tuple[str, str]] = []
             step_names: dict[str, str] = {}
+            pending_confirm: tuple[str, dict[str, Any]] | None = None
+            transitions: list[dict[str, Any]] = []
+            llm_calls_counted = 0
+
+            owns_local = suite_collector is None and self._trace_collector is None
+            collector = suite_collector or self._trace_collector or DecisionTraceCollector()
+            kernel = getattr(self._app, "kernel", None)
+            if owns_local and kernel is not None and callable(getattr(kernel, "add_transition_listener", None)):
+                kernel.add_transition_listener(collector)
 
             try:
                 async for frame in self._app.run_turn(
                     TurnInput(message=case.prompt, mode=case.mode, metadata=dict(case.metadata)),
                     user_id=case.user_id,
                     username=case.username,
+                    run_id=run_id,
                 ):
                     events.append(frame.event)
                     if isinstance(frame.payload, ContentDeltaPayload):
                         chunks.append(frame.payload.delta)
                     elif frame.event == "content_reset":
                         chunks.clear()
+                    elif isinstance(frame.payload, PhaseChangedPayload):
+                        transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
+                        if frame.payload.to_phase == "call_llm" and not frame.payload.is_subagent:
+                            llm_calls_counted += 1
+                    elif isinstance(frame.payload, (HitlRequestEventPayload, HitlRequestPayload)):
+                        pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                     elif isinstance(frame.payload, StepStartPayload):
                         step_names[frame.payload.step_id] = frame.payload.tool_name
                         tool_calls.append((frame.payload.tool_name, dict(frame.payload.args_summary or {})))
@@ -320,6 +375,17 @@ class GoldenEvalRunner:
                         failures.append(f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}")
             except Exception as exc:
                 failures.append(f"运行抛出未捕获异常: {exc}")
+            finally:
+                if (
+                    owns_local
+                    and kernel is not None
+                    and callable(getattr(kernel, "remove_transition_listener", None))
+                ):
+                    kernel.remove_transition_listener(collector)
+
+            collected_events = tuple(dict(item) for item in summarize_trace_events(collector.get_events(run_id)))
+            telem_llm_calls = int(telemetry.get("llmCalls") or telemetry.get("llm_calls") or 0)
+            eff_llm_calls = max(llm_calls_counted, telem_llm_calls)
 
             return await _finalize_case_result(
                 case,
@@ -334,14 +400,32 @@ class GoldenEvalRunner:
                 telemetry=telemetry,
                 tool_calls=tuple(tool_calls),
                 tool_results=tuple(tool_results),
+                pending_confirm=pending_confirm,
+                trace_events=collected_events,
+                transitions=tuple(transitions),
+                llm_calls=eff_llm_calls,
                 rule_engine=self._rule_engine,
                 judge=self._judge,
+                judge_timeout_seconds=self._judge_timeout_seconds,
             )
 
     async def run(self, cases: list[EvalCase] | tuple[EvalCase, ...]) -> EvalSuiteReport:
-        """执行全部黄金评测用例并返回聚合报告。"""
+        """执行全部黄金评测用例并返回聚合报告（suite 级复用单一 DecisionTraceCollector 监听器）。"""
         sem = asyncio.Semaphore(self._concurrency)
-        results = list(await asyncio.gather(*(self._run_one(c, sem) for c in cases)))
+        owns_suite_collector = self._trace_collector is None
+        suite_collector = self._trace_collector or DecisionTraceCollector()
+        kernel = getattr(self._app, "kernel", None)
+        attached = False
+        if owns_suite_collector and kernel is not None and callable(getattr(kernel, "add_transition_listener", None)):
+            kernel.add_transition_listener(suite_collector)
+            attached = True
+        try:
+            results = list(
+                await asyncio.gather(*(self._run_one(c, sem, suite_collector=suite_collector) for c in cases))
+            )
+        finally:
+            if attached and kernel is not None and callable(getattr(kernel, "remove_transition_listener", None)):
+                kernel.remove_transition_listener(suite_collector)
 
         total = len(results)
         passed = sum(1 for r in results if r.passed)
@@ -383,8 +467,13 @@ async def _finalize_case_result(
     telemetry: dict[str, Any],
     tool_calls: tuple[tuple[str, dict[str, Any]], ...],
     tool_results: tuple[tuple[str, str], ...],
+    pending_confirm: tuple[str, dict[str, Any]] | None = None,
+    trace_events: tuple[dict[str, Any], ...] = (),
+    transitions: tuple[dict[str, Any], ...] = (),
+    llm_calls: int = 0,
     rule_engine: EvalRuleEngine | None = None,
     judge: LlmReplyJudge | None = None,
+    judge_timeout_seconds: float = 30.0,
 ) -> EvalCaseResult:
     base_res = _evaluate_case_assertions(
         case,
@@ -399,6 +488,10 @@ async def _finalize_case_result(
         completion_tokens=completion_tokens,
         tool_calls=tool_calls,
         tool_results=tool_results,
+        pending_confirm=pending_confirm,
+        trace_events=trace_events,
+        transitions=transitions,
+        llm_calls=llm_calls,
     )
     all_failures = list(base_res.failure_reasons)
     merged_tel = dict(base_res.telemetry)
@@ -413,11 +506,20 @@ async def _finalize_case_result(
         merged_tel["lexicalFailures"] = list(rule_ev.lexical_failures)
 
     if judge is not None and full_text.strip():
-        j_res = await judge.evaluate(
-            question=case.prompt,
-            reply=full_text,
-            tool_results=tool_results,
-        )
+        timeout_fn = getattr(judge, "evaluate_with_timeout", None)
+        if callable(timeout_fn):
+            j_res = await timeout_fn(
+                timeout_seconds=judge_timeout_seconds,
+                question=case.prompt,
+                reply=full_text,
+                tool_results=tool_results,
+            )
+        else:
+            j_res = await judge.evaluate(
+                question=case.prompt,
+                reply=full_text,
+                tool_results=tool_results,
+            )
         merged_tel["judge"] = j_res.to_dict()
 
     return EvalCaseResult(
@@ -436,6 +538,10 @@ async def _finalize_case_result(
         tool_results=base_res.tool_results,
         completion_tokens=base_res.completion_tokens,
         case_metadata=base_res.case_metadata,
+        pending_confirm=base_res.pending_confirm,
+        trace_events=base_res.trace_events,
+        transitions=base_res.transitions,
+        llm_calls=base_res.llm_calls,
     )
 
 
@@ -453,6 +559,10 @@ def _evaluate_case_assertions(
     completion_tokens: int = 0,
     tool_calls: tuple[tuple[str, dict[str, Any]], ...] = (),
     tool_results: tuple[tuple[str, str], ...] = (),
+    pending_confirm: tuple[str, dict[str, Any]] | None = None,
+    trace_events: tuple[dict[str, Any], ...] = (),
+    transitions: tuple[dict[str, Any], ...] = (),
+    llm_calls: int = 0,
 ) -> EvalCaseResult:
     for exp in case.expected_substrings:
         if exp not in full_text:
@@ -481,11 +591,15 @@ def _evaluate_case_assertions(
         tool_results=tool_results,
         completion_tokens=completion_tokens,
         case_metadata=dict(case.metadata),
+        pending_confirm=pending_confirm,
+        trace_events=trace_events,
+        transitions=transitions,
+        llm_calls=llm_calls,
     )
 
 
 class RemoteSseEvalRunner:
-    """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（支持 18 类标准 SSE v1 解析）。"""
+    """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（支持 19 类标准 SSE v1 解析）。"""
 
     def __init__(
         self,
@@ -498,6 +612,7 @@ class RemoteSseEvalRunner:
         timeout_seconds: float = 60.0,
         rule_engine: EvalRuleEngine | None = None,
         judge: LlmReplyJudge | None = None,
+        judge_timeout_seconds: float = 30.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._stream_path = stream_path if stream_path.startswith("/") else f"/{stream_path}"
@@ -507,6 +622,7 @@ class RemoteSseEvalRunner:
         self._concurrency = max(1, concurrency)
         self._rule_engine = rule_engine
         self._judge = judge
+        self._judge_timeout_seconds = max(0.05, float(judge_timeout_seconds))
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -526,6 +642,9 @@ class RemoteSseEvalRunner:
             tool_calls: list[tuple[str, dict[str, Any]]] = []
             tool_results: list[tuple[str, str]] = []
             step_names: dict[str, str] = {}
+            pending_confirm: tuple[str, dict[str, Any]] | None = None
+            transitions: list[dict[str, Any]] = []
+            llm_calls_counted = 0
 
             body = {
                 "message": case.prompt,
@@ -539,55 +658,72 @@ class RemoteSseEvalRunner:
                         failures.append(f"HTTP 状态异常: {resp.status_code}")
                     else:
                         block_lines: list[str] = []
+
+                        def _consume_block(raw_block: str) -> None:
+                            nonlocal finish_reason, prompt_tokens, completion_tokens, cached_tokens
+                            nonlocal telemetry, pending_confirm, llm_calls_counted
+                            if raw_block.startswith(":"):
+                                return
+                            frame = parse_sse_frame(raw_block)
+                            events.append(frame.event)
+                            if isinstance(frame.payload, ContentDeltaPayload):
+                                chunks.append(frame.payload.delta)
+                            elif frame.event == "content_reset":
+                                chunks.clear()
+                            elif isinstance(frame.payload, PhaseChangedPayload):
+                                transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
+                                if frame.payload.to_phase == "call_llm" and not frame.payload.is_subagent:
+                                    llm_calls_counted += 1
+                            elif isinstance(frame.payload, (HitlRequestEventPayload, HitlRequestPayload)):
+                                pending_confirm = _extract_hitl_pending_confirm(frame.payload)
+                            elif isinstance(frame.payload, StepStartPayload):
+                                step_names[frame.payload.step_id] = frame.payload.tool_name
+                                tool_calls.append(
+                                    (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
+                                )
+                            elif isinstance(frame.payload, StepEndPayload):
+                                t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
+                                obs_summary = (
+                                    frame.payload.summary or frame.payload.error_code or frame.payload.status
+                                )
+                                tool_results.append((t_name, str(obs_summary)))
+                            elif isinstance(frame.payload, DonePayload):
+                                finish_reason = frame.payload.finish_reason
+                                usage = frame.payload.usage or {}
+                                prompt_tokens = int(
+                                    usage.get("promptTokens") or usage.get("prompt_tokens") or 0
+                                )
+                                completion_tokens = int(
+                                    usage.get("completionTokens") or usage.get("completion_tokens") or 0
+                                )
+                                cached_tokens = int(
+                                    usage.get("cachedTokens") or usage.get("cached_tokens") or 0
+                                )
+                                if isinstance(frame.payload.telemetry, Mapping):
+                                    telemetry = dict(frame.payload.telemetry)
+                            elif isinstance(frame.payload, ErrorPayload):
+                                failures.append(
+                                    f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}"
+                                )
+
                         async for raw_line in resp.aiter_lines():
                             line = raw_line.rstrip("\r")
                             if not line:
                                 if block_lines:
-                                    raw_block = "\n".join(block_lines) + "\n\n"
+                                    _consume_block("\n".join(block_lines) + "\n\n")
                                     block_lines.clear()
-                                    if raw_block.startswith(":"):
-                                        continue
-                                    frame = parse_sse_frame(raw_block)
-                                    events.append(frame.event)
-                                    if isinstance(frame.payload, ContentDeltaPayload):
-                                        chunks.append(frame.payload.delta)
-                                    elif frame.event == "content_reset":
-                                        chunks.clear()
-                                    elif isinstance(frame.payload, StepStartPayload):
-                                        step_names[frame.payload.step_id] = frame.payload.tool_name
-                                        tool_calls.append(
-                                            (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
-                                        )
-                                    elif isinstance(frame.payload, StepEndPayload):
-                                        t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
-                                        obs_summary = (
-                                            frame.payload.summary or frame.payload.error_code or frame.payload.status
-                                        )
-                                        tool_results.append((t_name, str(obs_summary)))
-                                    elif isinstance(frame.payload, DonePayload):
-                                        finish_reason = frame.payload.finish_reason
-                                        usage = frame.payload.usage or {}
-                                        prompt_tokens = int(
-                                            usage.get("promptTokens") or usage.get("prompt_tokens") or 0
-                                        )
-                                        completion_tokens = int(
-                                            usage.get("completionTokens") or usage.get("completion_tokens") or 0
-                                        )
-                                        cached_tokens = int(
-                                            usage.get("cachedTokens") or usage.get("cached_tokens") or 0
-                                        )
-                                        if isinstance(frame.payload.telemetry, Mapping):
-                                            telemetry = dict(frame.payload.telemetry)
-                                    elif isinstance(frame.payload, ErrorPayload):
-                                        failures.append(
-                                            f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}"
-                                        )
                             elif line.startswith(":"):
                                 continue
                             else:
                                 block_lines.append(line)
+                        if block_lines:
+                            _consume_block("\n".join(block_lines) + "\n\n")
+                            block_lines.clear()
             except Exception as exc:
                 failures.append(f"远端 SSE 请求异常: {exc}")
+
+            telem_llm_calls = int(telemetry.get("llmCalls") or telemetry.get("llm_calls") or 0)
+            eff_llm_calls = max(llm_calls_counted, telem_llm_calls)
 
             return await _finalize_case_result(
                 case,
@@ -602,8 +738,12 @@ class RemoteSseEvalRunner:
                 telemetry=telemetry,
                 tool_calls=tuple(tool_calls),
                 tool_results=tuple(tool_results),
+                pending_confirm=pending_confirm,
+                transitions=tuple(transitions),
+                llm_calls=eff_llm_calls,
                 rule_engine=self._rule_engine,
                 judge=self._judge,
+                judge_timeout_seconds=self._judge_timeout_seconds,
             )
 
     async def run(self, cases: Sequence[EvalCase]) -> EvalSuiteReport:

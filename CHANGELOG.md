@@ -2,6 +2,17 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.2] - 2026-12-13
+
+### 新增与加固
+- 核心底座依赖全部升级对齐 `tidaltolabs-agent-protocol>=1.0.0b2`、`tidaltolabs-agent-llm>=1.0.0b2`、`tidaltolabs-agent-core>=1.0.0b2` 与 `tidaltolabs-agent-runtime>=1.0.0b2`；
+- **新增官方 `StateReconciler` 扩展插件（`gateway.GatewayQuotaReconciler`）**：在步前协调阶段以 `run_id` 幂等扣减用户自然日配额，支持超限 `429` 阻断（`DAILY_QUOTA_EXCEEDED`）或上下文预算优雅降级；
+- **`[safety]` 长文本绕过与 `fail_closed` 加固**：`AhoCorasickMatcher.scan_spans()` 返回精确命中区间，`SemanticSafetyRechecker` 采用围绕命中区间的多不重叠滑窗抽取（覆盖长前缀后的末尾注入）取代 `text[:2000]` 截断，`recheck()` 外层异常 100% 收口为 `fail_closed` 并对 `evaluate()` 报错脱敏；
+- **`[scheduler]` 租户隔离与调度鲁棒性**：`schedule_list_jobs` / `schedule_toggle_job` 严格按 `ctx.user_id` 隔离并校验属主（禁止越权返 `JOB_ACCESS_DENIED`），支持 `cron_expr` 与 `timezone`；`build_headless_schedule_trigger` 补齐 `content_reset` 清草稿与 `ErrorPayload` 抛错使调度器记录 `failed`；
+- **`[eval]` 真 LT 契约闭环**：`DecisionTraceCollector` / `summarize_trace_events()` 平铺 `fields` 并记录 `subagent_id`、`GoldenEvalRunner` / `RemoteSseEvalRunner` 自动采集 `phase_changed`、`HitlRequestEventPayload`、`llm_calls` 并改调 `judge.evaluate_with_timeout()`；`CoverageGuard` 切换公开 `registry.list_all_specs()`；`KernelBoundaryGuard` 强化静态 `+` 拼接与 `f-string` 及顶层 `side_table` 扫描；
+- **`[gateway]` 并发与内存治理**：`DailyTurnQuotaGuard.charge()` 优先调用单步原子 `charge_once`（`InMemoryQuotaStore` 锁保护 + LRU 淘汰，`RedisQuotaStoreAdapter` 单条 Lua 脚本）；`BoundedTtlCache` 增加 `RLock`、修复 `set(..., ttl_seconds=0)` 单条立即过期、cgroup 读取默认 5s 节流；`SessionDebounceBatcher.drain()` 支持排空拒收新请求（含 `permanent` 模式）并记录 `_ack_fn` 异常日志；
+- **`[excel]` / `[report]` / `[im]` / `[pdf]` 收口**：`ExcelExportExecutor` 复用到 `StreamingDualSheetWorkbookWriter`（修复超 11 位长数字精度失真，移除可选依赖里多余 `openpyxl`）；`DeepReportExecutor` 移除吞异常假报告并隔离每上下文 `_is_cancelled`、`ReportCapability` 默认关闭关键词快车道 `enable_fast_route=False`；`ThrottledCardStreamSink` 处理 `error` 帧与 `max_preview_chars` 上限；`pdf/client.py` 清理死代码并复用 `normalize_pdf_filename`。
+
 ## [1.0.0-beta.1] - 2026-12-13
 
 ### 新增

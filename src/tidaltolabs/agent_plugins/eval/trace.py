@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from tidaltolabs.agent_core import TurnState
 from tidaltolabs.agent_protocol import TransitionRecord
+
+from tidaltolabs.agent_plugins.eval.rules import EvalTraceView
 
 
 @dataclass
@@ -67,7 +69,13 @@ class DecisionTraceCollector:
         return self.emit(run_id, "branch", at=at, took=took, **fields)
 
     async def on_transition(self, record: TransitionRecord, state: TurnState) -> None:
-        """实现 `agent_core.TransitionListener` 契约：自动采集内核阶段跃迁。"""
+        """实现 `agent_core.TransitionListener` 契约：自动采集内核阶段跃迁及子代理标识。"""
+        subagent_id = (
+            getattr(state.ctx, "subagent_id", None)
+            or getattr(state.spec, "subagent_id", None)
+            or (getattr(state.ctx, "metadata", None) or {}).get("subagent_id")
+            or None
+        )
         self.emit(
             state.ctx.run_id,
             "phase_transition",
@@ -76,22 +84,51 @@ class DecisionTraceCollector:
             reason=record.reason,
             step=record.step,
             is_subagent=state.spec.is_subagent,
+            subagent_id=subagent_id,
         )
 
-    def get_events(self, run_id: str) -> list[TraceEvent]:
-        """返回指定 `run_id` 当前采集到的追踪事件副本。"""
+    def get_events(self, run_id: str, *, subagent_id: str | None = None) -> list[TraceEvent]:
+        """返回指定 `run_id` 当前采集到的追踪事件副本，可选按 `subagent_id` 过滤隔离。"""
         buf = self._runs.get(run_id)
         if not buf:
             return []
-        return [
-            TraceEvent(event=e.event, fields=dict(e.fields), count=e.count, timestamp_ms=e.timestamp_ms)
-            for e in buf
-        ]
+        out: list[TraceEvent] = []
+        for e in buf:
+            if subagent_id is not None and e.fields.get("subagent_id") != subagent_id:
+                continue
+            out.append(TraceEvent(event=e.event, fields=dict(e.fields), count=e.count, timestamp_ms=e.timestamp_ms))
+        return out
 
-    def get_branch_hits(self, run_id: str) -> dict[str, set[str]]:
-        """聚合指定 `run_id` 命中过的 `{branch_point: {outcomes}}`，便于对接评测覆盖核验。"""
+    def to_trace_view(
+        self,
+        run_id: str,
+        *,
+        tool_sequence: Sequence[str] = (),
+        model_calls: int = 0,
+        node_errors: Sequence[dict[str, Any]] = (),
+        subagent_id: str | None = None,
+    ) -> EvalTraceView:
+        """将采集到的追踪事件转换为 `EvalRuleEngine` 可直接消费的 `EvalTraceView`。"""
+        raw_events = self.get_events(run_id, subagent_id=subagent_id)
+        summarized = tuple(dict(item) for item in summarize_trace_events(raw_events))
+        branches: dict[str, tuple[str, ...]] = {
+            k: tuple(sorted(v))
+            for k, v in self.get_branch_hits(run_id, subagent_id=subagent_id).items()
+        }
+        return EvalTraceView(
+            events=summarized,
+            tool_sequence=tuple(tool_sequence),
+            model_calls=model_calls,
+            node_errors=tuple(node_errors),
+            branches=branches,
+        )
+
+    def get_branch_hits(self, run_id: str, *, subagent_id: str | None = None) -> dict[str, set[str]]:
+        """聚合指定 `run_id`（可选按 `subagent_id` 过滤）命中过的 `{branch_point: {outcomes}}`。"""
         hits: dict[str, set[str]] = {}
         for ev in self._runs.get(run_id, ()):
+            if subagent_id is not None and ev.fields.get("subagent_id") != subagent_id:
+                continue
             if ev.event == "branch":
                 at = str(ev.fields.get("at") or "")
                 took = str(ev.fields.get("took") or "")
@@ -107,9 +144,21 @@ class DecisionTraceCollector:
             self._runs.pop(run_id, None)
 
 
-def summarize_trace_events(events: list[TraceEvent] | tuple[TraceEvent, ...]) -> list[Mapping[str, Any]]:
-    """序列化追踪事件列表为字典序列（适合写入评测报告或审计附表）。"""
-    return [
-        {"event": e.event, "fields": dict(e.fields), "count": e.count, "timestampMs": e.timestamp_ms}
-        for e in events
-    ]
+_RESERVED_TRACE_KEYS = frozenset({"event", "fields", "count", "timestampMs"})
+
+
+def summarize_trace_events(events: list[TraceEvent] | tuple[TraceEvent, ...]) -> list[dict[str, Any]]:
+    """序列化追踪事件列表为字典序列，并将 `fields`（含 `at`/`took`）平铺至顶层兼容 `EvalTraceView`。"""
+    out: list[dict[str, Any]] = []
+    for e in events:
+        entry: dict[str, Any] = {
+            "event": e.event,
+            "fields": dict(e.fields),
+            "count": e.count,
+            "timestampMs": e.timestamp_ms,
+        }
+        for k, v in e.fields.items():
+            if k not in _RESERVED_TRACE_KEYS:
+                entry[k] = v
+        out.append(entry)
+    return out

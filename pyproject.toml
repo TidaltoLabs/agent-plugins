@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-plugins"
-version = "1.0.0b1"
+version = "1.0.0b2"
 description = "Pluggable official capability bricks ([report], [excel], [pdf], [scheduler], [eval], [im], [gateway], [safety]) built on TidaltoLabs Agent Core & Runtime."
 readme = "README.md"
 license = "Apache-2.0"
@@ -38,10 +38,10 @@ classifiers = [
 ]
 dependencies = [
   "httpx>=0.27",
-  "tidaltolabs-agent-protocol>=1.0.0b1",
-  "tidaltolabs-agent-llm>=1.0.0b1",
-  "tidaltolabs-agent-core>=1.0.0b1",
-  "tidaltolabs-agent-runtime>=1.0.0b1",
+  "tidaltolabs-agent-protocol>=1.0.0b2",
+  "tidaltolabs-agent-llm>=1.0.0b2",
+  "tidaltolabs-agent-core>=1.0.0b2",
+  "tidaltolabs-agent-runtime>=1.0.0b2",
 ]
 
 [project.optional-dependencies]
@@ -52,10 +52,8 @@ report = [
 ]
 excel = [
   "XlsxWriter>=3.2",
-  "openpyxl>=3.1",
 ]
 pdf = [
-  "httpx>=0.27",
   "tidaltolabs-morphdoc>=0.1.0",
 ]
 scheduler = []
@@ -69,7 +67,6 @@ all = [
   "tidaltolabs-morphdoc>=0.1.0",
   "pyyaml>=6.0",
   "XlsxWriter>=3.2",
-  "openpyxl>=3.1",
 ]
 dev = [
   "pytest>=8.0",

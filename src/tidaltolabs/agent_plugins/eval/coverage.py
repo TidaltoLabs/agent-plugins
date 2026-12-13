@@ -286,7 +286,7 @@ class CoverageGuard:
         if mode is not None and ctx is not None:
             specs = registry.list_tools(mode, ctx)
         else:
-            specs = list(registry._tools.values())
+            specs = registry.list_all_specs()
         names: set[str] = set()
         for spec in specs:
             if exclude_meta and spec.is_hidden_in_ui:

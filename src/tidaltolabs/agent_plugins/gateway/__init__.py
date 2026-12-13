@@ -17,6 +17,7 @@ from tidaltolabs.agent_plugins.gateway.commands import (
     CommandSpec,
     SlashCommandRouterHook,
 )
+from tidaltolabs.agent_plugins.gateway.reconciler import GatewayQuotaReconciler
 from tidaltolabs.agent_plugins.gateway.reliability import (
     DebounceBatch,
     InFlightRegistry,
@@ -32,6 +33,7 @@ __all__ = [
     "CommandSpec",
     "DailyTurnQuotaGuard",
     "DebounceBatch",
+    "GatewayQuotaReconciler",
     "InFlightRegistry",
     "InMemoryQuotaStore",
     "LoopAwareConcurrencyGate",
