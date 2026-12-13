@@ -130,7 +130,7 @@ class SchedulerCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b2"
+        return "1.0.0b3"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面挂载定时任务只读查询与受 HITL 保护的写操作工具。"""

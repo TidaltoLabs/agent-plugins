@@ -815,7 +815,7 @@ class ExcelExportCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b2"
+        return "1.0.0b3"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """注册 Excel 执行器与全量导出委派工具。"""
