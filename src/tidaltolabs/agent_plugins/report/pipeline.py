@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
 from tidaltolabs.agent_core import (
@@ -80,6 +81,11 @@ def sanitize_report_markdown(markdown_text: str) -> tuple[str, int, int]:
     return cleaned.strip(), valid_echarts, valid_mermaid
 
 
+PlanPromptBuilderFn = Callable[[str, dict[str, Any], AgentContext], tuple[str, str]]
+DraftPromptBuilderFn = Callable[[str, str, str, dict[str, Any], AgentContext], tuple[str, str]]
+ReportChatOptionsBuilderFn = Callable[[str, dict[str, Any], AgentContext], ChatOptions]
+
+
 class DeepReportExecutor:
     """四阶段无业务状态专项报告异步执行器（Plan -> Gather -> Draft -> Validate/Export）。"""
 
@@ -90,22 +96,47 @@ class DeepReportExecutor:
         evidence_collector: EvidenceCollectorFn | None = None,
         pdf_client: PdfRenderClient | None = None,
         default_theme: str = "formal-report",
+        plan_prompt_builder: PlanPromptBuilderFn | None = None,
+        draft_prompt_builder: DraftPromptBuilderFn | None = None,
+        chat_options_builder: ReportChatOptionsBuilderFn | None = None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._chat_slot = chat_slot
         self._collector = evidence_collector
         self._pdf_client = pdf_client
         self._default_theme = default_theme
+        self._plan_prompt_builder = plan_prompt_builder
+        self._draft_prompt_builder = draft_prompt_builder
+        self._chat_options_builder = chat_options_builder
+        self._is_cancelled = is_cancelled
 
     @property
     def task_kind(self) -> str:
         return "deep_report"
 
-    async def _try_complete_llm(self, ctx: AgentContext, system_prompt: str, user_prompt: str) -> str | None:
+    async def _check_cancelled(self) -> None:
+        if self._is_cancelled is not None and await self._is_cancelled():
+            raise asyncio.CancelledError("深度报告任务已被取消")
+
+    async def _try_complete_llm(
+        self,
+        ctx: AgentContext,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        stage: str,
+        payload: dict[str, Any],
+    ) -> str | None:
         try:
             client = ctx.llm.chat(self._chat_slot)
+            opts = (
+                self._chat_options_builder(stage, payload, ctx)
+                if self._chat_options_builder is not None
+                else ChatOptions(temperature=0.2)
+            )
             resp = await client.complete(
                 [LlmMessage.text("system", system_prompt), LlmMessage.text("user", user_prompt)],
-                options=ChatOptions(temperature=0.2),
+                options=opts,
             )
             return resp.content.strip() or None
         except Exception:
@@ -123,16 +154,22 @@ class DeepReportExecutor:
         output_format = str(payload.get("output_format") or "markdown").lower()
         title = str(payload.get("title") or f"{topic[:24]}专项报告")
 
+        await self._check_cancelled()
         # 阶段 1：规划分析大纲
         await progress("plan", 15, f"正在规划《{title}》分析提纲")
-        outline = await self._try_complete_llm(
-            ctx,
-            "你是严谨的商业与技术研究专家，请给出简洁的3节Markdown报告提纲。",
-            f"专题：{topic}",
+        plan_sys, plan_usr = (
+            self._plan_prompt_builder(topic, payload, ctx)
+            if self._plan_prompt_builder is not None
+            else (
+                "你是严谨的商业与技术研究专家，请给出简洁的3节Markdown报告提纲。",
+                f"专题：{topic}",
+            )
         )
+        outline = await self._try_complete_llm(ctx, plan_sys, plan_usr, stage="plan", payload=payload)
         if outline is None:
             outline = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 结论与行动建议"
 
+        await self._check_cancelled()
         # 阶段 2：外部证据采集（完全通过注入回调解锁特定业务数据）
         await progress("gather", 45, "正在采集并整合多维分析证据")
         if self._collector is not None:
@@ -140,16 +177,22 @@ class DeepReportExecutor:
         else:
             evidence = str(payload.get("evidence_context") or f"围绕「{topic}」的核查上下文与既定事实。")
 
+        await self._check_cancelled()
         # 阶段 3：成稿生成
         await progress("draft", 75, "正在撰写正文并合成可视化图表")
-        draft = await self._try_complete_llm(
-            ctx,
-            "基于大纲与事实证据撰写专业 Markdown 报告；严禁编造未提供的数值。",
-            f"标题：{title}\n提纲：\n{outline}\n\n事实证据：\n{evidence}",
+        draft_sys, draft_usr = (
+            self._draft_prompt_builder(title, outline, evidence, payload, ctx)
+            if self._draft_prompt_builder is not None
+            else (
+                "基于大纲与事实证据撰写专业 Markdown 报告；严禁编造未提供的数值。",
+                f"标题：{title}\n提纲：\n{outline}\n\n事实证据：\n{evidence}",
+            )
         )
+        draft = await self._try_complete_llm(ctx, draft_sys, draft_usr, stage="draft", payload=payload)
         if draft is None:
             draft = f"# {title}\n\n## 一、规划大纲\n{outline}\n\n## 二、事实证据\n{evidence}\n"
 
+        await self._check_cancelled()
         # 阶段 4：图表与结构图围栏安全校验及产物导出
         await progress("validate_and_export", 95, "正在校验图表/结构图安全性并封装交付物")
         cleaned_md, chart_cnt, mermaid_cnt = sanitize_report_markdown(draft)
@@ -212,9 +255,18 @@ class ReportFastRouteHook:
 class SingleReportPerTurnGateHook:
     """记录报告派发状态并在 PreExit 拦截无实物承诺的空口回执，避免单轮重复或空跑。"""
 
-    def __init__(self, *, order: int = 20, require_dispatch_when_promised: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        order: int = 20,
+        require_dispatch_when_promised: bool = True,
+        tool_names: Collection[str] = ("delegate_deep_report",),
+        promise_phrases: tuple[str, ...] = ("报告已加入后台生成",),
+    ) -> None:
         self.order = order
         self._require_dispatch = require_dispatch_when_promised
+        self._tool_names = frozenset(tool_names)
+        self._promise_phrases = tuple(promise_phrases)
 
     async def after_tool(
         self,
@@ -225,7 +277,7 @@ class SingleReportPerTurnGateHook:
         ctx: AgentContext,
     ) -> AfterToolOutcome:
         _ = (spec, mode)
-        if call.name == "delegate_deep_report" and result.ok:
+        if call.name in self._tool_names and result.ok:
             ctx.extras[_REPORT_DISPATCHED_KEY] = True
         return AfterToolOutcome(observation_text=result.text)
 
@@ -233,11 +285,12 @@ class SingleReportPerTurnGateHook:
         _ = mode
         if (
             self._require_dispatch
-            and "报告已加入后台生成" in draft_text
+            and any(phrase in draft_text for phrase in self._promise_phrases)
             and not ctx.extras.get(_REPORT_DISPATCHED_KEY)
         ):
+            target_tools = " / ".join(sorted(self._tool_names))
             return ExitForceContinue(
-                nudge_message="检测到回复宣称已启动报告任务，但尚未调用 delegate_deep_report；请实际调用工具后再结束。"
+                nudge_message=f"检测到回复宣称已启动报告任务，但尚未调用 {target_tools}；请实际调用工具后再结束。"
             )
         return ExitAccept(final_text=draft_text)
 

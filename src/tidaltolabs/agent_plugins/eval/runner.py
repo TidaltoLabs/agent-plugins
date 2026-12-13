@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -14,7 +15,19 @@ from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
     DonePayload,
     ErrorPayload,
+    StepEndPayload,
+    StepStartPayload,
     parse_sse_frame,
+)
+
+from tidaltolabs.agent_plugins.eval.compare import build_eval_baseline
+from tidaltolabs.agent_plugins.eval.judge import LlmReplyJudge
+from tidaltolabs.agent_plugins.eval.rules import (
+    LEXICAL_PREFIX,
+    EvalRuleEngine,
+    EvalTraceView,
+    EvalUsageSummary,
+    RuleTurnResult,
 )
 
 
@@ -48,6 +61,11 @@ class EvalCaseResult:
     cached_tokens: int = 0
     failure_reasons: tuple[str, ...] = ()
     telemetry: dict[str, Any] = field(default_factory=dict)
+    user_text: str = ""
+    tool_calls: tuple[tuple[str, dict[str, Any]], ...] = ()
+    tool_results: tuple[tuple[str, str], ...] = ()
+    completion_tokens: int = 0
+    case_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -122,12 +140,140 @@ class EvalSuiteReport:
         return "\n".join(lines)
 
 
+def case_result_to_rule_turn(
+    result: EvalCaseResult,
+    *,
+    user_text: str | None = None,
+) -> RuleTurnResult:
+    """将 EvalCaseResult 无损转换为 EvalRuleEngine 所需的 RuleTurnResult 载体。"""
+    telem = result.telemetry or {}
+    llm_calls = int(telem.get("llmCalls") or telem.get("llm_calls") or 0)
+    # 追踪事件为空时不得传入空 EvalTraceView，避免 EvalRuleEngine 误判追踪缺失
+    trace = (
+        EvalTraceView(
+            events=tuple({"event": e} for e in result.events),
+            tool_sequence=tuple(name for name, _ in result.tool_calls),
+            model_calls=llm_calls,
+        )
+        if result.events
+        else None
+    )
+    usage = EvalUsageSummary(
+        input_tokens=result.prompt_tokens,
+        output_tokens=result.completion_tokens,
+        llm_calls=llm_calls,
+    )
+    return RuleTurnResult(
+        reply=result.response_text,
+        user_text=result.user_text if user_text is None else user_text,
+        tool_calls=result.tool_calls,
+        seconds=result.latency_ms / 1000.0,
+        tool_results=result.tool_results,
+        trace=trace,
+        usage=usage,
+    )
+
+
+def _merge_unique(first: Sequence[str], second: Sequence[str]) -> list[str]:
+    """按出现顺序去重合并两段失败原因列表。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in (*first, *second):
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def suite_report_to_baseline(
+    report: EvalSuiteReport,
+    *,
+    suite: str,
+    model: str,
+    world: str = "remote",
+    note: str = "",
+    harness_sha: str | None = None,
+    prompt_sha256: str = "unknown",
+    gateway_host: str = "unknown",
+    run_origin: str = "runner",
+    orchestrator: str = "agent_core",
+    rule_engine: EvalRuleEngine | None = None,
+    case_expectations: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """将 EvalSuiteReport 桥接转换为 build_eval_baseline() 零原文脱敏基线（可直接传给 diff_eval_baselines）。"""
+    runs: list[dict[str, Any]] = []
+    for r in report.results:
+        hard_failures: list[str]
+        passed_flag = r.passed
+        base_hard = [f for f in r.failure_reasons if not f.startswith(LEXICAL_PREFIX)]
+        if rule_engine is not None and case_expectations and r.case_id in case_expectations:
+            raw_exp = case_expectations[r.case_id]
+            expect_map = raw_exp["expect"] if isinstance(raw_exp.get("expect"), Mapping) else raw_exp
+            rule_ev = rule_engine.evaluate(
+                expect_map,
+                case_result_to_rule_turn(r),
+            )
+            hard_failures = _merge_unique(base_hard, rule_ev.hard_failures)
+            passed_flag = r.passed and rule_ev.passed
+        else:
+            stored_hard = (r.telemetry or {}).get("hardFailures")
+            if isinstance(stored_hard, Sequence) and not isinstance(stored_hard, str):
+                hard_failures = _merge_unique([str(x) for x in stored_hard], base_hard)
+            else:
+                hard_failures = base_hard
+
+        crash_prefixes = ("触发异常事件", "运行抛出未捕获异常", "远端 SSE 请求异常")
+        crashes = [f for f in r.failure_reasons if f.startswith(crash_prefixes)]
+        case_sha = r.case_metadata.get("case_sha") or hashlib.sha256(
+            f"{r.case_id}:{r.user_text}".encode()
+        ).hexdigest()[:16]
+        telem = r.telemetry or {}
+        llm_calls = int(telem.get("llmCalls") or telem.get("llm_calls") or 0)
+        judge_obj = telem.get("judge")
+
+        run_entry: dict[str, Any] = {
+            "id": r.case_id,
+            "model": model,
+            "world": world,
+            "prompt_sha256": prompt_sha256,
+            "gateway_host": gateway_host,
+            "run_origin": run_origin,
+            "orchestrator": orchestrator,
+            "case_sha": str(case_sha),
+            "category": r.case_metadata.get("category"),
+            "severity": r.case_metadata.get("severity", "normal"),
+            "passed": passed_flag,
+            "hard_failures": hard_failures,
+            "crashes": crashes,
+            "seconds": round(r.latency_ms / 1000.0, 4),
+            "usage": {
+                "input_tokens": r.prompt_tokens,
+                "output_tokens": r.completion_tokens,
+                "llm_calls": llm_calls,
+            },
+        }
+        if isinstance(judge_obj, Mapping) and judge_obj.get("scores"):
+            run_entry["judge"] = dict(judge_obj)
+        runs.append(run_entry)
+
+    return build_eval_baseline(runs, suite=suite, note=note, harness_sha=harness_sha)
+
+
 class GoldenEvalRunner:
     """并发驱动 AgentRuntimeApp.run_turn 执行黄金评测集并生成诊断报告。"""
 
-    def __init__(self, app: AgentRuntimeApp, *, concurrency: int = 4) -> None:
+    def __init__(
+        self,
+        app: AgentRuntimeApp,
+        *,
+        concurrency: int = 4,
+        rule_engine: EvalRuleEngine | None = None,
+        judge: LlmReplyJudge | None = None,
+    ) -> None:
         self._app = app
         self._concurrency = max(1, concurrency)
+        self._rule_engine = rule_engine
+        self._judge = judge
 
     async def _run_one(self, case: EvalCase, sem: asyncio.Semaphore) -> EvalCaseResult:
         async with sem:
@@ -136,8 +282,13 @@ class GoldenEvalRunner:
             chunks: list[str] = []
             finish_reason: str | None = None
             prompt_tokens = 0
+            completion_tokens = 0
             cached_tokens = 0
+            telemetry: dict[str, Any] = {}
             failures: list[str] = []
+            tool_calls: list[tuple[str, dict[str, Any]]] = []
+            tool_results: list[tuple[str, str]] = []
+            step_names: dict[str, str] = {}
 
             try:
                 async for frame in self._app.run_turn(
@@ -148,41 +299,43 @@ class GoldenEvalRunner:
                     events.append(frame.event)
                     if isinstance(frame.payload, ContentDeltaPayload):
                         chunks.append(frame.payload.delta)
+                    elif frame.event == "content_reset":
+                        chunks.clear()
+                    elif isinstance(frame.payload, StepStartPayload):
+                        step_names[frame.payload.step_id] = frame.payload.tool_name
+                        tool_calls.append((frame.payload.tool_name, dict(frame.payload.args_summary or {})))
+                    elif isinstance(frame.payload, StepEndPayload):
+                        t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
+                        obs_summary = frame.payload.summary or frame.payload.error_code or frame.payload.status
+                        tool_results.append((t_name, str(obs_summary)))
                     elif isinstance(frame.payload, DonePayload):
                         finish_reason = frame.payload.finish_reason
                         usage = frame.payload.usage or {}
                         prompt_tokens = int(usage.get("promptTokens") or usage.get("prompt_tokens") or 0)
+                        completion_tokens = int(usage.get("completionTokens") or usage.get("completion_tokens") or 0)
                         cached_tokens = int(usage.get("cachedTokens") or usage.get("cached_tokens") or 0)
+                        if isinstance(frame.payload.telemetry, Mapping):
+                            telemetry = dict(frame.payload.telemetry)
                     elif isinstance(frame.payload, ErrorPayload):
                         failures.append(f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}")
             except Exception as exc:
                 failures.append(f"运行抛出未捕获异常: {exc}")
 
-            elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            full_text = "".join(chunks)
-
-            for exp in case.expected_substrings:
-                if exp not in full_text:
-                    failures.append(f"缺少期望片段: {exp!r}")
-            for forbid in case.forbidden_substrings:
-                if forbid in full_text:
-                    failures.append(f"出现禁用片段: {forbid!r}")
-            for req_ev in case.expected_events:
-                if req_ev not in events:
-                    failures.append(f"缺少预期事件: {req_ev!r}")
-            if case.expected_finish_reason is not None and finish_reason != case.expected_finish_reason:
-                failures.append(f"终态不符: expected={case.expected_finish_reason!r}, got={finish_reason!r}")
-
-            return EvalCaseResult(
-                case_id=case.case_id,
-                passed=len(failures) == 0,
-                latency_ms=elapsed_ms,
+            return await _finalize_case_result(
+                case,
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                full_text="".join(chunks),
                 finish_reason=finish_reason,
-                events=tuple(events),
-                response_text=full_text,
+                events=events,
                 prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
                 cached_tokens=cached_tokens,
-                failure_reasons=tuple(failures),
+                failures=failures,
+                telemetry=telemetry,
+                tool_calls=tuple(tool_calls),
+                tool_results=tuple(tool_results),
+                rule_engine=self._rule_engine,
+                judge=self._judge,
             )
 
     async def run(self, cases: list[EvalCase] | tuple[EvalCase, ...]) -> EvalSuiteReport:
@@ -216,6 +369,76 @@ class GoldenEvalRunner:
         )
 
 
+async def _finalize_case_result(
+    case: EvalCase,
+    *,
+    elapsed_ms: int,
+    full_text: str,
+    finish_reason: str | None,
+    events: list[str],
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+    failures: list[str],
+    telemetry: dict[str, Any],
+    tool_calls: tuple[tuple[str, dict[str, Any]], ...],
+    tool_results: tuple[tuple[str, str], ...],
+    rule_engine: EvalRuleEngine | None = None,
+    judge: LlmReplyJudge | None = None,
+) -> EvalCaseResult:
+    base_res = _evaluate_case_assertions(
+        case,
+        elapsed_ms=elapsed_ms,
+        full_text=full_text,
+        finish_reason=finish_reason,
+        events=events,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        failures=list(failures),
+        telemetry=dict(telemetry),
+        completion_tokens=completion_tokens,
+        tool_calls=tool_calls,
+        tool_results=tool_results,
+    )
+    all_failures = list(base_res.failure_reasons)
+    merged_tel = dict(base_res.telemetry)
+
+    expect_obj = case.metadata.get("expect")
+    if rule_engine is not None and isinstance(expect_obj, Mapping):
+        rule_turn = case_result_to_rule_turn(base_res)
+        rule_ev = rule_engine.evaluate(expect_obj, rule_turn)
+        base_hard = [f for f in base_res.failure_reasons if not f.startswith(LEXICAL_PREFIX)]
+        all_failures.extend(rule_ev.all_failures)
+        merged_tel["hardFailures"] = _merge_unique(base_hard, rule_ev.hard_failures)
+        merged_tel["lexicalFailures"] = list(rule_ev.lexical_failures)
+
+    if judge is not None and full_text.strip():
+        j_res = await judge.evaluate(
+            question=case.prompt,
+            reply=full_text,
+            tool_results=tool_results,
+        )
+        merged_tel["judge"] = j_res.to_dict()
+
+    return EvalCaseResult(
+        case_id=base_res.case_id,
+        passed=len(all_failures) == 0,
+        latency_ms=base_res.latency_ms,
+        finish_reason=base_res.finish_reason,
+        events=base_res.events,
+        response_text=base_res.response_text,
+        prompt_tokens=base_res.prompt_tokens,
+        cached_tokens=base_res.cached_tokens,
+        failure_reasons=tuple(all_failures),
+        telemetry=merged_tel,
+        user_text=base_res.user_text,
+        tool_calls=base_res.tool_calls,
+        tool_results=base_res.tool_results,
+        completion_tokens=base_res.completion_tokens,
+        case_metadata=base_res.case_metadata,
+    )
+
+
 def _evaluate_case_assertions(
     case: EvalCase,
     *,
@@ -227,6 +450,9 @@ def _evaluate_case_assertions(
     cached_tokens: int,
     failures: list[str],
     telemetry: dict[str, Any],
+    completion_tokens: int = 0,
+    tool_calls: tuple[tuple[str, dict[str, Any]], ...] = (),
+    tool_results: tuple[tuple[str, str], ...] = (),
 ) -> EvalCaseResult:
     for exp in case.expected_substrings:
         if exp not in full_text:
@@ -250,11 +476,16 @@ def _evaluate_case_assertions(
         cached_tokens=cached_tokens,
         failure_reasons=tuple(failures),
         telemetry=telemetry,
+        user_text=case.prompt,
+        tool_calls=tool_calls,
+        tool_results=tool_results,
+        completion_tokens=completion_tokens,
+        case_metadata=dict(case.metadata),
     )
 
 
 class RemoteSseEvalRunner:
-    """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（支持 17 类标准 SSE v1 解析）。"""
+    """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（支持 18 类标准 SSE v1 解析）。"""
 
     def __init__(
         self,
@@ -265,6 +496,8 @@ class RemoteSseEvalRunner:
         http_client: httpx.AsyncClient | None = None,
         concurrency: int = 4,
         timeout_seconds: float = 60.0,
+        rule_engine: EvalRuleEngine | None = None,
+        judge: LlmReplyJudge | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._stream_path = stream_path if stream_path.startswith("/") else f"/{stream_path}"
@@ -272,6 +505,8 @@ class RemoteSseEvalRunner:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
         self._concurrency = max(1, concurrency)
+        self._rule_engine = rule_engine
+        self._judge = judge
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -284,9 +519,13 @@ class RemoteSseEvalRunner:
             chunks: list[str] = []
             finish_reason: str | None = None
             prompt_tokens = 0
+            completion_tokens = 0
             cached_tokens = 0
             telemetry: dict[str, Any] = {}
             failures: list[str] = []
+            tool_calls: list[tuple[str, dict[str, Any]]] = []
+            tool_results: list[tuple[str, str]] = []
+            step_names: dict[str, str] = {}
 
             body = {
                 "message": case.prompt,
@@ -314,11 +553,25 @@ class RemoteSseEvalRunner:
                                         chunks.append(frame.payload.delta)
                                     elif frame.event == "content_reset":
                                         chunks.clear()
+                                    elif isinstance(frame.payload, StepStartPayload):
+                                        step_names[frame.payload.step_id] = frame.payload.tool_name
+                                        tool_calls.append(
+                                            (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
+                                        )
+                                    elif isinstance(frame.payload, StepEndPayload):
+                                        t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
+                                        obs_summary = (
+                                            frame.payload.summary or frame.payload.error_code or frame.payload.status
+                                        )
+                                        tool_results.append((t_name, str(obs_summary)))
                                     elif isinstance(frame.payload, DonePayload):
                                         finish_reason = frame.payload.finish_reason
                                         usage = frame.payload.usage or {}
                                         prompt_tokens = int(
                                             usage.get("promptTokens") or usage.get("prompt_tokens") or 0
+                                        )
+                                        completion_tokens = int(
+                                            usage.get("completionTokens") or usage.get("completion_tokens") or 0
                                         )
                                         cached_tokens = int(
                                             usage.get("cachedTokens") or usage.get("cached_tokens") or 0
@@ -336,16 +589,21 @@ class RemoteSseEvalRunner:
             except Exception as exc:
                 failures.append(f"远端 SSE 请求异常: {exc}")
 
-            return _evaluate_case_assertions(
+            return await _finalize_case_result(
                 case,
                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
                 full_text="".join(chunks),
                 finish_reason=finish_reason,
                 events=events,
                 prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
                 cached_tokens=cached_tokens,
                 failures=failures,
                 telemetry=telemetry,
+                tool_calls=tuple(tool_calls),
+                tool_results=tuple(tool_results),
+                rule_engine=self._rule_engine,
+                judge=self._judge,
             )
 
     async def run(self, cases: Sequence[EvalCase]) -> EvalSuiteReport:

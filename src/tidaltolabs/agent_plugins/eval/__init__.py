@@ -50,6 +50,8 @@ from tidaltolabs.agent_plugins.eval.runner import (
     GoldenEvalRunner,
     RemoteSseEvalRunner,
     TelemetrySummary,
+    case_result_to_rule_turn,
+    suite_report_to_baseline,
 )
 
 __all__ = [
@@ -86,6 +88,7 @@ __all__ = [
     "WEAK_TOOL_LIST_KEYS",
     "apply_repeat_cache_buster",
     "build_eval_baseline",
+    "case_result_to_rule_turn",
     "diff_eval_baselines",
     "extract_case_references",
     "judge_prompt_sha",
@@ -94,4 +97,5 @@ __all__ = [
     "parse_judge_scores",
     "render_baseline_diff_markdown",
     "scan_branch_calls_ast",
+    "suite_report_to_baseline",
 ]

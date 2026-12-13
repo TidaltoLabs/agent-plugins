@@ -2,6 +2,18 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.7.0] - 2026-12-13
+
+### Changed & Added
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=0.5.1`、`tidaltolabs-agent-core>=0.8.0` 与 `tidaltolabs-agent-runtime>=0.5.0`；
+- 打通 `[eval]` 套件引擎与规则/评审/基线模块：
+  - `EvalCaseResult` 自动采集 `tool_calls`、`tool_results`、`completion_tokens`、`user_text` 与 `case_metadata`（100% 向后兼容）；
+  - 新增 `case_result_to_rule_turn()` 与 `suite_report_to_baseline()`，支持从 `EvalSuiteReport` 一键产出零原文脱敏基线并直通 `diff_eval_baselines`；
+  - `GoldenEvalRunner` 与 `RemoteSseEvalRunner` 支持可选挂载 `rule_engine: EvalRuleEngine` 与 `judge: LlmReplyJudge` 联动判定与旁路评分；
+- 增强 `[report]` 扩展能力：
+  - `DeepReportExecutor` 新增可选 `plan_prompt_builder`、`draft_prompt_builder`、`chat_options_builder` 与协作取消回调 `is_cancelled`；
+  - `SingleReportPerTurnGateHook` 将工具名集合 `tool_names` 与承诺短语 `promise_phrases` 参数化，方便不同宿主定制报告工具契约。
+
 ## [0.6.0] - 2026-12-13
 
 ### Changed & Added

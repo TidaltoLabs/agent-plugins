@@ -34,6 +34,7 @@ from tidaltolabs.agent_plugins.eval import (
     TelemetrySummary,
     apply_repeat_cache_buster,
     build_eval_baseline,
+    case_result_to_rule_turn,
     diff_eval_baselines,
     extract_case_references,
     judge_prompt_sha,
@@ -42,6 +43,7 @@ from tidaltolabs.agent_plugins.eval import (
     parse_judge_scores,
     render_baseline_diff_markdown,
     scan_branch_calls_ast,
+    suite_report_to_baseline,
 )
 from tidaltolabs.agent_plugins.excel import (
     ColumnCoverageProfile,
@@ -117,7 +119,7 @@ from tidaltolabs.agent_plugins.scheduler import (
     build_headless_schedule_trigger,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -204,6 +206,7 @@ __all__ = [
     "build_feishu_text_reply_card",
     "build_headless_schedule_trigger",
     "build_timestamped_export_filename",
+    "case_result_to_rule_turn",
     "deliver_final_card_reply",
     "diff_eval_baselines",
     "display_width",
@@ -223,4 +226,5 @@ __all__ = [
     "sanitize_spreadsheet_cell",
     "scan_branch_calls_ast",
     "split_markdown_for_cards",
+    "suite_report_to_baseline",
 ]
