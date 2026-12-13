@@ -2,6 +2,22 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.6.0] - 2026-12-13
+
+### Changed & Added
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=0.5.0`、`tidaltolabs-agent-llm>=0.3.0` 与 `tidaltolabs-agent-core>=0.7.0`；
+- 新增 `[im]`（`tidaltolabs.agent_plugins.im`）：
+  - `ThrottledCardStreamSink`、`ProcessCardRenderer`、`ProcessCardState` 与 `ProcessStepView`：消费 SSE v1 帧流，提供零闪卡延迟懒建卡、基于 `StepStartPayload.hidden`/`is_meta` 自动隐藏元步骤、目的级 `×N` 折叠、节流 PATCH、HITL/重置/异常强刷及 100% Fail-Open 熔断；
+  - `FeishuProcessCardRenderer`、`build_feishu_process_card`、`build_feishu_text_reply_card`、`build_feishu_approval_card` / `build_feishu_resolved_approval_card` / `build_feishu_superseded_approval_card`、`neutralize_mention_tags`、`neutralize_card_contents`、`split_markdown_for_cards` 与 `deliver_final_card_reply`：完整支持飞书 Schema 2.0 回调、`@所有人` 标签净化、表格重表头与代码围栏无损分页及放大攻击防护；
+- 新增 `[gateway]`（`tidaltolabs.agent_plugins.gateway`）：
+  - `DailyTurnQuotaGuard`、`QuotaDecision`、`AsyncQuotaStore`、`InMemoryQuotaStore`、`RedisQuotaStoreAdapter` 与 `LoopAwareConcurrencyGate`：提供自然日幂等对话配额闸（`first_over` 单次提示与 Fail-Open）及跨事件循环安全全局并发闸；
+  - `InFlightRegistry`、`MonotonicWatermarkStore`、`SessionDebounceBatcher`、`DebounceBatch` 与 `TurnClaimHeartbeat`：提供进程内在途登记簿、有界 LRU 单调收尾水位线、自适应去抖批处理与三步优雅 `drain` 及分布式占用心跳续期；
+- 增强 `[eval]`（`tidaltolabs.agent_plugins.eval`）：
+  - 新增 `EvalRuleEngine`、`RuleTurnResult`、`RuleEvaluation`、`EvalTraceView`、`EvalUsageSummary` 与 `apply_repeat_cache_buster`：支持确定性行为硬门禁与词法软失败拆分、`any_of` 多路径及防网关缓存零宽 nonce；
+  - 新增 `LlmReplyJudge`、`JudgeResult`、`parse_judge_scores` 与 `make_agent_llm_judge_call`：支持版本化提示词指纹、`JSONDecoder.raw_decode` 容错提取、旁路超时保护及与 `LlmRouter` 联动的关思考评分；
+  - 新增 `build_eval_baseline`、`diff_eval_baselines` 与 `render_baseline_diff_markdown`：提供零原文脱敏基线构建、疑似缓存检出、安全下降告警与按用例配对均值 z 检验对比；
+  - 新增 `CoverageGuard`、`CoverageExemption`、`CoverageReport`、`extract_case_references`、`load_cases_from_yaml_dir` 与 `scan_branch_calls_ast`：提供强/弱正向工具引用与分支覆盖门禁及三纪律棘轮豁免校验（`[eval]` 可选依赖新增 `pyyaml>=6.0`）。
+
 ## [0.5.0] - 2026-12-11
 
 ### Added & Changed

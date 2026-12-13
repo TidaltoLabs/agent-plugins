@@ -1,0 +1,346 @@
+"""通用 IM 过程卡片流式投影状态机：消费 `SseEventFrame`，支持延迟建卡、节流 PATCH 与 100% Fail-Open。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, TypeVar
+
+from tidaltolabs.agent_protocol import SseEventFrame
+
+logger = logging.getLogger(__name__)
+
+CardT_co = TypeVar("CardT_co", covariant=True)
+
+SendCardFn = Callable[[Any], Awaitable[str | None]]
+PatchCardFn = Callable[[str, Any], Awaitable[bool]]
+StepVisibilityResolver = Callable[[str, Any], bool]
+StepTitleResolver = Callable[[str, Any], str | None]
+
+
+@dataclass
+class ProcessStepView:
+    """过程卡片中的单条目的聚合展示视图。"""
+
+    step_id: str
+    tool_name: str
+    title: str
+    status: str = "running"
+    count: int = 1
+    summary: str | None = None
+
+
+@dataclass(frozen=True)
+class ProcessCardState:
+    """传递给渲染器的不可变过程卡片快照。"""
+
+    phase: Literal["running", "waiting_hitl", "error", "completed"]
+    steps: tuple[ProcessStepView, ...]
+    status_line: str
+    preview_text: str | None = None
+    error_text: str | None = None
+    header_title: str = "正在处理"
+    header_template: str = "blue"
+
+
+class ProcessCardRenderer(Protocol[CardT_co]):
+    """IM 过程卡片渲染器协议（飞书/钉钉/企微只需实现该单方法即可复用整套流式状态机）。"""
+
+    def render(self, state: ProcessCardState) -> CardT_co:
+        """将当前过程状态渲染为目标 IM 渠道可直接发送的卡片负载。"""
+        ...
+
+
+class ThrottledCardStreamSink:
+    """消费 `agent-protocol` SSE v1 帧流，延迟懒建卡并按节流间隔原地刷新过程卡片。"""
+
+    def __init__(
+        self,
+        *,
+        renderer: ProcessCardRenderer[Any],
+        send_card_fn: SendCardFn,
+        patch_card_fn: PatchCardFn,
+        existing_card_message_id: str | None = None,
+        initial_delay_seconds: float = 2.5,
+        min_patch_interval_seconds: float = 0.6,
+        max_visible_steps: int = 6,
+        step_visibility_resolver: StepVisibilityResolver | None = None,
+        step_title_resolver: StepTitleResolver | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._renderer = renderer
+        self._send_card_fn = send_card_fn
+        self._patch_card_fn = patch_card_fn
+        self._initial_delay = max(0.0, float(initial_delay_seconds))
+        self._min_patch_interval = max(0.0, float(min_patch_interval_seconds))
+        self._max_visible_steps = max(1, int(max_visible_steps))
+        self._step_visibility_resolver = step_visibility_resolver
+        self._step_title_resolver = step_title_resolver
+        self._clock = clock or time.monotonic
+
+        self.card_message_id: str | None = existing_card_message_id or None
+        self._lock = asyncio.Lock()
+        self._closed = False
+        self._failed = False
+        self._paused_for_hitl = False
+        self._error_text: str | None = None
+        self._lazy_timer: asyncio.Task[None] | None = None
+        self._inflight_create: asyncio.Task[bool] | None = None
+        self._last_patch_at: float = 0.0
+
+        self._steps: list[ProcessStepView] = []
+        self._goal_index_by_title: dict[str, int] = {}
+        self._step_to_goal_index: dict[str, int] = {}
+        self._active_step_ids_by_goal: dict[int, set[str]] = {}
+        self._hidden_step_ids: set[str] = set()
+        self._preview_parts: list[str] = []
+
+    def _cancel_timer(self) -> None:
+        # 仅在延迟等待阶段取消定时器；已启动的 HTTP 建卡任务通过 `_await_inflight_create` 保护不拦腰打断
+        if self._lazy_timer is not None and not self._lazy_timer.done():
+            self._lazy_timer.cancel()
+
+    async def _await_inflight_create(self) -> None:
+        task = self._inflight_create
+        if task is not None and not task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+
+    def _snapshot_state(self) -> ProcessCardState:
+        visible = tuple(
+            ProcessStepView(
+                step_id=s.step_id,
+                tool_name=s.tool_name,
+                title=s.title,
+                status=s.status,
+                count=s.count,
+                summary=s.summary,
+            )
+            for s in self._steps[-self._max_visible_steps :]
+        )
+        if self._error_text:
+            return ProcessCardState(
+                phase="error",
+                steps=visible,
+                status_line=f"⚠️ {self._error_text}",
+                preview_text=None,
+                error_text=self._error_text,
+                header_title="处理异常",
+                header_template="red",
+            )
+        if self._paused_for_hitl:
+            return ProcessCardState(
+                phase="waiting_hitl",
+                steps=visible,
+                status_line="⏸️ 已发起操作确认，请在下方审批卡片中点击确认或取消。",
+                preview_text=None,
+                header_title="等待操作确认",
+                header_template="orange",
+            )
+        running_steps = [s for s in self._steps if s.status == "running"]
+        if running_steps:
+            status_line = "正在处理你的请求…"
+            phase: Literal["running", "waiting_hitl", "error", "completed"] = "running"
+        elif self._steps:
+            status_line = "信息已收集完毕，正在整理回复…"
+            phase = "completed" if self._closed else "running"
+        else:
+            status_line = "正在理解你的请求…"
+            phase = "completed" if self._closed else "running"
+        preview = "".join(self._preview_parts).strip() or None
+        return ProcessCardState(
+            phase=phase,
+            steps=visible,
+            status_line=status_line,
+            preview_text=preview,
+        )
+
+    async def _ensure_card_created(self) -> bool:
+        """加锁惰性建卡；返回本次调用是否真实发出新卡片。"""
+        async with self._lock:
+            if self._closed or self._failed or self.card_message_id is not None:
+                return False
+            card = self._renderer.render(self._snapshot_state())
+            try:
+                msg_id = await self._send_card_fn(card)
+            except Exception:
+                logger.warning("[im_sink] 过程卡片创建失败（Fail-Open 熔断过程展示）", exc_info=True)
+                self._failed = True
+                return False
+            if msg_id:
+                self.card_message_id = msg_id
+                self._last_patch_at = self._clock()
+                return True
+            self._failed = True
+            return False
+
+    async def _maybe_patch(self, *, force: bool = False) -> bool:
+        """若过程卡已存在且满足节流窗口（或 `force=True`），原地刷新卡片内容。"""
+        async with self._lock:
+            if self._failed or not self.card_message_id:
+                return False
+            if self._closed and not force:
+                return False
+            now = self._clock()
+            if not force and (now - self._last_patch_at) < self._min_patch_interval:
+                return False
+            card = self._renderer.render(self._snapshot_state())
+            try:
+                ok = await self._patch_card_fn(self.card_message_id, card)
+            except Exception:
+                logger.warning(
+                    "[im_sink] 过程卡片 PATCH 失败（Fail-Open）：message_id=%s",
+                    self.card_message_id,
+                    exc_info=True,
+                )
+                return False
+            self._last_patch_at = self._clock()
+            return bool(ok)
+
+    async def _lazy_create_after_delay(self) -> None:
+        try:
+            await asyncio.sleep(self._initial_delay)
+        except asyncio.CancelledError:
+            return
+        if self._closed or self._failed or self.card_message_id is not None:
+            return
+        if self._inflight_create is None:
+            self._inflight_create = asyncio.create_task(self._ensure_card_created())
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.shield(self._inflight_create)
+
+    def _is_step_hidden(self, tool_name: str, payload: Any) -> bool:
+        if bool(getattr(payload, "hidden", False)) or bool(getattr(payload, "is_meta", False)):
+            return True
+        if self._step_visibility_resolver is not None:
+            try:
+                return not bool(self._step_visibility_resolver(tool_name, payload))
+            except Exception:
+                logger.warning("[im_sink] step_visibility_resolver 执行异常，默认按可见处理", exc_info=True)
+        return False
+
+    def _resolve_step_title(self, tool_name: str, payload: Any) -> str:
+        raw_title = getattr(payload, "title", None)
+        if isinstance(raw_title, str) and raw_title.strip():
+            # 若宿主注册了自定义展示标题解析器且 payload.title 只是退化回工具名，允许覆盖
+            if self._step_title_resolver is not None and raw_title.strip() == tool_name:
+                custom = self._step_title_resolver(tool_name, payload)
+                if custom:
+                    return custom
+            return raw_title.strip()
+        if self._step_title_resolver is not None:
+            custom = self._step_title_resolver(tool_name, payload)
+            if custom:
+                return custom
+        return tool_name or "处理请求"
+
+    async def on_frame(self, frame: SseEventFrame) -> None:
+        """消费单条 SSE v1 事件帧并推进过程卡片状态机。"""
+        ev = frame.event
+        payload = frame.payload
+
+        if ev == "run_started":
+            if (
+                not self._closed
+                and self.card_message_id is None
+                and self._lazy_timer is None
+                and self._inflight_create is None
+            ):
+                self._lazy_timer = asyncio.create_task(self._lazy_create_after_delay())
+            return
+
+        if ev == "step_start":
+            step_id = str(getattr(payload, "step_id", "") or f"step_{len(self._steps) + 1}")
+            tool_name = str(getattr(payload, "tool_name", "") or "")
+            if self._is_step_hidden(tool_name, payload):
+                self._hidden_step_ids.add(step_id)
+                return
+
+            self._cancel_timer()
+            await self._await_inflight_create()
+            title = self._resolve_step_title(tool_name, payload)
+            if title in self._goal_index_by_title:
+                goal_idx = self._goal_index_by_title[title]
+                entry = self._steps[goal_idx]
+                entry.count += 1
+                entry.status = "running"
+            else:
+                goal_idx = len(self._steps)
+                self._goal_index_by_title[title] = goal_idx
+                self._steps.append(
+                    ProcessStepView(
+                        step_id=step_id,
+                        tool_name=tool_name,
+                        title=title,
+                        status="running",
+                        count=1,
+                    )
+                )
+            self._step_to_goal_index[step_id] = goal_idx
+            self._active_step_ids_by_goal.setdefault(goal_idx, set()).add(step_id)
+
+            created_now = await self._ensure_card_created()
+            if not created_now:
+                await self._maybe_patch()
+            return
+
+        if ev == "step_end":
+            step_id = str(getattr(payload, "step_id", "") or "")
+            if step_id in self._hidden_step_ids:
+                self._hidden_step_ids.discard(step_id)
+                return
+            raw_status = str(getattr(payload, "status", "ok") or "ok")
+            status = "ok" if raw_status == "cached" else raw_status
+            end_goal_idx = self._step_to_goal_index.get(step_id)
+            if end_goal_idx is not None:
+                active_ids = self._active_step_ids_by_goal.get(end_goal_idx)
+                if active_ids is not None:
+                    active_ids.discard(step_id)
+                # 同一目的存在并发步骤时，仅当全部活跃步骤结束或出现非 ok 状态才收敛展示状态
+                if not active_ids or status != "ok":
+                    self._steps[end_goal_idx].status = status
+            await self._maybe_patch()
+            return
+
+        if ev == "content_delta":
+            delta = str(getattr(payload, "delta", "") or "")
+            if delta:
+                self._preview_parts.append(delta)
+                if self.card_message_id is not None:
+                    await self._maybe_patch()
+            return
+
+        if ev == "content_reset":
+            self._preview_parts.clear()
+            if self.card_message_id is not None:
+                await self._maybe_patch(force=True)
+            return
+
+        if ev == "hitl_request":
+            self._cancel_timer()
+            await self._await_inflight_create()
+            self._paused_for_hitl = True
+            await self._maybe_patch(force=True)
+            return
+
+        if ev == "done":
+            self._cancel_timer()
+            await self._await_inflight_create()
+            self._closed = True
+            return
+
+    async def aclose(self, *, error_text: str | None = None) -> None:
+        """轮次结束或异常退出时收尾定时器、等待在途建卡，并在需要时更新异常状态。"""
+        self._closed = True
+        if self._lazy_timer is not None and not self._lazy_timer.done():
+            self._lazy_timer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._lazy_timer
+        await self._await_inflight_create()
+        if error_text and self.card_message_id and not self._paused_for_hitl:
+            self._error_text = error_text
+            await self._maybe_patch(force=True)

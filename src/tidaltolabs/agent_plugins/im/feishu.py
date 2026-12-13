@@ -1,0 +1,409 @@
+"""飞书（Feishu/Lark）Schema 2.0 卡片渲染、`@所有人` 标签净化、无损 Markdown 分页与终态交付。"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from tidaltolabs.agent_plugins.im.sink import (
+    PatchCardFn,
+    ProcessCardState,
+    ProcessStepView,
+    SendCardFn,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_FEISHU_CARD_MAX_CHARS = 8000
+DEFAULT_PROCESS_PREVIEW_MAX_CHARS = 1500
+_MAX_FENCE_LINE_CHARS = 200
+_SOFT_BREAK_CHARS = "。！？；.!?;，,、 "
+
+_AT_TAG_OPEN_RE = re.compile(r"<(?=\s*/?\s*at\b)", re.IGNORECASE)
+_MARKDOWN_SPECIAL_CHARS_RE = re.compile(r"([*_`\[\]])")
+_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+_PROCESS_STEP_ICONS: dict[str, str] = {
+    "running": "🔄",
+    "ok": "✅",
+    "cached": "✅",
+    "blocked": "⏸️",
+    "warn": "⚠️",
+    "error": "⚠️",
+}
+
+
+def neutralize_mention_tags(text: str) -> str:
+    """将文本中的 `<at ...>` / `</at>` 标签起始尖括号替换为全角 `＜`，防止借机器人 `@所有人`。"""
+    if not text or "<" not in text:
+        return text
+    return _AT_TAG_OPEN_RE.sub("＜", text)
+
+
+def neutralize_card_contents(card: Any) -> Any:
+    """递归净化整张卡片下所有 `content` 字符串字段，返回新对象且不影响 `behaviors`/`value`/`url`。"""
+    if isinstance(card, dict):
+        return {
+            key: (
+                neutralize_mention_tags(value)
+                if key == "content" and isinstance(value, str)
+                else neutralize_card_contents(value)
+            )
+            for key, value in card.items()
+        }
+    if isinstance(card, list):
+        return [neutralize_card_contents(item) for item in card]
+    return card
+
+
+def escape_feishu_markdown(text: str) -> str:
+    """转义飞书 Markdown 会解析的 `* _ ` [ ]` 特殊字符。"""
+    return _MARKDOWN_SPECIAL_CHARS_RE.sub(r"\\\1", text)
+
+
+def _is_fence_line(line: str) -> bool:
+    """判断原始行是否为 Markdown 代码围栏，使用未 strip 的总长度以防范前置空白放大攻击。"""
+    return len(line) <= _MAX_FENCE_LINE_CHARS and line.strip().startswith("```")
+
+
+def _split_into_blocks(text: str) -> list[str]:
+    lines = text.split("\n")
+    blocks: list[str] = []
+    current: list[str] = []
+    in_code_block = False
+    for line in lines:
+        if _is_fence_line(line):
+            in_code_block = not in_code_block
+            current.append(line)
+            continue
+        if not in_code_block and line.strip() == "":
+            if current:
+                blocks.append("\n".join(current))
+                current = []
+            continue
+        current.append(line)
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def _split_long_line(line: str, limit: int) -> list[str]:
+    """在单行超限时优先按中文/英文句读标点软切分，严格保证零字符丢失且相邻片之和大于 `limit`。"""
+    parts: list[str] = []
+    rest = line
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = max(window.rfind(ch) for ch in _SOFT_BREAK_CHARS)
+        if cut < limit // 2:
+            cut = limit - 1
+        parts.append(rest[: cut + 1])
+        rest = rest[cut + 1 :]
+    if rest:
+        parts.append(rest)
+    return parts
+
+
+def _pack_lines(lines: list[str], max_chars: int, *, prefix: tuple[str, ...] = ()) -> list[str]:
+    """按行贪心打包为不超过 `max_chars` 的分片，跨分片自动补齐并重开代码围栏与表格表头。"""
+    fence_lines = [line for line in lines if _is_fence_line(line)]
+    # 预留预算封顶为 `max_chars // 4` 作为结构性下限，防止畸形长围栏行触发分片爆炸
+    reserve = min(max(len(line) for line in fence_lines) + 8, max_chars // 4) if fence_lines else 0
+    fixed = sum(len(line) + 1 for line in prefix)
+    budget = max(max_chars - fixed - reserve, 1)
+
+    pieces: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    carried = 0
+    opener: str | None = None
+
+    def seal() -> str:
+        closing = ["```"] if opener else []
+        return "\n".join([*prefix, *current, *closing])
+
+    for line in lines:
+        for segment in _split_long_line(line, budget):
+            seg_len = len(segment) + 1
+            if len(current) > carried and current_len + seg_len > budget:
+                pieces.append(seal())
+                current = [opener] if opener else []
+                carried = len(current)
+                current_len = 0
+            current.append(segment)
+            current_len += seg_len
+        if _is_fence_line(line):
+            opener = None if opener else line
+
+    if len(current) > carried:
+        pieces.append(seal())
+    return pieces or ["\n".join(lines)]
+
+
+def _split_oversized_block(block: str, max_chars: int) -> list[str]:
+    lines = block.split("\n")
+    if len(lines) >= 3 and "|" in lines[0] and "|" in lines[1] and _TABLE_SEPARATOR_RE.match(lines[1]):
+        header = tuple(lines[:2])
+        if sum(len(line) + 1 for line in header) <= max_chars // 4:
+            return _pack_lines(lines[2:], max_chars, prefix=header)
+    return _pack_lines(lines, max_chars)
+
+
+def split_markdown_for_cards(
+    text: str,
+    *,
+    max_chars: int = DEFAULT_FEISHU_CARD_MAX_CHARS,
+) -> list[str]:
+    """将长 Markdown 回复按段落与代码围栏边界无损拆分为多张卡片分片。"""
+    limit = max(16, int(max_chars))
+    blocks = _split_into_blocks(text)
+    if not blocks:
+        return [text]
+
+    chunks: list[str] = []
+    current_parts: list[str] = []
+    current_len = 0
+    for block in blocks:
+        joined_len = len(block) + (2 if current_parts else 0)
+        if len(block) > limit:
+            if current_parts:
+                chunks.append("\n\n".join(current_parts))
+            pieces = _split_oversized_block(block, limit)
+            chunks.extend(pieces[:-1])
+            current_parts, current_len = [pieces[-1]], len(pieces[-1])
+            continue
+        if current_parts and current_len + joined_len > limit:
+            chunks.append("\n\n".join(current_parts))
+            current_parts, current_len = [block], len(block)
+        else:
+            current_parts.append(block)
+            current_len += joined_len
+    if current_parts:
+        chunks.append("\n\n".join(current_parts))
+    return chunks
+
+
+def _step_to_mapping(step: ProcessStepView | Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(step, ProcessStepView):
+        return {
+            "step_id": step.step_id,
+            "tool_name": step.tool_name,
+            "title": step.title,
+            "status": step.status,
+            "count": step.count,
+            "summary": step.summary,
+        }
+    return step
+
+
+def build_feishu_process_card(
+    steps: Sequence[ProcessStepView | Mapping[str, Any]],
+    *,
+    status_line: str = "正在处理你的请求…",
+    preview_text: str | None = None,
+    header_title: str = "正在处理",
+    header_template: str = "blue",
+    preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS,
+) -> dict[str, Any]:
+    """构造支持原地 PATCH 的飞书 Schema 2.0 过程状态卡片。"""
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": status_line or "正在处理…"},
+    ]
+    if steps:
+        lines: list[str] = []
+        for raw_step in steps:
+            s = _step_to_mapping(raw_step)
+            st = str(s.get("status") or "running")
+            icon = _PROCESS_STEP_ICONS.get(st, "🔄")
+            title = escape_feishu_markdown(str(s.get("title") or s.get("tool_name") or "处理步骤"))
+            line = f"{icon} {title}"
+            count = int(s.get("count") or 1)
+            if count > 1:
+                line += f" ×{count}"
+            summary = str(s.get("summary") or "").strip()
+            if summary:
+                line += f" — {escape_feishu_markdown(summary[:60])}"
+            lines.append(line)
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
+    preview = (preview_text or "").strip()
+    if preview:
+        if len(preview) > preview_max_chars:
+            preview = preview[:preview_max_chars] + "\n…"
+        elements.append({"tag": "hr"})
+        elements.append({"tag": "markdown", "content": preview})
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": header_title},
+            "template": header_template,
+        },
+        "body": {"elements": elements},
+    }
+    res: dict[str, Any] = neutralize_card_contents(card)
+    return res
+
+
+class FeishuProcessCardRenderer:
+    """`ProcessCardRenderer` 的飞书 Schema 2.0 默认实现。"""
+
+    def __init__(self, *, preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS) -> None:
+        self._preview_max_chars = max(100, int(preview_max_chars))
+
+    def render(self, state: ProcessCardState) -> dict[str, Any]:
+        """将通用过程状态快照渲染为飞书 Schema 2.0 卡片。"""
+        return build_feishu_process_card(
+            state.steps,
+            status_line=state.status_line,
+            preview_text=state.preview_text,
+            header_title=state.header_title,
+            header_template=state.header_template,
+            preview_max_chars=self._preview_max_chars,
+        )
+
+
+def build_feishu_text_reply_card(
+    text: str,
+    *,
+    title: str = "智能助手",
+    header_template: str = "blue",
+    update_multi: bool = False,
+) -> dict[str, Any]:
+    """构造飞书 Schema 2.0 终态回复卡片（可选声明 `update_multi=True` 用于原地替换过程卡）。"""
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "header": {"title": {"tag": "plain_text", "content": title}, "template": header_template},
+        "body": {"elements": [{"tag": "markdown", "content": text}]},
+    }
+    if update_multi:
+        card["config"] = {"update_multi": True}
+    res: dict[str, Any] = neutralize_card_contents(card)
+    return res
+
+
+def build_feishu_approval_card(
+    summary: str,
+    *,
+    approve_value: Mapping[str, Any],
+    reject_value: Mapping[str, Any],
+    header_title: str = "待确认操作",
+    approve_label: str = "确认执行",
+    reject_label: str = "取消",
+) -> dict[str, Any]:
+    """构造飞书 Schema 2.0 交互式确认卡片（严格使用 `behaviors` 回调与 `update_multi=True`）。"""
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"update_multi": True},
+        "header": {"title": {"tag": "plain_text", "content": header_title}, "template": "orange"},
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": summary},
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": approve_label},
+                    "type": "primary",
+                    "behaviors": [{"type": "callback", "value": dict(approve_value)}],
+                },
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": reject_label},
+                    "type": "default",
+                    "behaviors": [{"type": "callback", "value": dict(reject_value)}],
+                },
+            ]
+        },
+    }
+    res: dict[str, Any] = neutralize_card_contents(card)
+    return res
+
+
+def build_feishu_resolved_approval_card(
+    summary: str,
+    *,
+    decision: Literal["approve", "reject"],
+) -> dict[str, Any]:
+    """构造点击确认或取消后的静态终态审批卡片，原地移除交互按钮。"""
+    if decision == "approve":
+        header_title, template, status_line = "已确认", "green", "✅ 已确认，正在执行…"
+    else:
+        header_title, template, status_line = "已取消", "grey", "❌ 已取消，不会执行"
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"update_multi": True},
+        "header": {"title": {"tag": "plain_text", "content": header_title}, "template": template},
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": summary},
+                {"tag": "markdown", "content": status_line},
+            ]
+        },
+    }
+    res: dict[str, Any] = neutralize_card_contents(card)
+    return res
+
+
+def build_feishu_superseded_approval_card(summary: str) -> dict[str, Any]:
+    """构造已被后续同类请求取代的已失效审批卡片。"""
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"update_multi": True},
+        "header": {"title": {"tag": "plain_text", "content": "已失效"}, "template": "grey"},
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": summary},
+                {"tag": "markdown", "content": "⚠️ 这条请求已被新的同类请求取代，请查看最新的那张卡片。"},
+            ]
+        },
+    }
+    res: dict[str, Any] = neutralize_card_contents(card)
+    return res
+
+
+async def deliver_final_card_reply(
+    text: str,
+    *,
+    send_card_fn: SendCardFn,
+    patch_card_fn: PatchCardFn | None = None,
+    process_card_message_id: str | None = None,
+    title: str = "智能助手",
+    header_template: str = "blue",
+    max_chars: int = DEFAULT_FEISHU_CARD_MAX_CHARS,
+) -> list[str]:
+    """终态卡片交付：超长无损分页，若存在过程卡则优先原地 PATCH 替换第一片，失败时降级新建。"""
+    parts = split_markdown_for_cards(text, max_chars=max_chars)
+    total = len(parts)
+    delivered_ids: list[str] = []
+
+    for idx, chunk in enumerate(parts, start=1):
+        chunk_title = title if total == 1 else f"{title}（{idx}/{total}）"
+        if idx == 1 and process_card_message_id and patch_card_fn is not None:
+            patch_card = build_feishu_text_reply_card(
+                chunk,
+                title=chunk_title,
+                header_template=header_template,
+                update_multi=True,
+            )
+            patched = False
+            try:
+                patched = bool(await patch_card_fn(process_card_message_id, patch_card))
+            except Exception:
+                logger.warning(
+                    "[im_feishu] 终态 PATCH 替换过程卡失败，降级发送新卡片：message_id=%s",
+                    process_card_message_id,
+                    exc_info=True,
+                )
+            if patched:
+                delivered_ids.append(process_card_message_id)
+                continue
+
+        new_card = build_feishu_text_reply_card(
+            chunk,
+            title=chunk_title,
+            header_template=header_template,
+            update_multi=False,
+        )
+        msg_id = await send_card_fn(new_card)
+        if msg_id:
+            delivered_ids.append(msg_id)
+    return delivered_ids
