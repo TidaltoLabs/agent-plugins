@@ -351,7 +351,9 @@ async def test_report_locked_outline_stage_split_commonmark_fence_and_capability
     assert app.get_executor("deep_report") is executor
 
 
-async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(tmp_path: pathlib.Path) -> None:
+async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """验证 Excel Decimal 防放大/保精、表头摘要公式转义、raw_headers 词边界识别、AsyncIterable 与取消。"""
     assert normalize_excel_cell(Decimal("12.50")) == 12.5
     assert normalize_excel_cell(Decimal("100")) == 100
@@ -411,7 +413,7 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(tmp
     def _broken_summary(_s: dict[str, Any]) -> None:
         raise RuntimeError("boom")
 
-    setattr(w_broken, "_write_summary_sheet", _broken_summary)
+    monkeypatch.setattr(w_broken, "_write_summary_sheet", _broken_summary)
     with pytest.raises(RuntimeError, match="boom"):
         w_broken.close()
     assert w_broken._workbook_closed is False
