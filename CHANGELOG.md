@@ -2,6 +2,16 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.1] - 2026-12-13
+
+### 新增
+- **安全扩展 (`[safety]`)**：新增 `TwoStageSafetyGuardHook`、`SafetyCapability`、`AhoCorasickMatcher`、`normalize_for_safety` 与 `SemanticSafetyRechecker`，提供 Unicode 规范化/零宽剥离、确定性词库命中拦截及语义 fail-closed 复核闭环。
+- **网关扩展 (`[gateway]`)**：新增 `SlashCommandRouterHook`（`CommandSpec`/`CommandHandler`）无耦合斜杠命令路由，以及支持 cgroup 内存高水位感知驱逐与 TTL/LRU 淘汰的 `BoundedTtlCache`（`read_cgroup_memory_ratio`）。
+- **评测扩展 (`[eval]`)**：新增 `DecisionTraceCollector`（基于 `ContextVar`、轮内折叠与状态迁移监听器打点）与 `KernelBoundaryGuard`（AST 级内核边界业务标识符扫描守卫）。
+
+### 变更
+- 核心底座依赖全面对齐至 `tidaltolabs-agent-protocol>=1.0.0b1`、`tidaltolabs-agent-llm>=1.0.0b1`、`tidaltolabs-agent-core>=1.0.0b1` 与 `tidaltolabs-agent-runtime>=1.0.0b1`。
+
 ## [0.7.0] - 2026-12-13
 
 ### Changed & Added

@@ -1,5 +1,10 @@
 """黄金评测积木导出入口（批量运行器、规则判定引擎、LLM 评审员、基线对比与覆盖率门禁）。"""
 
+from tidaltolabs.agent_plugins.eval.boundary import (
+    BoundaryAuditReport,
+    BoundaryViolation,
+    KernelBoundaryGuard,
+)
 from tidaltolabs.agent_plugins.eval.compare import (
     BASELINE_SCHEMA_VERSION,
     DEFAULT_CACHE_SUSPECT_SECONDS,
@@ -53,9 +58,16 @@ from tidaltolabs.agent_plugins.eval.runner import (
     case_result_to_rule_turn,
     suite_report_to_baseline,
 )
+from tidaltolabs.agent_plugins.eval.trace import (
+    DecisionTraceCollector,
+    TraceEvent,
+    summarize_trace_events,
+)
 
 __all__ = [
     "BASELINE_SCHEMA_VERSION",
+    "BoundaryAuditReport",
+    "BoundaryViolation",
     "CoverageExemption",
     "CoverageGuard",
     "CoverageReport",
@@ -66,6 +78,7 @@ __all__ = [
     "DEFAULT_META_TOOLS",
     "DEFAULT_TOOL_RESULT_CHARS",
     "DecisionTelemetryProbe",
+    "DecisionTraceCollector",
     "EvalCase",
     "EvalCaseResult",
     "EvalRuleEngine",
@@ -76,6 +89,7 @@ __all__ = [
     "JUDGE_PROMPT_VERSION",
     "JudgeCallFn",
     "JudgeResult",
+    "KernelBoundaryGuard",
     "LEXICAL_PREFIX",
     "LlmReplyJudge",
     "POSITIVE_TOOL_LIST_KEYS",
@@ -85,6 +99,7 @@ __all__ = [
     "RuleFn",
     "RuleTurnResult",
     "TelemetrySummary",
+    "TraceEvent",
     "WEAK_TOOL_LIST_KEYS",
     "apply_repeat_cache_buster",
     "build_eval_baseline",
@@ -98,4 +113,5 @@ __all__ = [
     "render_baseline_diff_markdown",
     "scan_branch_calls_ast",
     "suite_report_to_baseline",
+    "summarize_trace_events",
 ]

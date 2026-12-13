@@ -12,10 +12,13 @@ from tidaltolabs.agent_plugins.eval import (
     LEXICAL_PREFIX,
     POSITIVE_TOOL_LIST_KEYS,
     WEAK_TOOL_LIST_KEYS,
+    BoundaryAuditReport,
+    BoundaryViolation,
     CoverageExemption,
     CoverageGuard,
     CoverageReport,
     DecisionTelemetryProbe,
+    DecisionTraceCollector,
     EvalCase,
     EvalCaseResult,
     EvalRuleEngine,
@@ -25,6 +28,7 @@ from tidaltolabs.agent_plugins.eval import (
     GoldenEvalRunner,
     JudgeCallFn,
     JudgeResult,
+    KernelBoundaryGuard,
     LlmReplyJudge,
     RefResolverFn,
     RemoteSseEvalRunner,
@@ -32,6 +36,7 @@ from tidaltolabs.agent_plugins.eval import (
     RuleFn,
     RuleTurnResult,
     TelemetrySummary,
+    TraceEvent,
     apply_repeat_cache_buster,
     build_eval_baseline,
     case_result_to_rule_turn,
@@ -44,6 +49,7 @@ from tidaltolabs.agent_plugins.eval import (
     render_baseline_diff_markdown,
     scan_branch_calls_ast,
     suite_report_to_baseline,
+    summarize_trace_events,
 )
 from tidaltolabs.agent_plugins.excel import (
     ColumnCoverageProfile,
@@ -61,6 +67,9 @@ from tidaltolabs.agent_plugins.excel import (
 )
 from tidaltolabs.agent_plugins.gateway import (
     AsyncQuotaStore,
+    BoundedTtlCache,
+    CommandHandler,
+    CommandSpec,
     DailyTurnQuotaGuard,
     DebounceBatch,
     InFlightRegistry,
@@ -70,7 +79,9 @@ from tidaltolabs.agent_plugins.gateway import (
     QuotaDecision,
     RedisQuotaStoreAdapter,
     SessionDebounceBatcher,
+    SlashCommandRouterHook,
     TurnClaimHeartbeat,
+    read_cgroup_memory_ratio,
 )
 from tidaltolabs.agent_plugins.im import (
     DEFAULT_FEISHU_CARD_MAX_CHARS,
@@ -114,18 +125,32 @@ from tidaltolabs.agent_plugins.report import (
     SingleReportPerTurnGateHook,
     sanitize_report_markdown,
 )
+from tidaltolabs.agent_plugins.safety import (
+    AhoCorasickMatcher,
+    SafetyCapability,
+    SafetyCheckResult,
+    SemanticSafetyRechecker,
+    TwoStageSafetyGuardHook,
+    normalize_for_safety,
+)
 from tidaltolabs.agent_plugins.scheduler import (
     SchedulerCapability,
     build_headless_schedule_trigger,
 )
 
-__version__ = "0.7.0"
+__version__ = "1.0.0b1"
 
 __all__ = [
     "__version__",
+    "AhoCorasickMatcher",
     "AsyncQuotaStore",
     "BASELINE_SCHEMA_VERSION",
+    "BoundaryAuditReport",
+    "BoundaryViolation",
+    "BoundedTtlCache",
     "ColumnCoverageProfile",
+    "CommandHandler",
+    "CommandSpec",
     "CoverageExemption",
     "CoverageGuard",
     "CoverageReport",
@@ -141,6 +166,7 @@ __all__ = [
     "DailyTurnQuotaGuard",
     "DebounceBatch",
     "DecisionTelemetryProbe",
+    "DecisionTraceCollector",
     "DeepReportExecutor",
     "EvalCase",
     "EvalCaseResult",
@@ -158,6 +184,7 @@ __all__ = [
     "JUDGE_PROMPT_VERSION",
     "JudgeCallFn",
     "JudgeResult",
+    "KernelBoundaryGuard",
     "LEXICAL_PREFIX",
     "LlmReplyJudge",
     "LoopAwareConcurrencyGate",
@@ -184,10 +211,14 @@ __all__ = [
     "RuleEvaluation",
     "RuleFn",
     "RuleTurnResult",
+    "SafetyCapability",
+    "SafetyCheckResult",
     "SchedulerCapability",
+    "SemanticSafetyRechecker",
     "SendCardFn",
     "SessionDebounceBatcher",
     "SingleReportPerTurnGateHook",
+    "SlashCommandRouterHook",
     "StepTitleResolver",
     "StepVisibilityResolver",
     "StreamingCoverageProfiler",
@@ -195,7 +226,9 @@ __all__ = [
     "TabularBatchFetcher",
     "TelemetrySummary",
     "ThrottledCardStreamSink",
+    "TraceEvent",
     "TurnClaimHeartbeat",
+    "TwoStageSafetyGuardHook",
     "WEAK_TOOL_LIST_KEYS",
     "apply_repeat_cache_buster",
     "build_eval_baseline",
@@ -218,8 +251,10 @@ __all__ = [
     "neutralize_card_contents",
     "neutralize_mention_tags",
     "normalize_excel_cell",
+    "normalize_for_safety",
     "normalize_pdf_filename",
     "parse_judge_scores",
+    "read_cgroup_memory_ratio",
     "render_baseline_diff_markdown",
     "sanitize_export_filename",
     "sanitize_report_markdown",
@@ -227,4 +262,5 @@ __all__ = [
     "scan_branch_calls_ast",
     "split_markdown_for_cards",
     "suite_report_to_baseline",
+    "summarize_trace_events",
 ]
