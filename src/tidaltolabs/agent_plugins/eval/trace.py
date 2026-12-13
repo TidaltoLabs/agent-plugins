@@ -87,13 +87,21 @@ class DecisionTraceCollector:
             subagent_id=subagent_id,
         )
 
-    def get_events(self, run_id: str, *, subagent_id: str | None = None) -> list[TraceEvent]:
-        """返回指定 `run_id` 当前采集到的追踪事件副本，可选按 `subagent_id` 过滤隔离。"""
+    def get_events(
+        self,
+        run_id: str,
+        *,
+        subagent_id: str | None = None,
+        main_only: bool = False,
+    ) -> list[TraceEvent]:
+        """返回指定 `run_id` 采集到的追踪事件副本，支持按 `subagent_id` 或 `main_only` 过滤隔离。"""
         buf = self._runs.get(run_id)
         if not buf:
             return []
         out: list[TraceEvent] = []
         for e in buf:
+            if main_only and (e.fields.get("is_subagent") is True or bool(e.fields.get("subagent_id"))):
+                continue
             if subagent_id is not None and e.fields.get("subagent_id") != subagent_id:
                 continue
             out.append(TraceEvent(event=e.event, fields=dict(e.fields), count=e.count, timestamp_ms=e.timestamp_ms))
@@ -107,13 +115,14 @@ class DecisionTraceCollector:
         model_calls: int = 0,
         node_errors: Sequence[dict[str, Any]] = (),
         subagent_id: str | None = None,
+        main_only: bool = False,
     ) -> EvalTraceView:
         """将采集到的追踪事件转换为 `EvalRuleEngine` 可直接消费的 `EvalTraceView`。"""
-        raw_events = self.get_events(run_id, subagent_id=subagent_id)
+        raw_events = self.get_events(run_id, subagent_id=subagent_id, main_only=main_only)
         summarized = tuple(dict(item) for item in summarize_trace_events(raw_events))
         branches: dict[str, tuple[str, ...]] = {
             k: tuple(sorted(v))
-            for k, v in self.get_branch_hits(run_id, subagent_id=subagent_id).items()
+            for k, v in self.get_branch_hits(run_id, subagent_id=subagent_id, main_only=main_only).items()
         }
         return EvalTraceView(
             events=summarized,
@@ -123,10 +132,18 @@ class DecisionTraceCollector:
             branches=branches,
         )
 
-    def get_branch_hits(self, run_id: str, *, subagent_id: str | None = None) -> dict[str, set[str]]:
-        """聚合指定 `run_id`（可选按 `subagent_id` 过滤）命中过的 `{branch_point: {outcomes}}`。"""
+    def get_branch_hits(
+        self,
+        run_id: str,
+        *,
+        subagent_id: str | None = None,
+        main_only: bool = False,
+    ) -> dict[str, set[str]]:
+        """聚合指定 `run_id`（支持 `subagent_id` / `main_only` 隔离）命中过的 `{branch_point: {outcomes}}`。"""
         hits: dict[str, set[str]] = {}
         for ev in self._runs.get(run_id, ()):
+            if main_only and (ev.fields.get("is_subagent") is True or bool(ev.fields.get("subagent_id"))):
+                continue
             if subagent_id is not None and ev.fields.get("subagent_id") != subagent_id:
                 continue
             if ev.event == "branch":

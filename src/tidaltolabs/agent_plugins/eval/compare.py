@@ -18,8 +18,19 @@ def _mean(values: Sequence[float]) -> float | None:
     return round(sum(values) / len(values), 2) if values else None
 
 
+def _reply_fingerprint(run: Mapping[str, Any]) -> str | None:
+    """提取回复原文或脱敏 `reply_sha256` 指纹用于重复极速响应的缓存疑点检测。"""
+    raw_reply = run.get("reply")
+    if isinstance(raw_reply, str) and raw_reply:
+        return hashlib.sha256(raw_reply.encode("utf-8")).hexdigest()
+    raw_sha = run.get("reply_sha256")
+    if isinstance(raw_sha, str) and raw_sha:
+        return raw_sha
+    return None
+
+
 def _detect_cache_suspects(runs: Sequence[Mapping[str, Any]], *, suspect_seconds: float) -> int:
-    replies = [r.get("reply") for r in runs]
+    fingerprints = [_reply_fingerprint(r) for r in runs]
     suspects = 0
     for idx, run in enumerate(runs):
         usage = run.get("usage") or {}
@@ -27,10 +38,10 @@ def _detect_cache_suspects(runs: Sequence[Mapping[str, Any]], *, suspect_seconds
             continue
         if float(run.get("seconds", 99.0)) >= suspect_seconds:
             continue
-        reply = run.get("reply")
-        if not reply:
+        fp = fingerprints[idx]
+        if not fp:
             continue
-        if sum(1 for j, other in enumerate(replies) if j != idx and other == reply) >= 1:
+        if sum(1 for j, other in enumerate(fingerprints) if j != idx and other == fp) >= 1:
             suspects += 1
     return suspects
 

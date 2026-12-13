@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import pathlib
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
+
+_SIDE_TABLE_CALL_NAMES = frozenset({"frozenset", "set", "tuple", "list", "dict", "MappingProxyType"})
 
 
 @dataclass(frozen=True)
@@ -16,7 +20,7 @@ class BoundaryViolation:
     module: str
     line: int
     literal: str
-    rule: Literal["kernel_leak", "side_table"]
+    rule: Literal["kernel_leak", "side_table", "prompt_leak"]
 
 
 @dataclass(frozen=True)
@@ -72,18 +76,28 @@ def _eval_static_str(node: ast.AST) -> str | None:
     return None
 
 
+def _is_side_table_expr(expr: ast.AST) -> bool:
+    if isinstance(expr, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
+        return True
+    if isinstance(expr, ast.Call):
+        func_name = ""
+        if isinstance(expr.func, ast.Name):
+            func_name = expr.func.id
+        elif isinstance(expr.func, ast.Attribute):
+            func_name = expr.func.attr
+        if func_name in _SIDE_TABLE_CALL_NAMES:
+            return True
+    return False
+
+
 def _collect_side_table_nodes(tree: ast.Module) -> set[int]:
-    """收集模块顶层容器赋值（side table）内部常量节点，用于区分归类。"""
+    """收集模块顶层容器赋值（含 `frozenset`/`set`/`tuple`/`MappingProxyType`）内部常量节点。"""
     side_ids: set[int] = set()
     for stmt in tree.body:
         val_node: ast.AST | None = None
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
+        if isinstance(stmt, ast.Assign) and _is_side_table_expr(stmt.value):
             val_node = stmt.value
-        elif (
-            isinstance(stmt, ast.AnnAssign)
-            and stmt.value is not None
-            and isinstance(stmt.value, (ast.Dict, ast.List, ast.Set, ast.Tuple))
-        ):
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and _is_side_table_expr(stmt.value):
             val_node = stmt.value
         if val_node is not None:
             for sub in ast.walk(val_node):
@@ -101,13 +115,27 @@ class KernelBoundaryGuard:
         *,
         allowed_exceptions: Mapping[tuple[str, str], str] | None = None,
         non_kernel_files: Sequence[str] = ("__init__.py",),
+        exclude_globs: Sequence[str] = (),
+        check_substring_in_prompts: bool = False,
     ) -> None:
         self._tool_names = frozenset(str(n).strip() for n in tool_names if str(n).strip())
         self._allowed = set((allowed_exceptions or {}).keys())
         self._non_kernel = frozenset(non_kernel_files)
+        self._exclude_globs = tuple(str(g) for g in exclude_globs if str(g))
+        self._check_substring = bool(check_substring_in_prompts)
+        self._substring_pattern: re.Pattern[str] | None = None
+        if self._check_substring and self._tool_names:
+            ordered = sorted(self._tool_names, key=len, reverse=True)
+            joined = "|".join(re.escape(name) for name in ordered)
+            self._substring_pattern = re.compile(rf"(?<![A-Za-z0-9_])(?:{joined})(?![A-Za-z0-9_])")
+
+    def _is_excluded(self, rel: str, filename: str) -> bool:
+        if rel in self._non_kernel or filename in self._non_kernel:
+            return True
+        return any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(filename, pat) for pat in self._exclude_globs)
 
     def scan_directory(self, kernel_dir: pathlib.Path | str) -> BoundaryAuditReport:
-        """扫描目标内核目录下所有 `.py` 模块（检测直接常量、静态拼接/f-string 与顶层旁表）。"""
+        """扫描目标内核目录下所有 `.py` 模块（检测直接常量、静态拼接/f-string、顶层旁表与可选 Prompt 嵌入）。"""
         root = pathlib.Path(kernel_dir)
         if not root.is_dir():
             return BoundaryAuditReport(violations=(), scanned_files=0, tool_names_count=len(self._tool_names))
@@ -116,40 +144,69 @@ class KernelBoundaryGuard:
         scanned = 0
         for py_path in sorted(root.rglob("*.py")):
             rel = py_path.relative_to(root).as_posix()
-            if rel in self._non_kernel or py_path.name in self._non_kernel:
+            if self._is_excluded(rel, py_path.name):
                 continue
             scanned += 1
             source = py_path.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=rel)
             doc_ids = _collect_docstring_nodes(tree)
             side_ids = _collect_side_table_nodes(tree)
-            # 若 BinOp/JoinedStr 已作为整体命中，跳过其子 Constant 重复报告
+            # 若 BinOp/JoinedStr 已作为整体命中，仅屏蔽其非精确命中的子表达式
+            # 避免精确 tool_name 被降级吞为 prompt_leak
             compound_child_ids: set[int] = set()
             for node in ast.walk(tree):
                 if isinstance(node, (ast.BinOp, ast.JoinedStr)):
                     reduced = _eval_static_str(node)
-                    if reduced is not None and reduced in self._tool_names:
+                    if reduced is None:
+                        continue
+                    is_exact = reduced in self._tool_names
+                    is_sub = self._substring_pattern is not None and bool(self._substring_pattern.search(reduced))
+                    if is_exact or is_sub:
                         for sub in ast.walk(node):
-                            if sub is not node:
-                                compound_child_ids.add(id(sub))
+                            if sub is node:
+                                continue
+                            # 若外层仅是子串命中，但内层子节点自身就是精确工具名常量，则保留内层按 kernel_leak 报错
+                            if not is_exact and isinstance(sub, (ast.Constant, ast.BinOp, ast.JoinedStr)):
+                                sub_val = _eval_static_str(sub)
+                                if sub_val is not None and sub_val in self._tool_names:
+                                    continue
+                            compound_child_ids.add(id(sub))
 
             for node in ast.walk(tree):
                 if id(node) in doc_ids or id(node) in compound_child_ids:
                     continue
                 if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr)):
                     lit = _eval_static_str(node)
-                    if lit is not None and lit in self._tool_names and (rel, lit) not in self._allowed:
-                        rule: Literal["kernel_leak", "side_table"] = (
-                            "side_table" if id(node) in side_ids else "kernel_leak"
-                        )
-                        violations.append(
-                            BoundaryViolation(
-                                module=rel,
-                                line=int(getattr(node, "lineno", 0)),
-                                literal=lit,
-                                rule=rule,
+                    if lit is None:
+                        continue
+                    if lit in self._tool_names:
+                        if (rel, lit) not in self._allowed:
+                            rule: Literal["kernel_leak", "side_table", "prompt_leak"] = (
+                                "side_table" if id(node) in side_ids else "kernel_leak"
                             )
-                        )
+                            violations.append(
+                                BoundaryViolation(
+                                    module=rel,
+                                    line=int(getattr(node, "lineno", 0)),
+                                    literal=lit,
+                                    rule=rule,
+                                )
+                            )
+                    elif self._substring_pattern is not None and len(lit) > 2:
+                        seen_hits: set[str] = set()
+                        for match in self._substring_pattern.finditer(lit):
+                            tok = match.group(0)
+                            if tok in seen_hits or (rel, tok) in self._allowed:
+                                continue
+                            seen_hits.add(tok)
+                            violations.append(
+                                BoundaryViolation(
+                                    module=rel,
+                                    line=int(getattr(node, "lineno", 0)),
+                                    literal=tok,
+                                    rule="prompt_leak",
+                                )
+                            )
 
         return BoundaryAuditReport(
             violations=tuple(violations),

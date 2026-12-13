@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Collection
-from typing import Any
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from tidaltolabs.agent_core import (
     AfterToolOutcome,
@@ -30,27 +32,39 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 from tidaltolabs.agent_llm import ChatOptions, LlmMessage
+from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
 
+from tidaltolabs.agent_plugins.hitl_confirm import (
+    DEFAULT_PROTECTED_ARG_KEYS,
+    AmbiguityDetectorFn,
+    DraftDispatchPayloadFn,
+    HitlDraft,
+    HitlDraftStore,
+    InMemoryHitlDraftStore,
+    MultiRoundHitlConfirmHook,
+)
 from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient, PdfRenderRequest
 
+logger = logging.getLogger(__name__)
+
 EvidenceCollectorFn = Callable[[str, dict[str, Any], AgentContext], Awaitable[str]]
+FallbackOutlineBuilderFn = Callable[[str, dict[str, Any], AgentContext], str]
+PostProcessMarkdownFn = Callable[[str, dict[str, Any], AgentContext], str | Awaitable[str]]
 
-_ECHARTS_FENCE_RE = re.compile(r"```echarts\s*\n([\s\S]*?)```", re.IGNORECASE)
-_MERMAID_FENCE_RE = re.compile(r"```mermaid\s*\n([\s\S]*?)```", re.IGNORECASE)
-
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$")
 _REPORT_DISPATCHED_KEY = "report_dispatched_in_turn"
 
 
-def sanitize_report_markdown(markdown_text: str) -> tuple[str, int, int]:
-    """校验并净化报告中的 ECharts 与 Mermaid 围栏，返回 `(净化正文, 合法图表数, 合法结构图数)`。"""
+def sanitize_report_markdown(
+    markdown_text: str,
+    *,
+    invalid_fence_policy: Literal["comment", "drop"] = "comment",
+) -> tuple[str, int, int]:
+    """按 CommonMark 围栏状态机校验并净化 ECharts/Mermaid 围栏，返回 `(净化正文, 合法图表数, 合法结构图数)`。"""
     if not markdown_text:
         return "", 0, 0
     try:
-        from tidaltolabs.markdown_echarts import (
-            EChartsFenceError,
-            extract_and_validate_echarts_fences,
-            parse_echarts_fence,
-        )
+        from tidaltolabs.markdown_echarts import EChartsFenceError, parse_echarts_fence
         from tidaltolabs.markdown_mermaid import MermaidDiagramError, normalize_mermaid_code
     except ImportError as exc:
         raise CoreError(
@@ -59,27 +73,209 @@ def sanitize_report_markdown(markdown_text: str) -> tuple[str, int, int]:
             status_code=500,
         ) from exc
 
-    def _clean_echarts(match: re.Match[str]) -> str:
-        raw_yaml = match.group(1)
-        try:
-            parse_echarts_fence(raw_yaml)
-            return match.group(0)
-        except EChartsFenceError:
-            return "\n<!-- [已拦截不合规 ECharts 图表围栏] -->\n"
+    lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out_lines: list[str] = []
+    valid_echarts = 0
+    valid_mermaid = 0
 
-    def _clean_mermaid(match: re.Match[str]) -> str:
-        raw_code = match.group(1)
-        try:
-            _, normalized = normalize_mermaid_code(raw_code)
-            return f"```mermaid\n{normalized}\n```"
-        except MermaidDiagramError:
-            return "\n<!-- [已拦截不合规 Mermaid 结构图] -->\n"
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lang = ""
+    fence_indent = ""
+    fence_open_line = ""
+    fence_body: list[str] = []
 
-    step1 = _ECHARTS_FENCE_RE.sub(_clean_echarts, markdown_text)
-    cleaned = _MERMAID_FENCE_RE.sub(_clean_mermaid, step1)
-    valid_echarts = len(extract_and_validate_echarts_fences(cleaned))
-    valid_mermaid = len(_MERMAID_FENCE_RE.findall(cleaned))
-    return cleaned.strip(), valid_echarts, valid_mermaid
+    def _emit_fence(closed_line: str | None) -> None:
+        nonlocal valid_echarts, valid_mermaid
+        raw_body = "\n".join(fence_body)
+        lang_low = fence_lang.lower()
+        fallback_close = f"{fence_indent}{fence_char * fence_len}"
+        if lang_low == "echarts":
+            try:
+                parse_echarts_fence(raw_body)
+                valid_echarts += 1
+                out_lines.append(fence_open_line)
+                out_lines.extend(fence_body)
+                out_lines.append(closed_line if closed_line is not None else fallback_close)
+            except EChartsFenceError:
+                if invalid_fence_policy == "comment":
+                    out_lines.append("<!-- [已拦截不合规 ECharts 图表围栏] -->")
+            return
+        if lang_low == "mermaid":
+            try:
+                _, normalized = normalize_mermaid_code(raw_body)
+                valid_mermaid += 1
+                out_lines.append(f"{fence_indent}{fence_char * fence_len}mermaid")
+                out_lines.extend(normalized.split("\n"))
+                out_lines.append(closed_line if closed_line is not None else fallback_close)
+            except MermaidDiagramError:
+                if invalid_fence_policy == "comment":
+                    out_lines.append("<!-- [已拦截不合规 Mermaid 结构图] -->")
+            return
+        out_lines.append(fence_open_line)
+        out_lines.extend(fence_body)
+        if closed_line is not None:
+            out_lines.append(closed_line)
+
+    for line in lines:
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                marker, info = m.group(1), m.group(2).strip()
+                # CommonMark 规范：反引号围栏 info string 中不能包含反引号
+                if marker[0] == "`" and "`" in info:
+                    out_lines.append(line)
+                    continue
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_lang = info.split()[0] if info else ""
+                fence_indent = line[: len(line) - len(line.lstrip(" "))]
+                fence_open_line = line
+                fence_body = []
+                continue
+            out_lines.append(line)
+        else:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            is_closing = (
+                indent <= 3
+                and len(stripped.rstrip(" \t")) >= fence_len
+                and set(stripped.rstrip(" \t")) == {fence_char}
+            )
+            if is_closing:
+                _emit_fence(line)
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                fence_lang = ""
+                fence_indent = ""
+                fence_open_line = ""
+                fence_body = []
+            else:
+                fence_body.append(line)
+
+    if in_fence:
+        _emit_fence(None)
+
+    return "\n".join(out_lines).strip("\n"), valid_echarts, valid_mermaid
+
+
+@dataclass(frozen=True)
+class ReportPlanHitlSpec:
+    """深度专项报告多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口）。"""
+
+    prompt_prefix: str = "请确认以下深度报告规划大纲与参数；您可直接编辑章节大纲，或在下方填写自定义调整意见："
+    submit_label: str = "确认大纲并生成报告"
+    custom_input_label: str = "其他大纲或口径调整意见"
+    custom_input_placeholder: str = "例如：增加同比趋势章节、聚焦华东区域或精简为 3 节"
+    default_theme: str = "formal-report"
+    theme_options: tuple[tuple[str, str], ...] = (
+        ("formal-report", "正式公文风（formal-report）"),
+        ("business-brief", "商务简报风（business-brief）"),
+        ("tech-spec", "技术评审风（tech-spec）"),
+    )
+    extra_fields: tuple[HitlFormField, ...] = field(default_factory=tuple)
+
+
+def build_report_confirm_request(
+    draft: HitlDraft,
+    *,
+    spec: ReportPlanHitlSpec | None = None,
+) -> HitlRequestPayload:
+    """为深度专项报告草案构造标准多轮 HITL 确认请求（含可编辑大纲与自定义输入出口）。"""
+    eff_spec = spec or ReportPlanHitlSpec()
+    pub = draft.public_args
+    topic = str(pub.get("topic") or draft.title or "专项分析报告").strip()
+    title = str(pub.get("title") or f"{topic[:24]}专项报告")
+    raw_outline = pub.get("locked_outline") or pub.get("outline")
+    if isinstance(raw_outline, (list, tuple)):
+        outline_text = "\n".join(str(x) for x in raw_outline if str(x).strip())
+    elif isinstance(raw_outline, str) and raw_outline.strip():
+        outline_text = raw_outline.strip()
+    else:
+        outline_text = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
+    theme = str(pub.get("theme") or eff_spec.default_theme)
+    output_format = str(pub.get("output_format") or "markdown").lower()
+
+    prompt_lines = [eff_spec.prompt_prefix]
+    if draft.round_num > 1:
+        prompt_lines.append(f"- 当前修订轮次：第 {draft.round_num} / {draft.max_revisions} 轮")
+
+    fields: list[HitlFormField] = [
+        HitlFormField(
+            name="title",
+            label="报告标题",
+            field_type="text",
+            required=True,
+            placeholder="请输入报告标题",
+        ),
+        HitlFormField(
+            name="topic",
+            label="分析对象与周期",
+            field_type="text",
+            required=True,
+            placeholder="请输入分析主题、范围与时间周期",
+        ),
+        HitlFormField(
+            name="locked_outline",
+            label="章节大纲（可直接编辑，确认后严格按此大纲生成）",
+            field_type="textarea",
+            required=True,
+            placeholder="每行一个章节标题",
+        ),
+        HitlFormField(
+            name="theme",
+            label="排版主题",
+            field_type="select",
+            required=False,
+            allow_custom=False,
+            options=[HitlOption(id=tid, label=tlabel) for tid, tlabel in eff_spec.theme_options],
+        ),
+        HitlFormField(
+            name="output_format",
+            label="产出格式",
+            field_type="select",
+            required=False,
+            allow_custom=False,
+            options=[
+                HitlOption(id="markdown", label="Markdown（含图表）"),
+                HitlOption(id="pdf", label="PDF 分页报告"),
+            ],
+        ),
+    ]
+    if eff_spec.extra_fields:
+        fields.extend(eff_spec.extra_fields)
+
+    return HitlRequestPayload(
+        request_id=draft.draft_id,
+        kind="form",
+        prompt="\n".join(prompt_lines),
+        entity_type="deep_report",
+        options=[
+            HitlOption(id="confirm", label=eff_spec.submit_label, description="锁定大纲并直接启动异步报告生成"),
+            HitlOption(id="revise", label="按意见修订大纲", description="携带编辑结果或自定义意见继续完善大纲"),
+            HitlOption(id="cancel", label="取消生成", description="取消本次报告任务"),
+        ],
+        fields=fields,
+        initial_values={
+            "title": title,
+            "topic": topic,
+            "locked_outline": outline_text,
+            "theme": theme,
+            "output_format": output_format,
+        },
+        submit_label=eff_spec.submit_label,
+        allow_custom_input=True,
+        custom_input_label=eff_spec.custom_input_label,
+        custom_input_placeholder=eff_spec.custom_input_placeholder,
+        metadata={
+            "taskKind": "deep_report",
+            "round": draft.round_num,
+            "maxRevisions": draft.max_revisions,
+        },
+    )
 
 
 PlanPromptBuilderFn = Callable[[str, dict[str, Any], AgentContext], tuple[str, str]]
@@ -101,7 +297,13 @@ class DeepReportExecutor:
         draft_prompt_builder: DraftPromptBuilderFn | None = None,
         chat_options_builder: ReportChatOptionsBuilderFn | None = None,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
-        allow_fallback_on_error: bool = False,
+        allow_fallback_on_error: bool | None = None,
+        plan_fallback_on_error: bool | None = None,
+        draft_fallback_on_error: bool | None = None,
+        fallback_outline_builder: FallbackOutlineBuilderFn | None = None,
+        stage_timeouts: Mapping[str, float] | None = None,
+        post_process_markdown: PostProcessMarkdownFn | None = None,
+        invalid_fence_policy: Literal["comment", "drop"] = "comment",
     ) -> None:
         self._chat_slot = chat_slot
         self._collector = evidence_collector
@@ -111,21 +313,42 @@ class DeepReportExecutor:
         self._draft_prompt_builder = draft_prompt_builder
         self._chat_options_builder = chat_options_builder
         self._is_cancelled = is_cancelled
-        self._allow_fallback_on_error = allow_fallback_on_error
+        # 向后兼容旧参数 allow_fallback_on_error；未显式传入时默认 Stage A 容错兜底、Stage D 严格报错
+        if allow_fallback_on_error is not None:
+            self._plan_fallback = (
+                bool(plan_fallback_on_error) if plan_fallback_on_error is not None else bool(allow_fallback_on_error)
+            )
+            self._draft_fallback = (
+                bool(draft_fallback_on_error) if draft_fallback_on_error is not None else bool(allow_fallback_on_error)
+            )
+        else:
+            self._plan_fallback = True if plan_fallback_on_error is None else bool(plan_fallback_on_error)
+            self._draft_fallback = False if draft_fallback_on_error is None else bool(draft_fallback_on_error)
+        self._fallback_outline_builder = fallback_outline_builder
+        self._stage_timeouts = {str(k): max(0.1, float(v)) for k, v in (stage_timeouts or {}).items()}
+        self._post_process_markdown = post_process_markdown
+        self._invalid_fence_policy: Literal["comment", "drop"] = invalid_fence_policy
 
     @property
     def task_kind(self) -> str:
         return "deep_report"
 
     async def _check_cancelled(self, ctx: AgentContext | None = None) -> None:
+        probes: list[Callable[[], Any]] = []
         cancel_probe = ctx.extras.get("_is_cancelled") if ctx is not None else None
-        probe = cancel_probe if callable(cancel_probe) else self._is_cancelled
-        if callable(probe):
+        if callable(cancel_probe):
+            probes.append(cancel_probe)
+        if callable(self._is_cancelled) and self._is_cancelled not in probes:
+            probes.append(self._is_cancelled)
+        for probe in probes:
             res = probe()
             if inspect.isawaitable(res):
                 res = await res
             if res:
                 raise asyncio.CancelledError("深度报告任务已被取消")
+
+    def _stage_allow_fallback(self, stage: str) -> bool:
+        return self._plan_fallback if stage == "plan" else self._draft_fallback
 
     async def _complete_llm(
         self,
@@ -136,6 +359,8 @@ class DeepReportExecutor:
         stage: str,
         payload: dict[str, Any],
     ) -> str | None:
+        allow_fallback = self._stage_allow_fallback(stage)
+        timeout_sec = self._stage_timeouts.get(stage)
         try:
             client = ctx.llm.chat(self._chat_slot)
             opts = (
@@ -143,16 +368,19 @@ class DeepReportExecutor:
                 if self._chat_options_builder is not None
                 else ChatOptions(temperature=0.2)
             )
-            resp = await client.complete(
+            coro = client.complete(
                 [LlmMessage.text("system", system_prompt), LlmMessage.text("user", user_prompt)],
                 options=opts,
             )
+            resp = await asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec is not None else await coro
             text = resp.content.strip()
-            if not text and not self._allow_fallback_on_error:
+            if not text and not allow_fallback:
                 raise CoreError("REPORT_EMPTY_LLM_RESPONSE", f"深度报告 {stage} 阶段模型返回空响应", status_code=502)
             return text or None
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            if not self._allow_fallback_on_error:
+            if not allow_fallback:
                 raise
             return None
 
@@ -167,27 +395,57 @@ class DeepReportExecutor:
         topic = str(payload.get("topic") or payload.get("title") or "专项分析报告").strip()
         output_format = str(payload.get("output_format") or "markdown").lower()
         title = str(payload.get("title") or f"{topic[:24]}专项报告")
+        theme = str(payload.get("theme") or self._default_theme)
 
         await self._check_cancelled(ctx)
-        # 阶段 1：规划分析大纲
-        await progress("plan", 15, f"正在规划《{title}》分析提纲")
-        plan_sys, plan_usr = (
-            self._plan_prompt_builder(topic, payload, ctx)
-            if self._plan_prompt_builder is not None
-            else (
-                "你是严谨的商业与技术研究专家，请给出简洁的3节Markdown报告提纲。",
-                f"专题：{topic}",
+        # 阶段 1：规划分析大纲（若已由用户多轮 HITL 锁定 locked_outline，跳过 Stage A 直奔 Stage B）
+        raw_locked = payload.get("locked_outline")
+        outline_locked = False
+        outline_cand: str | None = None
+        if isinstance(raw_locked, str) and raw_locked.strip():
+            outline_cand = raw_locked.strip()
+            outline_locked = True
+        elif isinstance(raw_locked, (list, tuple)):
+            joined_locked = "\n".join(str(x).strip() for x in raw_locked if str(x).strip())
+            if joined_locked:
+                outline_cand = joined_locked
+                outline_locked = True
+
+        if outline_locked and outline_cand is not None:
+            outline = outline_cand
+            await progress("plan", 15, f"已采用确认大纲，跳过大纲规划直奔《{title}》证据采集")
+        else:
+            await progress("plan", 15, f"正在规划《{title}》分析提纲")
+            plan_sys, plan_usr = (
+                self._plan_prompt_builder(topic, payload, ctx)
+                if self._plan_prompt_builder is not None
+                else (
+                    "你是严谨的商业与技术研究专家，请给出简洁的3节Markdown报告提纲。",
+                    f"专题：{topic}",
+                )
             )
-        )
-        outline = await self._complete_llm(ctx, plan_sys, plan_usr, stage="plan", payload=payload)
-        if outline is None:
-            outline = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 结论与行动建议"
+            outline_cand = await self._complete_llm(ctx, plan_sys, plan_usr, stage="plan", payload=payload)
+            if outline_cand is None:
+                custom_fallback = (
+                    self._fallback_outline_builder(topic, payload, ctx).strip()
+                    if self._fallback_outline_builder is not None
+                    else ""
+                )
+                outline = custom_fallback or "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 结论与行动建议"
+            else:
+                outline = outline_cand
 
         await self._check_cancelled(ctx)
         # 阶段 2：外部证据采集（完全通过注入回调解锁特定业务数据）
         await progress("gather", 45, "正在采集并整合多维分析证据")
+        gather_timeout = self._stage_timeouts.get("gather")
         if self._collector is not None:
-            evidence = await self._collector(topic, payload, ctx)
+            gather_coro = self._collector(topic, payload, ctx)
+            evidence = (
+                await asyncio.wait_for(gather_coro, timeout=gather_timeout)
+                if gather_timeout is not None
+                else await gather_coro
+            )
         else:
             evidence = str(payload.get("evidence_context") or f"围绕「{topic}」的核查上下文与既定事实。")
 
@@ -207,20 +465,37 @@ class DeepReportExecutor:
             draft = f"# {title}\n\n## 一、规划大纲\n{outline}\n\n## 二、事实证据\n{evidence}\n"
 
         await self._check_cancelled(ctx)
-        # 阶段 4：图表与结构图围栏安全校验及产物导出
+        # 阶段 4：图表与结构图围栏安全校验、宿主后处理及产物导出
         await progress("validate_and_export", 95, "正在校验图表/结构图安全性并封装交付物")
-        cleaned_md, chart_cnt, mermaid_cnt = sanitize_report_markdown(draft)
+        cleaned_md, chart_cnt, mermaid_cnt = sanitize_report_markdown(
+            draft,
+            invalid_fence_policy=self._invalid_fence_policy,
+        )
+        if self._post_process_markdown is not None:
+            processed = self._post_process_markdown(cleaned_md, payload, ctx)
+            if inspect.isawaitable(processed):
+                processed = await processed
+            if isinstance(processed, str):
+                cleaned_md = processed
         summary_meta: dict[str, Any] = {
             "title": title,
             "chartCount": chart_cnt,
             "mermaidCount": mermaid_cnt,
             "format": output_format,
+            "outlineLocked": outline_locked,
+            "theme": theme,
         }
 
         safe_name = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", title).replace("..", "_").strip(" ._") or "report"
         if output_format == "pdf" and self._pdf_client is not None:
-            pdf_bytes = await self._pdf_client.render_pdf(
-                PdfRenderRequest(markdown=cleaned_md, title=title, theme=self._default_theme)
+            render_timeout = self._stage_timeouts.get("render")
+            render_coro = self._pdf_client.render_pdf(
+                PdfRenderRequest(markdown=cleaned_md, title=title, theme=theme)
+            )
+            pdf_bytes = (
+                await asyncio.wait_for(render_coro, timeout=render_timeout)
+                if render_timeout is not None
+                else await render_coro
             )
             return ArtifactResult(
                 filename=f"{safe_name}.pdf",
@@ -250,7 +525,10 @@ class ReportFastRouteHook:
         self._keywords = trigger_keywords
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
-        _ = (mode, ctx)
+        _ = mode
+        # HITL 确认/修订回执绝不可被快车道劫持直发
+        if turn.hitl_resolution is not None:
+            return RouteContinue()
         if any(kw in turn.message for kw in self._keywords):
             ctx_extras = getattr(ctx, "extras", None)
             if isinstance(ctx_extras, dict):
@@ -311,7 +589,7 @@ class SingleReportPerTurnGateHook:
 
 
 class ReportCapability:
-    """专项深度报告标准积木，统一注入工具、System 0 守卫/路由 Hook 与四阶段异步执行器。"""
+    """专项深度报告标准积木，统一注入工具、System 0 守卫/路由 Hook、四阶段异步执行器与可选多轮 HITL 确认。"""
 
     def __init__(
         self,
@@ -319,14 +597,56 @@ class ReportCapability:
         chat_slot: str = "chat.main",
         evidence_collector: EvidenceCollectorFn | None = None,
         pdf_client: PdfRenderClient | None = None,
+        default_theme: str = "formal-report",
+        plan_prompt_builder: PlanPromptBuilderFn | None = None,
+        draft_prompt_builder: DraftPromptBuilderFn | None = None,
+        chat_options_builder: ReportChatOptionsBuilderFn | None = None,
+        allow_fallback_on_error: bool | None = None,
+        plan_fallback_on_error: bool | None = None,
+        draft_fallback_on_error: bool | None = None,
+        fallback_outline_builder: FallbackOutlineBuilderFn | None = None,
+        stage_timeouts: Mapping[str, float] | None = None,
+        post_process_markdown: PostProcessMarkdownFn | None = None,
+        invalid_fence_policy: Literal["comment", "drop"] = "comment",
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+        executor: DeepReportExecutor | None = None,
         enable_fast_route: bool = False,
         modes: tuple[str, ...] = (),
+        require_confirmation: bool = False,
+        draft_store: HitlDraftStore | None = None,
+        confirm_policy: Literal["always", "when_ambiguous", "never"] = "always",
+        ambiguity_detector: AmbiguityDetectorFn | None = None,
+        protected_arg_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
+        dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
+        max_revisions: int = 3,
+        confirm_spec: ReportPlanHitlSpec | None = None,
     ) -> None:
+        self._executor = executor
         self._chat_slot = chat_slot
         self._collector = evidence_collector
         self._pdf_client = pdf_client
+        self._default_theme = default_theme
+        self._plan_prompt_builder = plan_prompt_builder
+        self._draft_prompt_builder = draft_prompt_builder
+        self._chat_options_builder = chat_options_builder
+        self._allow_fallback_on_error = allow_fallback_on_error
+        self._plan_fallback_on_error = plan_fallback_on_error
+        self._draft_fallback_on_error = draft_fallback_on_error
+        self._fallback_outline_builder = fallback_outline_builder
+        self._stage_timeouts = stage_timeouts
+        self._post_process_markdown = post_process_markdown
+        self._invalid_fence_policy: Literal["comment", "drop"] = invalid_fence_policy
+        self._is_cancelled = is_cancelled
         self._enable_fast_route = enable_fast_route
         self._modes = frozenset(modes)
+        self._require_confirmation = bool(require_confirmation)
+        self._draft_store = draft_store
+        self._confirm_policy = confirm_policy
+        self._ambiguity_detector = ambiguity_detector
+        self._protected_arg_keys = tuple(protected_arg_keys)
+        self._dispatch_payload_builder = dispatch_payload_builder
+        self._max_revisions = max(1, int(max_revisions))
+        self._confirm_spec = confirm_spec
 
     @property
     def name(self) -> str:
@@ -337,32 +657,82 @@ class ReportCapability:
         return "1.0.0b3"
 
     def install(self, app: AgentRuntimeApp) -> None:
-        """向控制平面挂载深度报告异步执行器、委派工具及去重守卫 Hook。"""
-        app.register_executor(
-            DeepReportExecutor(
-                chat_slot=self._chat_slot,
-                evidence_collector=self._collector,
-                pdf_client=self._pdf_client,
-            )
+        """向控制平面挂载深度报告异步执行器、委派工具、去重守卫 Hook 及可选多轮 HITL 确认 Hook。"""
+        eff_executor = self._executor or DeepReportExecutor(
+            chat_slot=self._chat_slot,
+            evidence_collector=self._collector,
+            pdf_client=self._pdf_client,
+            default_theme=self._default_theme,
+            plan_prompt_builder=self._plan_prompt_builder,
+            draft_prompt_builder=self._draft_prompt_builder,
+            chat_options_builder=self._chat_options_builder,
+            allow_fallback_on_error=self._allow_fallback_on_error,
+            plan_fallback_on_error=self._plan_fallback_on_error,
+            draft_fallback_on_error=self._draft_fallback_on_error,
+            fallback_outline_builder=self._fallback_outline_builder,
+            stage_timeouts=self._stage_timeouts,
+            post_process_markdown=self._post_process_markdown,
+            invalid_fence_policy=self._invalid_fence_policy,
+            is_cancelled=self._is_cancelled,
         )
+        app.register_executor(eff_executor)
         if self._enable_fast_route:
-            app.register_hook(ReportFastRouteHook())
+            if self._require_confirmation:
+                logger.warning(
+                    "[agent_plugins.report] 同时开启 enable_fast_route 与 require_confirmation "
+                    "时自动跳过快车道直发，防止绕过多轮 HITL 确认"
+                )
+            else:
+                app.register_hook(ReportFastRouteHook())
+        if self._require_confirmation:
+            store = self._draft_store or InMemoryHitlDraftStore()
+
+            def _mark_dispatched(_draft: HitlDraft, _payload: dict[str, Any], ctx: AgentContext) -> None:
+                ctx.extras[_REPORT_DISPATCHED_KEY] = True
+
+            app.register_hook(
+                MultiRoundHitlConfirmHook(
+                    tool_names=("delegate_deep_report",),
+                    task_kind="deep_report",
+                    draft_store=store,
+                    request_builder=lambda draft, _ctx: build_report_confirm_request(
+                        draft,
+                        spec=self._confirm_spec,
+                    ),
+                    confirm_policy=self._confirm_policy,
+                    ambiguity_detector=self._ambiguity_detector,
+                    protected_arg_keys=self._protected_arg_keys,
+                    dispatch_payload_builder=self._dispatch_payload_builder,
+                    max_revisions=self._max_revisions,
+                    modes=self._modes or None,
+                    on_confirmed_dispatch=_mark_dispatched,
+                    immediate_reply_builder=lambda _d, payload: (
+                        f"已按您确认的大纲提交深度报告任务「{payload.get('title', '专项分析报告')}」，"
+                        "完成后报告卡片将自动呈现在会话中。"
+                    ),
+                )
+            )
         app.register_hook(SingleReportPerTurnGateHook())
+
+        report_props: dict[str, Any] = {
+            "title": {"type": "string", "description": "报告标题"},
+            "topic": {"type": "string", "description": "需要深入剖析的业务/技术专题"},
+            "output_format": {
+                "type": "string",
+                "enum": ["markdown", "pdf"],
+                "description": "产出格式，默认 markdown",
+            },
+        }
+        if self._require_confirmation:
+            report_props["outline"] = {"type": "string", "description": "可选：拟定或修订后的报告章节大纲（多行文本）"}
+            report_props["theme"] = {"type": "string", "description": "可选：排版主题标识"}
 
         @local_tool(
             name="delegate_deep_report",
             description="在确认需要长篇深度分析报告时，发起异步四阶段专项报告生成任务（单轮最多调用一次）。",
             parameters_schema={
                 "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "报告标题"},
-                    "topic": {"type": "string", "description": "需要深入剖析的业务/技术专题"},
-                    "output_format": {
-                        "type": "string",
-                        "enum": ["markdown", "pdf"],
-                        "description": "产出格式，默认 markdown",
-                    },
-                },
+                "properties": report_props,
                 "required": ["topic"],
             },
             modes=self._modes,

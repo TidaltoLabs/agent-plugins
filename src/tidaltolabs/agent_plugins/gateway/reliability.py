@@ -305,16 +305,18 @@ class TurnClaimHeartbeat:
         self._stale_after = stale
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._held: set[str] = set()
+        self._claim_tokens: dict[str, object] = {}
+        self._hb_tasks: dict[str, asyncio.Task[None]] = {}
 
     @property
     def held_claims(self) -> frozenset[str]:
         """当前进程内仍持有的全部占用键集合。"""
         return frozenset(self._held)
 
-    async def _heartbeat_loop(self, key: str) -> None:
-        while key in self._held:
+    async def _heartbeat_loop(self, key: str, owner_token: object) -> None:
+        while key in self._held and self._claim_tokens.get(key) is owner_token:
             await self._sleep_fn(self._interval)
-            if key not in self._held:
+            if key not in self._held or self._claim_tokens.get(key) is not owner_token:
                 return
             try:
                 await self._renew_fn(key)
@@ -325,34 +327,57 @@ class TurnClaimHeartbeat:
 
     @contextlib.asynccontextmanager
     async def hold(self, session_key: str) -> AsyncIterator[bool]:
-        """尝试获取并持有会话占用，期间周期性续期心跳，退出上下文时保证释放并停止心跳。"""
+        """尝试获取并持有会话占用，期间周期性续期心跳，退出上下文时按属主令牌保证单次安全释放。"""
         claimed = await self._try_claim_fn(session_key)
         if not claimed:
             yield False
             return
 
+        owner_token = object()
+        # 若同 key 残留旧心跳任务，先显式取消，避免心跳句柄被覆盖泄漏
+        prev_hb = self._hb_tasks.pop(session_key, None)
+        if prev_hb is not None and not prev_hb.done():
+            prev_hb.cancel()
         self._held.add(session_key)
-        hb_task = asyncio.create_task(self._heartbeat_loop(session_key))
+        self._claim_tokens[session_key] = owner_token
+        hb_task = asyncio.create_task(self._heartbeat_loop(session_key, owner_token))
+        self._hb_tasks[session_key] = hb_task
         try:
             yield True
         finally:
-            self._held.discard(session_key)
-            hb_task.cancel()
+            is_owner = session_key in self._held and self._claim_tokens.get(session_key) is owner_token
+            if is_owner:
+                self._held.discard(session_key)
+                self._claim_tokens.pop(session_key, None)
+            if self._hb_tasks.get(session_key) is hb_task:
+                self._hb_tasks.pop(session_key, None)
+            if not hb_task.done():
+                hb_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await hb_task
-            try:
-                await self._release_fn(session_key)
-            except Exception:
-                logger.warning("[gateway_heartbeat] 释放占用 %s 失败", session_key, exc_info=True)
+            if is_owner:
+                try:
+                    await asyncio.shield(self._release_fn(session_key))
+                except Exception:
+                    logger.warning("[gateway_heartbeat] 释放占用 %s 失败", session_key, exc_info=True)
 
     async def release_all(self) -> int:
-        """进程优雅退出时兜底交还全部未释放的占用，返回尝试释放个数。"""
+        """进程优雅退出时取消全部运行中心跳任务并单次兜底交还占用，防双释放与二次取消中断。"""
         keys = list(self._held)
         released = 0
         for key in keys:
+            if key not in self._held:
+                continue
             self._held.discard(key)
+            self._claim_tokens.pop(key, None)
+            hb_task = self._hb_tasks.pop(key, None)
+            if hb_task is not None:
+                if not hb_task.done():
+                    hb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await hb_task
             try:
-                await self._release_fn(key)
+                await asyncio.shield(self._release_fn(key))
                 released += 1
             except Exception:
                 logger.warning("[gateway_heartbeat] drain 期间交还占用 %s 失败", key, exc_info=True)

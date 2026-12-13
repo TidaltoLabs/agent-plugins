@@ -92,11 +92,11 @@ async def test_daily_quota_idempotent_first_over_cross_day_and_fail_open() -> No
     d2 = await guard.charge("u1", charge_id="m2", now=day1)
     assert (d2.over, d2.count, d2.first_over) == (False, 2, False)
 
-    # 第三次超限：first_over=True，重放也保留 first_over=True
+    # 第三次首次超限：first_over=True；同 charge_id 幂等重放不再误报 first_over=True 防重复轰炸
     d3 = await guard.charge("u1", charge_id="m3", now=day1)
     assert (d3.over, d3.count, d3.first_over) == (True, 3, True)
     d3_replay = await guard.charge("u1", charge_id="m3", now=day1)
-    assert (d3_replay.over, d3_replay.count, d3_replay.first_over) == (True, 3, True)
+    assert (d3_replay.over, d3_replay.count, d3_replay.first_over) == (True, 3, False)
 
     # 第四次超限：first_over=False
     d4 = await guard.charge("u1", charge_id="m4", now=day1)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -250,6 +251,11 @@ def suite_report_to_baseline(
         llm_calls = int(r.llm_calls or telem.get("llmCalls") or telem.get("llm_calls") or 0)
         judge_obj = telem.get("judge")
 
+        reply_sha256 = (
+            hashlib.sha256(r.response_text.encode("utf-8")).hexdigest()
+            if r.response_text
+            else ""
+        )
         run_entry: dict[str, Any] = {
             "id": r.case_id,
             "model": model,
@@ -259,6 +265,7 @@ def suite_report_to_baseline(
             "run_origin": run_origin,
             "orchestrator": orchestrator,
             "case_sha": str(case_sha),
+            "reply_sha256": reply_sha256,
             "category": r.case_metadata.get("category"),
             "severity": r.case_metadata.get("severity", "normal"),
             "passed": passed_flag,
@@ -328,6 +335,7 @@ class GoldenEvalRunner:
             tool_calls: list[tuple[str, dict[str, Any]]] = []
             tool_results: list[tuple[str, str]] = []
             step_names: dict[str, str] = {}
+            ignored_step_ids: set[str] = set()
             pending_confirm: tuple[str, dict[str, Any]] | None = None
             transitions: list[dict[str, Any]] = []
             llm_calls_counted = 0
@@ -357,12 +365,16 @@ class GoldenEvalRunner:
                     elif isinstance(frame.payload, (HitlRequestEventPayload, HitlRequestPayload)):
                         pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                     elif isinstance(frame.payload, StepStartPayload):
-                        step_names[frame.payload.step_id] = frame.payload.tool_name
-                        tool_calls.append((frame.payload.tool_name, dict(frame.payload.args_summary or {})))
+                        if frame.payload.is_meta or frame.payload.hidden:
+                            ignored_step_ids.add(frame.payload.step_id)
+                        else:
+                            step_names[frame.payload.step_id] = frame.payload.tool_name
+                            tool_calls.append((frame.payload.tool_name, dict(frame.payload.args_summary or {})))
                     elif isinstance(frame.payload, StepEndPayload):
-                        t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
-                        obs_summary = frame.payload.summary or frame.payload.error_code or frame.payload.status
-                        tool_results.append((t_name, str(obs_summary)))
+                        if frame.payload.step_id not in ignored_step_ids:
+                            t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
+                            obs_summary = frame.payload.summary or frame.payload.error_code or frame.payload.status
+                            tool_results.append((t_name, str(obs_summary)))
                     elif isinstance(frame.payload, DonePayload):
                         finish_reason = frame.payload.finish_reason
                         usage = frame.payload.usage or {}
@@ -642,6 +654,7 @@ class RemoteSseEvalRunner:
             tool_calls: list[tuple[str, dict[str, Any]]] = []
             tool_results: list[tuple[str, str]] = []
             step_names: dict[str, str] = {}
+            ignored_step_ids: set[str] = set()
             pending_confirm: tuple[str, dict[str, Any]] | None = None
             transitions: list[dict[str, Any]] = []
             llm_calls_counted = 0
@@ -677,16 +690,20 @@ class RemoteSseEvalRunner:
                             elif isinstance(frame.payload, (HitlRequestEventPayload, HitlRequestPayload)):
                                 pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                             elif isinstance(frame.payload, StepStartPayload):
-                                step_names[frame.payload.step_id] = frame.payload.tool_name
-                                tool_calls.append(
-                                    (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
-                                )
+                                if frame.payload.is_meta or frame.payload.hidden:
+                                    ignored_step_ids.add(frame.payload.step_id)
+                                else:
+                                    step_names[frame.payload.step_id] = frame.payload.tool_name
+                                    tool_calls.append(
+                                        (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
+                                    )
                             elif isinstance(frame.payload, StepEndPayload):
-                                t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
-                                obs_summary = (
-                                    frame.payload.summary or frame.payload.error_code or frame.payload.status
-                                )
-                                tool_results.append((t_name, str(obs_summary)))
+                                if frame.payload.step_id not in ignored_step_ids:
+                                    t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
+                                    obs_summary = (
+                                        frame.payload.summary or frame.payload.error_code or frame.payload.status
+                                    )
+                                    tool_results.append((t_name, str(obs_summary)))
                             elif isinstance(frame.payload, DonePayload):
                                 finish_reason = frame.payload.finish_reason
                                 usage = frame.payload.usage or {}
@@ -831,8 +848,10 @@ class DecisionTelemetryProbe:
                 ready_cnt += 1
             src = str(tel.get("guard_source") or tel.get("guardSource") or "unknown")
             guard_counts[src] = guard_counts.get(src, 0) + 1
-            lat = tel.get("guard_latency_ms") if "guard_latency_ms" in tel else tel.get("guardLatencyMs")
-            if isinstance(lat, (int, float)):
+            lat = tel.get("guard_latency_ms")
+            if lat is None:
+                lat = tel.get("guardLatencyMs")
+            if isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(float(lat)):
                 latencies.append(float(lat))
 
         return TelemetrySummary(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
@@ -226,12 +227,12 @@ class DailyTurnQuotaGuard:
                 m_key = self.marker_key(charge_id)
                 charge_once_fn = getattr(self._store, "charge_once", None)
                 if callable(charge_once_fn):
-                    count, _ = await charge_once_fn(c_key, m_key, ttl_seconds=self._ttl_seconds)
+                    count, is_new = await charge_once_fn(c_key, m_key, ttl_seconds=self._ttl_seconds)
                     return QuotaDecision(
                         over=count > limit,
                         count=count,
                         limit=limit,
-                        first_over=(count == limit + 1),
+                        first_over=bool(is_new and count == limit + 1),
                     )
                 first_time = await self._store.set_if_absent(m_key, "0", ttl_seconds=self._ttl_seconds)
                 if not first_time:
@@ -244,7 +245,7 @@ class DailyTurnQuotaGuard:
                         over=count > limit,
                         count=count,
                         limit=limit,
-                        first_over=(count == limit + 1),
+                        first_over=False,
                     )
             count = await self._store.incr_with_ttl(c_key, ttl_seconds=self._ttl_seconds)
             if charge_id is not None:
@@ -266,18 +267,20 @@ class LoopAwareConcurrencyGate:
 
     def __init__(self, *, max_concurrent: int) -> None:
         self._max_concurrent = int(max_concurrent)
+        self._lock = threading.Lock()
         self._semaphores: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
-        sem = self._semaphores.get(loop)
-        if sem is None:
-            sem = asyncio.Semaphore(self._max_concurrent)
-            self._semaphores[loop] = sem
-        # 清理已关闭或非当前循环的旧引用，防止多测例反复新建事件循环导致字典膨胀
-        for stale in [lp for lp in self._semaphores if lp is not loop or lp.is_closed()]:
-            self._semaphores.pop(stale, None)
-        return sem
+        with self._lock:
+            sem = self._semaphores.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self._max_concurrent)
+                self._semaphores[loop] = sem
+            # 仅清理已关闭的历史事件循环，绝不误删其他存活事件循环正在使用的信号量
+            for stale in [lp for lp in list(self._semaphores) if lp.is_closed()]:
+                self._semaphores.pop(stale, None)
+            return sem
 
     @contextlib.asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:

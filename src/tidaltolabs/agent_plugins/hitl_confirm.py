@@ -1,0 +1,506 @@
+"""通用多轮 HITL 确认骨架（含强制自定义输入出口、属主/TTL 校验与一次性 CAS 消费）。"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from tidaltolabs.agent_core import (
+    AgentContext,
+    BeforeToolVerdict,
+    ModeSpec,
+    RouteContinue,
+    RouteDirectAnswer,
+    RouteDispatchAsync,
+    RouteVerdict,
+    ToolCallRequest,
+    ToolPauseHitl,
+    ToolProceed,
+    ToolSpec,
+    TurnInput,
+)
+from tidaltolabs.agent_protocol import HitlRequestPayload
+
+logger = logging.getLogger(__name__)
+
+_SYSTEM_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {"taskUid", "task_uid", "draftId", "draft_id", "taskKind", "task_kind"}
+)
+_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+DEFAULT_PROTECTED_ARG_KEYS: frozenset[str] = frozenset(
+    {"sql", "export_ticket", "ticket_id", "space_code", "datasource_id"}
+)
+
+
+@dataclass(frozen=True)
+class HitlDraft:
+    """挂起等待用户多轮确认/修订的重量级任务草案（严格隔离公开表单字段与受保护内部参数）。"""
+
+    draft_id: str
+    task_kind: str
+    tool_name: str
+    user_id: str
+    conversation_uid: str
+    mode: str = "default"
+    round_num: int = 1
+    max_revisions: int = 3
+    title: str = ""
+    public_args: dict[str, Any] = field(default_factory=dict)
+    protected_payload: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+    expires_at: float = 0.0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class HitlDraftStore(Protocol):
+    """多轮 HITL 草案持久化端口协议（下游宿主可替换为 Redis / DB 实现以支持多副本部署）。"""
+
+    async def save(self, draft: HitlDraft, *, ttl_seconds: int = 1800) -> HitlDraft:
+        """保存草案并设置过期时间。"""
+        ...
+
+    async def get(self, draft_id: str) -> HitlDraft | None:
+        """只读探查未过期草案（用于区分草案归属 task_kind，不消费）。"""
+        ...
+
+    async def consume(
+        self,
+        draft_id: str,
+        *,
+        user_id: str | int,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+    ) -> HitlDraft | None:
+        """原子一次性 CAS 消费草案：严格校验 TTL、属主、会话与模式，不匹配或已消费返回 None。"""
+        ...
+
+    async def delete(self, draft_id: str) -> bool:
+        """主动删除指定草案。"""
+        ...
+
+
+class InMemoryHitlDraftStore:
+    """零外部依赖的进程内多轮 HITL 草案存储（单调时钟 TTL + LRU 淘汰 + 原子 CAS 消费）。"""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 2000,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._clock = clock or time.monotonic
+        self._lock = asyncio.Lock()
+        self._entries: OrderedDict[str, tuple[HitlDraft, float]] = OrderedDict()
+
+    def _prune_expired(self, now: float) -> None:
+        expired = [k for k, (_, exp) in self._entries.items() if now >= exp]
+        for k in expired:
+            self._entries.pop(k, None)
+
+    async def save(self, draft: HitlDraft, *, ttl_seconds: int = 1800) -> HitlDraft:
+        eff_ttl = max(1, int(ttl_seconds))
+        now_mono = self._clock()
+        now_wall = time.time()
+        stored = HitlDraft(
+            draft_id=draft.draft_id,
+            task_kind=draft.task_kind,
+            tool_name=draft.tool_name,
+            user_id=str(draft.user_id),
+            conversation_uid=str(draft.conversation_uid or ""),
+            mode=str(draft.mode or "default"),
+            round_num=max(1, int(draft.round_num)),
+            max_revisions=max(1, int(draft.max_revisions)),
+            title=str(draft.title or ""),
+            public_args=dict(draft.public_args),
+            protected_payload=dict(draft.protected_payload),
+            created_at=draft.created_at or now_wall,
+            expires_at=now_wall + eff_ttl,
+            metadata=dict(draft.metadata),
+        )
+        async with self._lock:
+            self._prune_expired(now_mono)
+            self._entries[stored.draft_id] = (stored, now_mono + eff_ttl)
+            self._entries.move_to_end(stored.draft_id)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+        return stored
+
+    @staticmethod
+    def _clone_draft(draft: HitlDraft) -> HitlDraft:
+        """返回草案隔离副本，避免调用方修改可变字典字段污染进程内缓存。"""
+        return HitlDraft(
+            draft_id=draft.draft_id,
+            task_kind=draft.task_kind,
+            tool_name=draft.tool_name,
+            user_id=draft.user_id,
+            conversation_uid=draft.conversation_uid,
+            mode=draft.mode,
+            round_num=draft.round_num,
+            max_revisions=draft.max_revisions,
+            title=draft.title,
+            public_args=dict(draft.public_args),
+            protected_payload=dict(draft.protected_payload),
+            created_at=draft.created_at,
+            expires_at=draft.expires_at,
+            metadata=dict(draft.metadata),
+        )
+
+    async def get(self, draft_id: str) -> HitlDraft | None:
+        now_mono = self._clock()
+        async with self._lock:
+            entry = self._entries.get(draft_id)
+            if entry is None:
+                return None
+            draft, exp = entry
+            if now_mono >= exp:
+                self._entries.pop(draft_id, None)
+                return None
+            self._entries.move_to_end(draft_id)
+            return self._clone_draft(draft)
+
+    async def consume(
+        self,
+        draft_id: str,
+        *,
+        user_id: str | int,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+    ) -> HitlDraft | None:
+        """原子一次性 CAS 消费草案：严格校验 TTL、属主、会话与模式，任何空值或跨边界访问一律拒绝。"""
+        now_mono = self._clock()
+        async with self._lock:
+            entry = self._entries.get(draft_id)
+            if entry is None:
+                return None
+            draft, exp = entry
+            if now_mono >= exp:
+                self._entries.pop(draft_id, None)
+                return None
+            if str(draft.user_id) != str(user_id):
+                return None
+            # 严格会话隔离：草案绑定会话必须与消费方完全一致，禁止传 None/"" 绕过
+            if draft.conversation_uid != str(conversation_uid or ""):
+                return None
+            # 严格模式隔离：非 default 模式草案禁止传 None/"" 绕过，显式传 mode 时必须精确匹配
+            if mode is not None:
+                if draft.mode != str(mode):
+                    return None
+            elif draft.mode and draft.mode != "default":
+                return None
+            self._entries.pop(draft_id, None)
+            return self._clone_draft(draft)
+
+    async def delete(self, draft_id: str) -> bool:
+        async with self._lock:
+            return self._entries.pop(draft_id, None) is not None
+
+
+DraftRequestBuilderFn = Callable[[HitlDraft, AgentContext], HitlRequestPayload | Awaitable[HitlRequestPayload]]
+DraftDispatchPayloadFn = Callable[
+    [HitlDraft, dict[str, Any], AgentContext],
+    dict[str, Any] | Awaitable[dict[str, Any]],
+]
+DraftImmediateReplyFn = Callable[[HitlDraft, dict[str, Any]], str]
+AmbiguityDetectorFn = Callable[[ToolCallRequest, AgentContext], bool | Awaitable[bool]]
+
+
+def _extract_user_values(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """从 HitlResolution.payload 中提取用户编辑后的表单值（兼容顶层字典与 `{values: {...}}` 两种形态）。"""
+    if not payload:
+        return {}
+    nested = payload.get("values")
+    if isinstance(nested, Mapping):
+        return dict(nested)
+    return {k: v for k, v in payload.items() if k not in {"selectedOptionIds", "selected_option_ids"}}
+
+
+class MultiRoundHitlConfirmHook:
+    """通用多轮 HITL 确认与签批直通 Hook（同时实现 `TurnRouterHook` 与 `BeforeToolHook`）。
+
+    约束遵循：
+    - C17：强制保证所有发出的 `HitlRequestPayload` 开启 `allow_custom_input=True`，避免预设选项不足导致流程卡死；
+    - C18：`confirm` 在 `route` 阶段 0 次 LLM 推理直通发车；`revise` 携带表单修改与 `custom_input` 回流主循环；
+      `cancel` 销毁草案无副作用；服务端受保护字段 (`protected_payload`) 永不被前端回写覆盖。
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_names: Collection[str],
+        task_kind: str,
+        draft_store: HitlDraftStore,
+        request_builder: DraftRequestBuilderFn,
+        confirm_policy: Literal["always", "when_ambiguous", "never"] = "always",
+        ambiguity_detector: AmbiguityDetectorFn | None = None,
+        protected_arg_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
+        dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
+        immediate_reply_builder: DraftImmediateReplyFn | None = None,
+        on_confirmed_dispatch: Callable[[HitlDraft, dict[str, Any], AgentContext], None] | None = None,
+        max_revisions: int = 3,
+        ttl_seconds: int = 1800,
+        order: int = 15,
+        modes: Collection[str] | None = None,
+        failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed",
+        default_custom_input_label: str = "其他补充或修改意见",
+        default_custom_input_placeholder: str = "若预设选项不符合需求，请直接输入调整要求",
+    ) -> None:
+        self.order = int(order)
+        self.failure_policy: Literal["fail_open", "fail_closed"] = failure_policy
+        self._tool_names = frozenset(str(n) for n in tool_names if str(n))
+        self._task_kind = str(task_kind)
+        self._draft_store = draft_store
+        self._request_builder = request_builder
+        self._confirm_policy = confirm_policy
+        self._ambiguity_detector = ambiguity_detector
+        self._protected_keys = frozenset(str(k) for k in protected_arg_keys)
+        self._dispatch_payload_builder = dispatch_payload_builder
+        self._immediate_reply_builder = immediate_reply_builder
+        self._on_confirmed_dispatch = on_confirmed_dispatch
+        self._max_revisions = max(1, int(max_revisions))
+        self._ttl_seconds = max(60, int(ttl_seconds))
+        self._modes = frozenset(str(m) for m in modes) if modes is not None else None
+        self._default_custom_label = default_custom_input_label
+        self._default_custom_placeholder = default_custom_input_placeholder
+        if self._confirm_policy == "when_ambiguous" and self._ambiguity_detector is None:
+            logger.warning(
+                "[agent_plugins.hitl] task_kind=%s 配置了 confirm_policy='when_ambiguous' "
+                "但未提供 ambiguity_detector，将跳过确认拦截",
+                self._task_kind,
+            )
+
+    def _mode_matches(self, mode_name: str) -> bool:
+        return self._modes is None or mode_name in self._modes
+
+    def _prev_draft_extra_key(self) -> str:
+        return f"_hitl_prev_draft_{self._task_kind}"
+
+    def _is_own_draft_id(self, request_id: str) -> bool:
+        """精确匹配 `hitl_{task_kind}_{12hex}` 格式，避免不同 task_kind 前缀互相碰撞误拦截。"""
+        prefix = f"hitl_{self._task_kind}_"
+        if not request_id.startswith(prefix):
+            return False
+        suffix = request_id[len(prefix) :]
+        return len(suffix) == 12 and all(ch in _HEX_CHARS for ch in suffix)
+
+    async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
+        """在 `route` 阶段拦截针对本 `task_kind` 草案的确认、修订与取消回执。"""
+        res = turn.hitl_resolution
+        if res is None or not res.request_id or not self._mode_matches(mode.name):
+            return RouteContinue()
+
+        # 先只读探测草案归属的 task_kind，避免多插件共存时误消费其他插件的草案
+        peek = await self._draft_store.get(res.request_id)
+        if peek is None:
+            # 仅精确匹配本插件 draft_id 规范时才回报过期提示，避免前缀碰撞误拦截其他插件草案
+            if self._is_own_draft_id(res.request_id):
+                return RouteDirectAnswer(
+                    content="该确认草案已过期或已被处理，请重新发起请求以生成最新确认方案。"
+                )
+            return RouteContinue()
+        if peek.task_kind != self._task_kind:
+            return RouteContinue()
+
+        draft = await self._draft_store.consume(
+            res.request_id,
+            user_id=ctx.user_id,
+            conversation_uid=ctx.conversation_uid,
+            mode=mode.name,
+        )
+        if draft is None:
+            return RouteDirectAnswer(
+                content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
+            )
+
+        # 解析最终动作：显式 cancel、approved=False 或选中 cancel 选项均视作取消
+        eff_action = (
+            "cancel"
+            if (res.action == "cancel" or not res.approved or res.selected_option_id == "cancel")
+            else res.action
+        )
+        custom_text = (res.custom_input or "").strip()
+        user_values = _extract_user_values(res.payload)
+
+        if eff_action == "cancel":
+            label = draft.title or self._task_kind
+            suffix = f"（备注：{custom_text}）" if custom_text else ""
+            return RouteDirectAnswer(content=f"已取消「{label}」操作，未提交任何后台任务{suffix}。")
+
+        # 显式选择 revise，或在 confirm 动作下同时填写了非空自定义修订意见，均进入多轮修订，绝不静默丢弃用户意见
+        is_revise = (
+            eff_action == "revise"
+            or res.selected_option_id == "revise"
+            or (eff_action == "confirm" and bool(custom_text))
+        )
+        if is_revise:
+            if draft.round_num >= draft.max_revisions:
+                # 已达最大修订上限：安全回存原草案（保留完整 protected_payload），禁止绕过最终确认擅自发车
+                remaining_ttl = max(60, int(draft.expires_at - time.time())) if draft.expires_at else self._ttl_seconds
+                await self._draft_store.save(draft, ttl_seconds=remaining_ttl)
+                return RouteDirectAnswer(
+                    content=(
+                        f"已达到最大修订轮次上限（{draft.max_revisions} 轮），无法继续修订。"
+                        "请基于当前确认卡直接点击「确认」执行（勿再填写修改意见），或点击「取消」重新发起。"
+                    )
+                )
+            next_round = draft.round_num + 1
+            ctx.extras[self._prev_draft_extra_key()] = draft
+            directive_parts = [
+                f"[多轮 HITL 修订反馈] 当前为「{draft.title or draft.task_kind}」"
+                f"第 {draft.round_num} 轮确认后的修订请求。",
+                f"原草案公开参数：{json.dumps(draft.public_args, ensure_ascii=False)}",
+            ]
+            if user_values:
+                directive_parts.append(f"用户表单修改项：{json.dumps(user_values, ensure_ascii=False)}")
+            if custom_text:
+                directive_parts.append(f"用户自定义修改意见：{custom_text}")
+            directive_parts.append(
+                f"请结合上述意见调整参数/口径或大纲后，再次调用 {draft.tool_name} 产出第 {next_round} 轮确认草案。"
+            )
+            return RouteContinue(user_directives=["\n".join(directive_parts)])
+
+        # 确认签批直通发车（0 次多余 LLM 推理）：剔除受保护字段与系统保留键，绝不被前端回写篡改
+        blocked_keys = self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS
+        sanitized_user_values = {k: v for k, v in user_values.items() if k not in blocked_keys}
+        if self._dispatch_payload_builder is not None:
+            built = self._dispatch_payload_builder(draft, sanitized_user_values, ctx)
+            if inspect.isawaitable(built):
+                built = await built
+            dispatch_payload = dict(built)
+            # 二次兜底锁定受保护字段不被回写破坏
+            for pk, pv in draft.protected_payload.items():
+                dispatch_payload[pk] = pv
+        else:
+            dispatch_payload = {
+                **draft.public_args,
+                **sanitized_user_values,
+                **draft.protected_payload,
+            }
+        dispatch_payload.setdefault("taskUid", f"{self._task_kind[:3]}_{uuid.uuid4().hex[:10]}")
+        dispatch_payload.setdefault("title", draft.title or f"{self._task_kind}任务")
+
+        if self._on_confirmed_dispatch is not None:
+            self._on_confirmed_dispatch(draft, dispatch_payload, ctx)
+
+        immediate_reply = (
+            self._immediate_reply_builder(draft, dispatch_payload)
+            if self._immediate_reply_builder is not None
+            else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
+        )
+        return RouteDispatchAsync(
+            task_kind=draft.task_kind,
+            payload=dispatch_payload,
+            immediate_reply=immediate_reply,
+        )
+
+    async def before_tool(
+        self,
+        call: ToolCallRequest,
+        spec: ToolSpec | None,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> BeforeToolVerdict:
+        """在目标重量级委派工具执行前拦截并生成多轮 HITL 确认草案。"""
+        _ = spec
+        if (
+            self._confirm_policy == "never"
+            or call.name not in self._tool_names
+            or not self._mode_matches(mode.name)
+        ):
+            return ToolProceed()
+
+        if self._confirm_policy == "when_ambiguous":
+            if self._ambiguity_detector is None:
+                return ToolProceed()
+            ambiguous = self._ambiguity_detector(call, ctx)
+            if inspect.isawaitable(ambiguous):
+                ambiguous = await ambiguous
+            if not ambiguous:
+                return ToolProceed()
+
+        prev_draft = ctx.extras.pop(self._prev_draft_extra_key(), None)
+        round_num = (prev_draft.round_num + 1) if isinstance(prev_draft, HitlDraft) else 1
+
+        raw_args = dict(call.arguments or {})
+        public_args: dict[str, Any] = {}
+        protected_payload: dict[str, Any] = (
+            dict(prev_draft.protected_payload) if isinstance(prev_draft, HitlDraft) else {}
+        )
+        for k, v in raw_args.items():
+            if k in self._protected_keys:
+                protected_payload[k] = v
+            else:
+                public_args[k] = v
+
+        draft_id = f"hitl_{self._task_kind}_{uuid.uuid4().hex[:12]}"
+        title = str(public_args.get("title") or public_args.get("topic") or call.name)
+        draft = HitlDraft(
+            draft_id=draft_id,
+            task_kind=self._task_kind,
+            tool_name=call.name,
+            user_id=str(ctx.user_id),
+            conversation_uid=str(ctx.conversation_uid or ""),
+            mode=mode.name,
+            round_num=round_num,
+            max_revisions=self._max_revisions,
+            title=title,
+            public_args=public_args,
+            protected_payload=protected_payload,
+            metadata={"callId": call.call_id},
+        )
+        saved = await self._draft_store.save(draft, ttl_seconds=self._ttl_seconds)
+
+        try:
+            req_res = self._request_builder(saved, ctx)
+            if inspect.isawaitable(req_res):
+                req_res = await req_res
+        except Exception:
+            await self._draft_store.delete(saved.draft_id)
+            raise
+
+        # 强制守卫 C17：必须开启自定义输入出口并绑定服务端 draft_id
+        merged_meta = dict(req_res.metadata or {})
+        merged_meta.setdefault("taskKind", saved.task_kind)
+        merged_meta.setdefault("toolName", saved.tool_name)
+        merged_meta["round"] = saved.round_num
+        merged_meta["maxRevisions"] = saved.max_revisions
+        revisions_exhausted = saved.round_num >= saved.max_revisions
+        merged_meta["revisionsExhausted"] = revisions_exhausted
+
+        eff_options = list(req_res.options)
+        if revisions_exhausted:
+            eff_options = [opt for opt in eff_options if opt.id != "revise"]
+
+        enforced_req = req_res.model_copy(
+            update={
+                "request_id": saved.draft_id,
+                "options": eff_options,
+                "allow_custom_input": True,
+                "custom_input_label": req_res.custom_input_label or self._default_custom_label,
+                "custom_input_placeholder": req_res.custom_input_placeholder or self._default_custom_placeholder,
+                "metadata": merged_meta,
+            }
+        )
+        return ToolPauseHitl(request=enforced_req)
+
+
+__all__ = [
+    "AmbiguityDetectorFn",
+    "DEFAULT_PROTECTED_ARG_KEYS",
+    "DraftDispatchPayloadFn",
+    "DraftImmediateReplyFn",
+    "DraftRequestBuilderFn",
+    "HitlDraft",
+    "HitlDraftStore",
+    "InMemoryHitlDraftStore",
+    "MultiRoundHitlConfirmHook",
+]

@@ -13,15 +13,19 @@ _KEPT_CONTROLS = frozenset({"\t", "\n", "\r"})
 _INVISIBLE_FILLERS = frozenset({"\u115f", "\u1160", "\u2800"})
 
 
+def _is_ascii_word_char(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch == "_"
+
+
 def _normalize_with_mapping(text: str) -> tuple[str, list[int]]:
-    """执行 NFKC 归一化与不可见符剔除，并同步记录每个归一化字符对应的原文索引范围起点。"""
+    """执行 NFKD 分解 + casefold 折叠并剔除音标/不可见码点，同步记录原文坐标起点。"""
     if not text:
         return "", []
     chars: list[str] = []
     orig_indices: list[int] = []
     for orig_idx, raw_ch in enumerate(text):
-        # 先 NFKC 展开再统一小写，再剔除隐形字符与音标（防土语 \u0130 -> i\u0307 破坏长度对称或绕过）
-        folded = unicodedata.normalize("NFKC", raw_ch).lower()
+        # 先 NFKD 拆解组合字符再 casefold（同时根治 NFD/NFC 音标绕过、德语 ß->ss 与土语 \u0130 坐标漂移）
+        folded = unicodedata.normalize("NFKD", raw_ch).casefold()
         for ch in folded:
             if ch not in _INVISIBLE_FILLERS and (
                 unicodedata.category(ch) not in _STRIPPED_CATEGORIES or ch in _KEPT_CONTROLS
@@ -32,18 +36,19 @@ def _normalize_with_mapping(text: str) -> tuple[str, list[int]]:
 
 
 def normalize_for_safety(text: str) -> str:
-    """对文本执行 NFKC 归一化、剔除不可见混淆码点并统一小写，用于安全匹配副本。"""
+    """对文本执行 NFKD+casefold 归一化并剔除不可见混淆码点，用于安全匹配副本。"""
     normalized, _ = _normalize_with_mapping(text)
     return normalized
 
 
 class AhoCorasickMatcher:
-    """标准 Aho-Corasick 自动机（纯标准库 trie + fail 指针，线性复杂度单趟扫描）。"""
+    """标准 Aho-Corasick 自动机（纯标准库 trie + fail 指针，支持可选 ASCII 词边界防子串误杀）。"""
 
-    def __init__(self, words: Sequence[str]) -> None:
+    def __init__(self, words: Sequence[str], *, ascii_word_boundary: bool = False) -> None:
         self._children: list[dict[str, int]] = [{}]
         self._fail: list[int] = [0]
         self._output: list[list[str]] = [[]]
+        self._ascii_word_boundary = bool(ascii_word_boundary)
 
         for raw_word in words:
             normalized = normalize_for_safety(raw_word)
@@ -91,12 +96,18 @@ class AhoCorasickMatcher:
         node = 0
         spans: list[tuple[int, int, str]] = []
         n_orig = len(text)
+        n_norm = len(normalized)
         for idx, ch in enumerate(normalized):
             while node != 0 and ch not in self._children[node]:
                 node = self._fail[node]
             node = self._children[node].get(ch, 0)
             for pat in self._output[node]:
                 norm_start = max(0, idx - len(pat) + 1)
+                if self._ascii_word_boundary and pat and all(_is_ascii_word_char(c) for c in pat):
+                    left_ok = norm_start == 0 or not _is_ascii_word_char(normalized[norm_start - 1])
+                    right_ok = (idx + 1 >= n_norm) or not _is_ascii_word_char(normalized[idx + 1])
+                    if not (left_ok and right_ok):
+                        continue
                 orig_start = orig_indices[norm_start]
                 orig_end = min(n_orig, orig_indices[idx] + 1)
                 spans.append((orig_start, orig_end, pat))
