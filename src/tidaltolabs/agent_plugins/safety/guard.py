@@ -387,7 +387,7 @@ class SafetyCapability:
     """`agent-plugins[safety]` 标准能力积木：自动向控制平面挂载两阶段安全闸 Hook。"""
 
     name: str = "safety"
-    version: str = "1.0.0b3"
+    version: str = "1.0.0b4"
 
     def __init__(self, hook: TwoStageSafetyGuardHook) -> None:
         self.hook = hook

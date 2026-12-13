@@ -89,6 +89,7 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
             "title": title,
             "sheet_name": "明细",
             "sql": "SELECT id, amount FROM orders WHERE dt >= '2026-12-01'",
+            "export_ticket": f"tk_v{llm_calls}",
             "columns": ["订单号", "金额"],
         }
         return _sse_response(
@@ -202,7 +203,13 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
     assert llm_calls == calls_before_confirm  # 严格 0 次 LLM 推理直通发车
     task_ev = next(f.payload for f in frames3 if f.event == "async_task_created")
     assert task_ev.title == "用户自定义文件名"  # type: ignore[union-attr]
-    assert task_ev.summary_payload["sql"] == "SELECT id, amount FROM orders WHERE dt >= '2026-12-01'"  # type: ignore[union-attr]
+    # 遵循 C18：受保护字段绝不通过 SSE summary_payload 外泄给浏览器，仅留存服务端内部通道
+    assert "sql" not in task_ev.summary_payload  # type: ignore[union-attr]
+    assert "export_ticket" not in task_ev.summary_payload  # type: ignore[union-attr]
+    stashed = app.pop_dispatch_payload(task_ev.task_uid)  # type: ignore[union-attr]
+    assert stashed is not None
+    assert stashed["sql"] == "SELECT id, amount FROM orders WHERE dt >= '2026-12-01'"
+    assert stashed["export_ticket"] == "tk_v2"
 
     # 同 draft_id 重放被拒
     frames_replay = [
@@ -401,7 +408,10 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(tmp
         raw_headers=["col1"],
     )
     w_broken.write_rows([["ok"]])
-    w_broken._write_summary_sheet = lambda _s: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    def _broken_summary(_s: dict[str, Any]) -> None:
+        raise RuntimeError("boom")
+
+    setattr(w_broken, "_write_summary_sheet", _broken_summary)
     with pytest.raises(RuntimeError, match="boom"):
         w_broken.close()
     assert w_broken._workbook_closed is False
@@ -512,10 +522,14 @@ async def test_gateway_and_eval_m08_fixes(tmp_path: pathlib.Path) -> None:
 
     # 2. TurnClaimHeartbeat.release_all 取消心跳任务且防止 hold finally 二次释放
     releases: list[str] = []
+
+    async def _record_release(k: str) -> None:
+        releases.append(k)
+
     hb = TurnClaimHeartbeat(
         try_claim_fn=lambda _k: asyncio.sleep(0, result=True),
         renew_fn=lambda _k: asyncio.sleep(0),
-        release_fn=lambda k: asyncio.sleep(0, result=releases.append(k)),
+        release_fn=_record_release,
         heartbeat_interval_seconds=0.05,
         stale_after_seconds=0.2,
     )

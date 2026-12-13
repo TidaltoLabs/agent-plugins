@@ -2,6 +2,13 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.4] - 2026-12-13
+
+### 新增与工程基线
+- **通用多轮 HITL 确认与签批直通底座（C17/C18）**：新增 `HitlDraft`、`HitlDraftStore`、`InMemoryHitlDraftStore`（严格属主/会话/模式隔离与一次性 CAS 消费）与 `MultiRoundHitlConfirmHook`（强制 `allow_custom_input=True`、`confirm` 0-LLM 直通发车且服务端敏感载荷绝不回传浏览器、`revise` 多轮修订上限保护、`cancel` 销毁无副作用），并接入 `ExcelExportCapability` 与 `ReportCapability`；
+- **深度报告与 Excel 导出深度加固（C19/C26）**：`DeepReportExecutor` 新增 `locked_outline` 跳过 Stage A、Stage A/D 分离容错、CommonMark 围栏状态机、`stage_timeouts` 与 `post_process_markdown`；`ExcelExportExecutor` 升级为异步线程池写盘、支持 `AsyncIterable`、双探针协作取消、`Decimal` 防放大/保精、精确词边界 ID 识别及全工作簿公式注入转义；
+- **安全阀、常驻网关与评测增强**：`AhoCorasickMatcher` 升级 `NFKD + casefold` 与可选 ASCII 词边界，`SemanticSafetyRechecker` 支持重叠滑窗与超时 `fail_closed`，`TwoStageSafetyGuardHook` 支持 `modes` 过滤与标准 `GuardSource` 遥测；修复 `DailyTurnQuotaGuard`、`LoopAwareConcurrencyGate`、`TurnClaimHeartbeat` 并发与释放边界，增强 `eval` 子包 `main_only`、`reply_sha256` 零原文缓存疑点检测与 `KernelBoundaryGuard`。
+
 ## [1.0.0-beta.3] - 2026-12-13
 
 ### 新增与工程基线

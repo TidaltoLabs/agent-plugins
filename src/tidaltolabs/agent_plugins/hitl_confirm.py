@@ -396,9 +396,12 @@ class MultiRoundHitlConfirmHook:
             if self._immediate_reply_builder is not None
             else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
         )
+        # 遵循 C18：公开摘要必须剥离全部受保护内部字段，严禁经 SSE/账本回传浏览器
+        public_summary = {k: v for k, v in dispatch_payload.items() if k not in self._protected_keys}
         return RouteDispatchAsync(
             task_kind=draft.task_kind,
             payload=dispatch_payload,
+            summary_payload=public_summary,
             immediate_reply=immediate_reply,
         )
 

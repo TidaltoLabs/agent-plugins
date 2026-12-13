@@ -156,7 +156,7 @@ from tidaltolabs.agent_plugins.scheduler import (
     build_headless_schedule_trigger,
 )
 
-__version__ = "1.0.0b3"
+__version__ = "1.0.0b4"
 
 __all__ = [
     "__version__",
