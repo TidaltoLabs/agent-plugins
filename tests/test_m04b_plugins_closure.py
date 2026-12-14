@@ -852,7 +852,7 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert eof_rep.passed == 1 and "done" in eof_rep.results[0].events
     await eof_runner.aclose()
 
-    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b4" + Report 文件名清洗
+    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b5" + Report 文件名清洗
     sched_store = InMemoryScheduleStore()
     sched_cap = SchedulerCapability(sched_store)
     sched_app = AgentRuntimeApp(llm=s_router)
@@ -864,8 +864,8 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
     pdf_c = PdfRenderClient(base_url="http://mock.pdf", http_client=httpx.AsyncClient())
-    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b4"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.0.0b4"
+    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b5"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.0.0b5"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()

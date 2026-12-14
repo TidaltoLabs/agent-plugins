@@ -2,6 +2,19 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.5] - 2026-12-14
+
+### 新增与加固
+- **Excel 导出 ET 通用扩展点（`excel/policies.py`）**：
+  - 新增括号深度与 CTE 作用域感知的 `classify_sql_granularity`（精准区分 `probe`/`aggregate`/`detail`，支持嵌套窗口聚合、子查询、`HAVING`、StarRocks 扩展聚合函数与反斜杠转义）、`detect_detail_intent`、`detect_aggregate_intent`；
+  - 新增 `ExportCandidate`、`ExportSqlCapturePolicy` 协议与 `DefaultExportSqlCapturePolicy`（禁止探查、0 行空查询与微小汇总覆盖已有明细候选，同时支持同粒度精修更新）；
+  - 新增 `ExportCandidateCaptureHook`（同时实现主循环 `AfterToolHook` 与子代理 `SubagentArtifactCollector`，按 `ctx.extras`/`subagent_id` 并发隔离、带 `call_id` 幂等去重与子代理双挂防护）；
+  - 新增 `ExportFastlaneGuard` 协议与 `GranularityAwareFastlaneGuard`（阻断明细导出意图短路复用聚合/探查/空前序票据）。
+- **多轮 HITL LT 自纠偏与确认守卫扩展点（`hitl_confirm.py` / `excel/exporter.py`）**：
+  - `MultiRoundHitlConfirmHook` 新增 `draft_inspector: DraftInspectorFn`（不通过返回 `ToolShortCircuitErr` 驱动 LT 内核自纠偏且保留修订态不落库）、`on_before_confirm: BeforeConfirmGuardFn`（强制兜底 C17 自定义输入与 C18 敏感字段脱敏）及子代理禁落库守卫（`HITL_FORBIDDEN_IN_SUBAGENT`）；
+  - 新增 `ExcelHitlGranularityInspector`（采信内核真源 `latest_user_text`、实测行数校准防虚报、轮次分桶自纠偏额度与混合意图尊重用户聚合诉求）与 `ExcelExportHitlSpec.show_granularity_notice` 确认卡粒度/告警展示。
+- 依赖对齐 `tidaltolabs-agent-core>=1.0.0b5`，全能力插件版本统一升至 `1.0.0b5`。
+
 ## [1.0.0-beta.4] - 2026-12-13
 
 ### 新增与工程基线

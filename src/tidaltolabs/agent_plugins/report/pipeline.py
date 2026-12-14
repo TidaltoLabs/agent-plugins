@@ -654,7 +654,7 @@ class ReportCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b4"
+        return "1.0.0b5"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面挂载深度报告异步执行器、委派工具、去重守卫 Hook 及可选多轮 HITL 确认 Hook。"""

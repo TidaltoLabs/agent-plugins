@@ -22,16 +22,29 @@ from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     ArtifactResult,
     CoreError,
+    ToolCallRequest,
     ToolResult,
     ToolRiskLevel,
     local_tool,
 )
 from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
 
+from tidaltolabs.agent_plugins.excel.policies import (
+    DEFAULT_AGGREGATE_INTENT_KEYWORDS,
+    DEFAULT_DETAIL_INTENT_KEYWORDS,
+    ExportCandidate,
+    ExportGranularity,
+    classify_sql_granularity,
+    detect_aggregate_intent,
+    detect_detail_intent,
+)
 from tidaltolabs.agent_plugins.hitl_confirm import (
     DEFAULT_PROTECTED_ARG_KEYS,
     AmbiguityDetectorFn,
+    BeforeConfirmGuardFn,
     DraftDispatchPayloadFn,
+    DraftInspectionResult,
+    DraftInspectorFn,
     HitlDraft,
     HitlDraftStore,
     InMemoryHitlDraftStore,
@@ -779,6 +792,220 @@ class StreamingCoverageProfiler:
         return tuple(out)
 
 
+_GRANULARITY_LABELS: dict[str, str] = {
+    "detail": "逐条明细数据",
+    "aggregate": "聚合汇总统计",
+    "probe": "探查样本（建议核实）",
+}
+
+
+class ExcelHitlGranularityInspector:
+    """Excel HITL 草案粒度预检器（LT 自纠偏扩展点实现）。
+
+    在草案落库与弹卡前检查 SQL 粒度、实测/预估行数与用户明细意图是否一致：
+    - 纯探查 SQL 或「纯明细意图 + 微小汇总」默认返回 `ok=False` 驱动 LT 内核自纠偏重查；
+    - 触发轮次级上限 `max_self_corrections` 后自动降级为 `ok=True` + 告警提示，避免模型无限循环。
+    """
+
+    def __init__(
+        self,
+        *,
+        tiny_aggregate_max_rows: int = 10,
+        detail_keywords: Sequence[str] = DEFAULT_DETAIL_INTENT_KEYWORDS,
+        aggregate_keywords: Sequence[str] = DEFAULT_AGGREGATE_INTENT_KEYWORDS,
+        respect_aggregate_intent: bool = True,
+        block_probe_sql: bool = True,
+        block_detail_mismatch: bool = True,
+        max_self_corrections: int = 2,
+        candidate_state_key: str = "_excel_export_candidate",
+        intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = None,
+    ) -> None:
+        self._tiny_agg_max_rows = max(1, int(tiny_aggregate_max_rows))
+        self._detail_keywords = tuple(detail_keywords)
+        self._aggregate_keywords = tuple(aggregate_keywords)
+        self._respect_aggregate_intent = bool(respect_aggregate_intent)
+        self._block_probe_sql = bool(block_probe_sql)
+        self._block_detail_mismatch = bool(block_detail_mismatch)
+        self._max_self_corrections = max(0, int(max_self_corrections))
+        self._candidate_state_key = str(candidate_state_key)
+        self._intent_resolver = intent_resolver
+
+    @staticmethod
+    def _normalize_sql_ws(sql: str) -> str:
+        return " ".join(str(sql or "").strip().split()).lower()
+
+    def _resolve_user_text(self, ctx: AgentContext) -> str:
+        """提取用户侧原始表达与多轮修订意见（不含模型自填草案标题，防模型误填“统计”绕过预检）。"""
+        hitl_custom = getattr(ctx.hitl_resolution, "custom_input", None)
+        parts: list[str] = []
+        for raw in (
+            ctx.metadata.get("latest_user_text"),
+            ctx.extras.get("_latest_user_text"),
+            hitl_custom,
+            ctx.extras.get("_last_user_message"),
+            ctx.metadata.get("user_message"),
+        ):
+            if isinstance(raw, str) and raw.strip():
+                parts.append(raw.strip())
+        return " ".join(parts)
+
+    def _resolve_draft_text(self, draft: HitlDraft) -> str:
+        parts: list[str] = []
+        for raw in (
+            draft.title,
+            draft.public_args.get("title"),
+            draft.public_args.get("scope_desc"),
+            draft.public_args.get("scope"),
+            draft.public_args.get("sheet_name"),
+        ):
+            if isinstance(raw, str) and raw.strip():
+                parts.append(raw.strip())
+        return " ".join(parts)
+
+    def _resolve_intent_flags(self, draft: HitlDraft, ctx: AgentContext) -> tuple[bool, bool]:
+        """分别判定明细诉求与聚合诉求：聚合放行仅采信用户自身表达，避免被模型标题“统计”误导。"""
+        if self._intent_resolver is not None:
+            resolved = str(self._intent_resolver(draft, ctx) or "")
+            return (
+                detect_detail_intent(resolved, detail_keywords=self._detail_keywords),
+                self._respect_aggregate_intent
+                and detect_aggregate_intent(resolved, aggregate_keywords=self._aggregate_keywords),
+            )
+        user_text = self._resolve_user_text(ctx)
+        draft_text = self._resolve_draft_text(draft)
+        wants_detail = detect_detail_intent(
+            user_text, detail_keywords=self._detail_keywords
+        ) or detect_detail_intent(draft_text, detail_keywords=self._detail_keywords)
+        agg_source = user_text if user_text else draft_text
+        wants_aggregate = self._respect_aggregate_intent and detect_aggregate_intent(
+            agg_source, aggregate_keywords=self._aggregate_keywords
+        )
+        return wants_detail, wants_aggregate
+
+    def _resolve_sql_and_rows(
+        self,
+        draft: HitlDraft,
+        ctx: AgentContext,
+    ) -> tuple[str, int | None, ExportGranularity]:
+        sql = str(draft.protected_payload.get("sql") or draft.public_args.get("sql") or "").strip()
+        raw_est = draft.public_args.get("estimated_rows")
+        if raw_est is None:
+            raw_est = draft.protected_payload.get("estimated_rows")
+        est_rows: int | None = None
+        if isinstance(raw_est, (int, float)) and not isinstance(raw_est, bool):
+            est_rows = max(0, int(raw_est))
+
+        cand = ctx.extras.get(self._candidate_state_key)
+        if isinstance(cand, ExportCandidate):
+            if not sql:
+                sql = cand.sql
+                eff_rows = (
+                    min(est_rows, cand.row_count)
+                    if (est_rows is not None and cand.row_count > 0)
+                    else (cand.row_count if cand.row_count > 0 else est_rows)
+                )
+                return sql, eff_rows, cand.granularity
+            # 若草案 SQL 与已捕获候选一致，以实测行数校准模型自报行数，防止虚报数万行绕过预检
+            if self._normalize_sql_ws(sql) == self._normalize_sql_ws(cand.sql) and cand.row_count > 0:
+                eff_rows = min(est_rows, cand.row_count) if est_rows is not None else cand.row_count
+                return sql, eff_rows, classify_sql_granularity(sql, row_count=eff_rows)
+
+        if sql:
+            gran = classify_sql_granularity(sql, row_count=est_rows)
+            return sql, est_rows, gran
+        return "", est_rows, "unknown"
+
+    @staticmethod
+    def _quota_bucket_key(draft: HitlDraft, ctx: AgentContext) -> str:
+        turn_token = str(ctx.extras.get("_turn_id") or ctx.run_id or "")
+        user_text = str(ctx.metadata.get("latest_user_text") or "")[:64]
+        return f"{turn_token}:{draft.round_num}:{user_text}"
+
+    def _consume_correction_quota(self, draft: HitlDraft, ctx: AgentContext) -> bool:
+        buckets_key = "_excel_hitl_inspector_reject_buckets"
+        buckets = ctx.extras.get(buckets_key)
+        if not isinstance(buckets, dict):
+            buckets = {}
+            ctx.extras[buckets_key] = buckets
+        bkey = self._quota_bucket_key(draft, ctx)
+        used = int(buckets.get(bkey) or 0)
+        if used >= self._max_self_corrections:
+            return False
+        buckets[bkey] = used + 1
+        # 控制历史桶数量上限，防止长会话复用 ctx 时字典增长
+        if len(buckets) > 32:
+            oldest = next(iter(buckets))
+            if oldest != bkey:
+                buckets.pop(oldest, None)
+        return True
+
+    def _clear_correction_quota(self, draft: HitlDraft, ctx: AgentContext) -> None:
+        buckets = ctx.extras.get("_excel_hitl_inspector_reject_buckets")
+        if isinstance(buckets, dict):
+            buckets.pop(self._quota_bucket_key(draft, ctx), None)
+
+    def __call__(
+        self,
+        draft: HitlDraft,
+        call: ToolCallRequest,
+        ctx: AgentContext,
+    ) -> DraftInspectionResult:
+        _ = call
+        sql, est_rows, gran = self._resolve_sql_and_rows(draft, ctx)
+        if not sql and gran == "unknown":
+            self._clear_correction_quota(draft, ctx)
+            return DraftInspectionResult(ok=True)
+
+        wants_detail, wants_aggregate = self._resolve_intent_flags(draft, ctx)
+
+        if self._block_probe_sql and gran == "probe":
+            if self._consume_correction_quota(draft, ctx):
+                return DraftInspectionResult(
+                    ok=False,
+                    error_code="EXCEL_PROBE_SQL_NOT_EXPORTABLE",
+                    hint=(
+                        "当前待导出 SQL 仅属于探查/计数或小样本窥探口径，不可作为 Excel 导出数据源。"
+                        "请先查询完整的目标数据集或明细表后再重新调用导出工具。"
+                    ),
+                    granularity="probe",
+                )
+            return DraftInspectionResult(
+                ok=True,
+                granularity="probe",
+                warnings=("当前候选 SQL 疑似探查口径，建议先通过自定义意见调整范围后再确认导出。",),
+            )
+
+        if self._block_detail_mismatch and wants_detail and not wants_aggregate and gran == "aggregate":
+            if est_rows is None or est_rows <= self._tiny_agg_max_rows:
+                if self._consume_correction_quota(draft, ctx):
+                    return DraftInspectionResult(
+                        ok=False,
+                        error_code="EXCEL_GRANULARITY_MISMATCH",
+                        hint=(
+                            "用户明确需要导出明细清单，但当前候选 SQL 为聚合汇总口径"
+                            "（含 GROUP BY / 聚合函数且行数较少）。"
+                            "请先切换至明细表或下钻数据空间查询逐条明细数据，再重新调用导出工具。"
+                        ),
+                        granularity="aggregate",
+                    )
+                return DraftInspectionResult(
+                    ok=True,
+                    granularity="aggregate",
+                    warnings=("当前候选为聚合汇总口径且行数较少，与明细导出诉求可能存在差异，请核实后确认或修订。",),
+                )
+            self._clear_correction_quota(draft, ctx)
+            return DraftInspectionResult(
+                ok=True,
+                granularity="aggregate",
+                warnings=(
+                    "检测到当前待导出数据为聚合汇总口径（非逐条原始明细）；如只需汇总结果可直接确认，如需逐条明细请填写修订意见。",
+                ),
+            )
+
+        self._clear_correction_quota(draft, ctx)
+        return DraftInspectionResult(ok=True, granularity=gran if gran != "unknown" else None)
+
+
 @dataclass(frozen=True)
 class ExcelExportHitlSpec:
     """Excel 导出多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口）。"""
@@ -792,6 +1019,7 @@ class ExcelExportHitlSpec:
     custom_input_placeholder: str = "例如：仅导出近 7 天、按金额降序排列或补充部门列"
     available_columns: tuple[str, ...] = ()
     extra_fields: tuple[HitlFormField, ...] = field(default_factory=tuple)
+    show_granularity_notice: bool = True
 
 
 def build_excel_confirm_request(
@@ -818,6 +1046,19 @@ def build_excel_confirm_request(
         prompt_lines.append(f"- 导出范围：{scope_desc}")
     if est_rows is not None:
         prompt_lines.append(f"- 预估量级：约 {est_rows} 行")
+    granularity = str(draft.metadata.get("granularity") or "").strip()
+    raw_warnings = draft.metadata.get("inspectionWarnings")
+    warnings: list[str] = (
+        [str(w).strip() for w in raw_warnings if str(w).strip()]
+        if isinstance(raw_warnings, (list, tuple))
+        else []
+    )
+    if eff_spec.show_granularity_notice:
+        gran_label = _GRANULARITY_LABELS.get(granularity)
+        if gran_label:
+            prompt_lines.append(f"- 数据粒度：{gran_label}")
+        for warn_text in warnings:
+            prompt_lines.append(f"- ⚠️ 注意：{warn_text}")
     if draft.round_num > 1:
         prompt_lines.append(f"- 当前修订轮次：第 {draft.round_num} / {draft.max_revisions} 轮")
 
@@ -878,6 +1119,8 @@ def build_excel_confirm_request(
             "estimatedRows": est_rows,
             "round": draft.round_num,
             "maxRevisions": draft.max_revisions,
+            **({"granularity": granularity} if granularity else {}),
+            **({"inspectionWarnings": warnings} if warnings else {}),
         },
     )
 
@@ -1018,6 +1261,8 @@ class ExcelExportCapability:
         ambiguity_detector: AmbiguityDetectorFn | None = None,
         protected_arg_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
         dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
+        draft_inspector: DraftInspectorFn | None = None,
+        on_before_confirm: BeforeConfirmGuardFn | None = None,
         max_revisions: int = 3,
         confirm_spec: ExcelExportHitlSpec | None = None,
     ) -> None:
@@ -1031,6 +1276,8 @@ class ExcelExportCapability:
         self._ambiguity_detector = ambiguity_detector
         self._protected_arg_keys = tuple(protected_arg_keys)
         self._dispatch_payload_builder = dispatch_payload_builder
+        self._draft_inspector = draft_inspector
+        self._on_before_confirm = on_before_confirm
         self._max_revisions = max(1, int(max_revisions))
         self._confirm_spec = confirm_spec
 
@@ -1040,7 +1287,7 @@ class ExcelExportCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b4"
+        return "1.0.0b5"
 
     def install(self, app: AgentRuntimeApp) -> None:
         """注册 Excel 执行器、全量导出委派工具及可选多轮 HITL 确认 Hook。"""
@@ -1066,6 +1313,8 @@ class ExcelExportCapability:
                     ambiguity_detector=self._ambiguity_detector,
                     protected_arg_keys=self._protected_arg_keys,
                     dispatch_payload_builder=self._dispatch_payload_builder,
+                    draft_inspector=self._draft_inspector,
+                    on_before_confirm=self._on_before_confirm,
                     max_revisions=self._max_revisions,
                     modes=self._modes or None,
                     immediate_reply_builder=lambda _d, payload: (

@@ -20,10 +20,12 @@ from tidaltolabs.agent_core import (
     RouteContinue,
     RouteDirectAnswer,
     RouteDispatchAsync,
+    RouteHitlPause,
     RouteVerdict,
     ToolCallRequest,
     ToolPauseHitl,
     ToolProceed,
+    ToolShortCircuitErr,
     ToolSpec,
     TurnInput,
 )
@@ -205,6 +207,18 @@ class InMemoryHitlDraftStore:
             return self._entries.pop(draft_id, None) is not None
 
 
+@dataclass(frozen=True)
+class DraftInspectionResult:
+    """HITL 草案落库前预检结果（LT 扩展点：不通过时驱动内核以 ToolShortCircuitErr 自纠偏）。"""
+
+    ok: bool = True
+    hint: str = ""
+    error_code: str = "HITL_DRAFT_VALIDATION_FAILED"
+    granularity: str | None = None
+    warnings: tuple[str, ...] = ()
+    metadata_patch: dict[str, Any] = field(default_factory=dict)
+
+
 DraftRequestBuilderFn = Callable[[HitlDraft, AgentContext], HitlRequestPayload | Awaitable[HitlRequestPayload]]
 DraftDispatchPayloadFn = Callable[
     [HitlDraft, dict[str, Any], AgentContext],
@@ -212,6 +226,14 @@ DraftDispatchPayloadFn = Callable[
 ]
 DraftImmediateReplyFn = Callable[[HitlDraft, dict[str, Any]], str]
 AmbiguityDetectorFn = Callable[[ToolCallRequest, AgentContext], bool | Awaitable[bool]]
+DraftInspectorFn = Callable[
+    [HitlDraft, ToolCallRequest, AgentContext],
+    DraftInspectionResult | Awaitable[DraftInspectionResult],
+]
+BeforeConfirmGuardFn = Callable[
+    [HitlDraft, dict[str, Any], AgentContext],
+    RouteVerdict | None | Awaitable[RouteVerdict | None],
+]
 
 
 def _extract_user_values(payload: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -246,6 +268,8 @@ class MultiRoundHitlConfirmHook:
         dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
         immediate_reply_builder: DraftImmediateReplyFn | None = None,
         on_confirmed_dispatch: Callable[[HitlDraft, dict[str, Any], AgentContext], None] | None = None,
+        draft_inspector: DraftInspectorFn | None = None,
+        on_before_confirm: BeforeConfirmGuardFn | None = None,
         max_revisions: int = 3,
         ttl_seconds: int = 1800,
         order: int = 15,
@@ -266,6 +290,8 @@ class MultiRoundHitlConfirmHook:
         self._dispatch_payload_builder = dispatch_payload_builder
         self._immediate_reply_builder = immediate_reply_builder
         self._on_confirmed_dispatch = on_confirmed_dispatch
+        self._draft_inspector = draft_inspector
+        self._on_before_confirm = on_before_confirm
         self._max_revisions = max(1, int(max_revisions))
         self._ttl_seconds = max(60, int(ttl_seconds))
         self._modes = frozenset(str(m) for m in modes) if modes is not None else None
@@ -388,6 +414,43 @@ class MultiRoundHitlConfirmHook:
         dispatch_payload.setdefault("taskUid", f"{self._task_kind[:3]}_{uuid.uuid4().hex[:10]}")
         dispatch_payload.setdefault("title", draft.title or f"{self._task_kind}任务")
 
+        # 确认派发前守卫扩展点（草案已 CAS 消费；如返回非空 RouteVerdict 则强制兜底 C17/C18 后直接接管裁决）
+        if self._on_before_confirm is not None:
+            guard_verdict = self._on_before_confirm(draft, dispatch_payload, ctx)
+            if inspect.isawaitable(guard_verdict):
+                guard_verdict = await guard_verdict
+            if guard_verdict is not None:
+                if isinstance(guard_verdict, RouteDispatchAsync):
+                    base_summary = (
+                        guard_verdict.summary_payload
+                        if guard_verdict.summary_payload is not None
+                        else guard_verdict.payload
+                    )
+                    safe_summary = {
+                        k: v for k, v in base_summary.items() if k not in self._protected_keys
+                    }
+                    return RouteDispatchAsync(
+                        task_kind=guard_verdict.task_kind,
+                        payload=guard_verdict.payload,
+                        immediate_reply=guard_verdict.immediate_reply,
+                        summary_payload=safe_summary,
+                    )
+                if isinstance(guard_verdict, RouteHitlPause):
+                    enforced_pause_req = guard_verdict.request.model_copy(
+                        update={
+                            "allow_custom_input": True,
+                            "custom_input_label": (
+                                guard_verdict.request.custom_input_label or self._default_custom_label
+                            ),
+                            "custom_input_placeholder": (
+                                guard_verdict.request.custom_input_placeholder
+                                or self._default_custom_placeholder
+                            ),
+                        }
+                    )
+                    return RouteHitlPause(request=enforced_pause_req)
+                return guard_verdict
+
         if self._on_confirmed_dispatch is not None:
             self._on_confirmed_dispatch(draft, dispatch_payload, ctx)
 
@@ -421,6 +484,13 @@ class MultiRoundHitlConfirmHook:
         ):
             return ToolProceed()
 
+        # 子代理上下文（depth > 0）严禁落库 HITL 草案，防止保留工具前缀时误调产生孤儿草案
+        if ctx.depth > 0:
+            return ToolShortCircuitErr(
+                error_code="HITL_FORBIDDEN_IN_SUBAGENT",
+                hint=f"子代理内禁止调用需人工确认的委派工具「{call.name}」，请仅完成只读取证并返回主助手。",
+            )
+
         if self._confirm_policy == "when_ambiguous":
             if self._ambiguity_detector is None:
                 return ToolProceed()
@@ -430,7 +500,8 @@ class MultiRoundHitlConfirmHook:
             if not ambiguous:
                 return ToolProceed()
 
-        prev_draft = ctx.extras.pop(self._prev_draft_extra_key(), None)
+        # 仅只读获取前序修订草案，待预检/落库/构卡全部成功后再移除，防止异常导致修订态丢失
+        prev_draft = ctx.extras.get(self._prev_draft_extra_key())
         round_num = (prev_draft.round_num + 1) if isinstance(prev_draft, HitlDraft) else 1
 
         raw_args = dict(call.arguments or {})
@@ -446,6 +517,7 @@ class MultiRoundHitlConfirmHook:
 
         draft_id = f"hitl_{self._task_kind}_{uuid.uuid4().hex[:12]}"
         title = str(public_args.get("title") or public_args.get("topic") or call.name)
+        draft_meta: dict[str, Any] = {"callId": call.call_id}
         draft = HitlDraft(
             draft_id=draft_id,
             task_kind=self._task_kind,
@@ -458,8 +530,40 @@ class MultiRoundHitlConfirmHook:
             title=title,
             public_args=public_args,
             protected_payload=protected_payload,
-            metadata={"callId": call.call_id},
+            metadata=draft_meta,
         )
+
+        # LT 草案前置预检：不通过时直接返回 ToolShortCircuitErr 驱动模型自纠偏，不落库不弹卡且保留 prev_draft
+        if self._draft_inspector is not None:
+            insp = self._draft_inspector(draft, call, ctx)
+            if inspect.isawaitable(insp):
+                insp = await insp
+            if not insp.ok:
+                return ToolShortCircuitErr(
+                    error_code=str(insp.error_code or "HITL_DRAFT_VALIDATION_FAILED"),
+                    hint=str(insp.hint or "当前提交草案未通过前置校验，请按提示调整后再重新调用。"),
+                )
+            if insp.granularity:
+                draft_meta["granularity"] = str(insp.granularity)
+            if insp.warnings:
+                draft_meta["inspectionWarnings"] = [str(w) for w in insp.warnings if str(w).strip()]
+            if insp.metadata_patch:
+                draft_meta.update(dict(insp.metadata_patch))
+            draft = HitlDraft(
+                draft_id=draft.draft_id,
+                task_kind=draft.task_kind,
+                tool_name=draft.tool_name,
+                user_id=draft.user_id,
+                conversation_uid=draft.conversation_uid,
+                mode=draft.mode,
+                round_num=draft.round_num,
+                max_revisions=draft.max_revisions,
+                title=draft.title,
+                public_args=draft.public_args,
+                protected_payload=draft.protected_payload,
+                metadata=draft_meta,
+            )
+
         saved = await self._draft_store.save(draft, ttl_seconds=self._ttl_seconds)
 
         try:
@@ -478,6 +582,10 @@ class MultiRoundHitlConfirmHook:
         merged_meta["maxRevisions"] = saved.max_revisions
         revisions_exhausted = saved.round_num >= saved.max_revisions
         merged_meta["revisionsExhausted"] = revisions_exhausted
+        if "granularity" in saved.metadata:
+            merged_meta.setdefault("granularity", saved.metadata["granularity"])
+        if "inspectionWarnings" in saved.metadata:
+            merged_meta.setdefault("inspectionWarnings", list(saved.metadata["inspectionWarnings"]))
 
         eff_options = list(req_res.options)
         if revisions_exhausted:
@@ -493,14 +601,18 @@ class MultiRoundHitlConfirmHook:
                 "metadata": merged_meta,
             }
         )
+        ctx.extras.pop(self._prev_draft_extra_key(), None)
         return ToolPauseHitl(request=enforced_req)
 
 
 __all__ = [
     "AmbiguityDetectorFn",
+    "BeforeConfirmGuardFn",
     "DEFAULT_PROTECTED_ARG_KEYS",
     "DraftDispatchPayloadFn",
     "DraftImmediateReplyFn",
+    "DraftInspectionResult",
+    "DraftInspectorFn",
     "DraftRequestBuilderFn",
     "HitlDraft",
     "HitlDraftStore",
