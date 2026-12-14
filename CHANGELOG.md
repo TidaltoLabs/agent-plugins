@@ -2,7 +2,7 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
-## [1.0.0-beta.7] - Unreleased
+## [1.0.0-beta.7] - 2026-12-14
 
 > PyPI PEP 440 版本号：`1.0.0b7`。
 
