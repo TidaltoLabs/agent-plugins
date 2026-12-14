@@ -281,7 +281,7 @@ async def test_eval_trace_compat_runners_coverage_and_boundary_guard(tmp_path: p
         SimpleNamespace(ctx=sub_ctx, spec=sub_spec),  # type: ignore[arg-type]
     )
     ctx_events = collector.get_events("r_sub_ctx", subagent_id="sub_from_ctx")
-    assert len(ctx_events) == 1 and ctx_events[0].fields["subagent_id"] == "sub_from_ctx"
+    assert len(ctx_events) == 1 and ctx_events[0].fields["subagentId"] == "sub_from_ctx"
 
     # 3.2 GoldenEvalRunner 自动挂接 TraceCollector + phase_changed 采集 + judge.evaluate_with_timeout()
     call_counter = 0
@@ -705,7 +705,6 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
 async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path: Any) -> None:
     """复审回归：安全分批多窗防 5 诱饵绕过、0-TTL 缓存不驱逐活跃键、并发 drain、eval EOF flush、scheduler 与版本。"""
     from tidaltolabs.agent_plugins.eval.runner import (
-        EvalCase,
         EvalCaseResult,
         EvalSuiteReport,
         suite_report_to_baseline,
@@ -913,3 +912,263 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     await pdf_c.aclose()
     await sched_app.aclose()
     await s_app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_b6_plugins_rc_fixes() -> None:
+    """验证 b6 RC 插件修补：stash 隔离、16 字段透传、taskKind、IM 摘要、配额校验与 Eval/Scheduler 收口。"""
+    from tidaltolabs.agent_core import (
+        InMemoryDispatchPayloadStore,
+        ModeSpec,
+        ToolCallRequest,
+        ToolResult,
+    )
+    from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+    from tidaltolabs.agent_protocol import (
+        DonePayload,
+        HitlFormField,
+        HitlRequestEventPayload,
+        SseEventFrame,
+        StepEndPayload,
+        StepStartPayload,
+    )
+
+    from tidaltolabs.agent_plugins.eval.runner import (
+        EvalCaseResult,
+        EvalSuiteReport,
+        RemoteSseEvalRunner,
+        _extract_hitl_pending_confirm,
+        case_result_to_rule_turn,
+    )
+    from tidaltolabs.agent_plugins.excel import ExcelExportCapability
+    from tidaltolabs.agent_plugins.gateway import DailyTurnQuotaGuard, GatewayQuotaReconciler, InMemoryQuotaStore
+    from tidaltolabs.agent_plugins.im import ThrottledCardStreamSink
+    from tidaltolabs.agent_plugins.pdf import PdfCapability, PdfExportExecutor, PdfRenderClient
+    from tidaltolabs.agent_plugins.report import ReportCapability, ReportFastRouteHook, SingleReportPerTurnGateHook
+    from tidaltolabs.agent_plugins.safety import AhoCorasickMatcher, SafetyCheckResult, TwoStageSafetyGuardHook
+    from tidaltolabs.agent_plugins.scheduler import build_headless_schedule_trigger
+
+    # 1. GatewayQuotaReconciler 拒绝 fail_open + block_on_over_limit=True
+    q_guard = DailyTurnQuotaGuard(InMemoryQuotaStore(), daily_limit=5)
+    with pytest.raises(ValueError, match="fail_open"):
+        GatewayQuotaReconciler(q_guard, failure_policy="fail_open", block_on_over_limit=True)
+
+    # 2. SafetyCheckResult 显式 overflow 布尔字段驱动 guardSource="rule"
+    assert SafetyCheckResult(blocked=True, stage="fail_closed", overflow=True).overflow is True
+    hook_safe = TwoStageSafetyGuardHook(AhoCorasickMatcher(["bad"]))
+    assert hook_safe.failure_policy == "fail_closed"
+
+    # 3. IM sink 使用 isinstance 并回填 StepEndPayload.summary
+    cards_seen: list[Any] = []
+
+    class _CapRenderer:
+        def render(self, state: Any) -> Any:
+            return state
+
+    async def _send_c(card: Any) -> str:
+        cards_seen.append(card)
+        return "msg_im_1"
+
+    async def _patch_c(_mid: str, card: Any) -> bool:
+        cards_seen.append(card)
+        return True
+
+    sink = ThrottledCardStreamSink(
+        renderer=_CapRenderer(),
+        send_card_fn=_send_c,
+        patch_card_fn=_patch_c,
+        min_patch_interval_seconds=0.0,
+    )
+    await sink.on_frame(
+        SseEventFrame(
+            event="step_start",
+            seq=1,
+            payload=StepStartPayload(seq=1, step_id="s1", tool_name="q", title="查数"),
+        )
+    )
+    await sink.on_frame(
+        SseEventFrame(
+            event="step_end",
+            seq=2,
+            payload=StepEndPayload(seq=2, step_id="s1", status="ok", latency_ms=12, summary="命中 42 行"),
+        )
+    )
+    assert cards_seen[-1].steps[0].summary == "命中 42 行"
+    await sink.aclose()
+
+    # 4. Report Hook 显式 failure_policy 与 spec=None，直接 delegate 工具 stash 隔离
+    fast_hook = ReportFastRouteHook()
+    gate_hook = SingleReportPerTurnGateHook()
+    assert fast_hook.failure_policy == "fail_open" and gate_hook.failure_policy == "fail_open"
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
+            models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
+        ),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200))),
+    )
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    stash = InMemoryDispatchPayloadStore()
+    ctx = app.create_context(user_id="u1", username="u1")
+    ctx.dispatch_payload_store = stash
+
+    out_gate = await gate_hook.after_tool(
+        ToolCallRequest(call_id="c1", name="delegate_deep_report", arguments={}),
+        ToolResult(ok=True, text="ok"),
+        None,
+        app.get_mode("default"),
+        ctx,
+    )
+    assert out_gate.observation_text == "ok"
+
+    captured_pdf_bodies: list[dict[str, Any]] = []
+
+    def _pdf_handler(req: httpx.Request) -> httpx.Response:
+        captured_pdf_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, content=b"%PDF-1.7\nOK")
+
+    pdf_client = PdfRenderClient(
+        "http://pdf.local",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_pdf_handler)),
+    )
+    app.register_capability(PdfCapability(pdf_client))
+    app.register_capability(ReportCapability())
+
+    async def _empty_fetcher(_p: dict[str, Any], _c: Any) -> tuple[list[str], list[list[Any]]]:
+        return ["a"], [[1]]
+
+    app.register_capability(ExcelExportCapability(_empty_fetcher))
+
+    pdf_spec = app.registry.get("delegate_pdf_export")
+    rpt_spec = app.registry.get("delegate_deep_report")
+    xls_spec = app.registry.get("delegate_excel_export")
+    assert pdf_spec and rpt_spec and xls_spec
+
+    res_pdf = await pdf_spec.handler({"title": "月报", "markdown": "# 机密内容"}, ctx)
+    assert res_pdf.data["taskKind"] == "pdf_export"
+    assert "markdown" not in res_pdf.extra_events[0]["data"]["summaryPayload"]
+    stashed_pdf = await stash.pop(res_pdf.data["taskUid"])
+    assert stashed_pdf is not None and stashed_pdf["markdown"] == "# 机密内容"
+
+    ctx.extras.clear()
+    res_rpt = await rpt_spec.handler({"topic": "经营", "sql": "SELECT secret"}, ctx)
+    assert "sql" not in res_rpt.extra_events[0]["data"]["summaryPayload"]
+    stashed_rpt = await stash.pop(res_rpt.data["taskUid"])
+    assert stashed_rpt is not None and stashed_rpt["sql"] == "SELECT secret"
+
+    res_xls = await xls_spec.handler({"title": "导出", "sql": "SELECT secret"}, ctx)
+    assert "sql" not in res_xls.extra_events[0]["data"]["summaryPayload"]
+    stashed_xls = await stash.pop(res_xls.data["taskUid"])
+    assert stashed_xls is not None and stashed_xls["sql"] == "SELECT secret"
+
+    # PdfExportExecutor 透传全部 16 字段（camelCase）
+    pdf_exec = PdfExportExecutor(pdf_client)
+
+    async def _noop_prog(_s: str, _p: int, _m: str) -> None:
+        return None
+
+    await pdf_exec.run(
+        "t_p16",
+        {
+            "markdown": "# 正文",
+            "title": "报告",
+            "headerText": "页眉",
+            "footerText": "页脚",
+            "paperSize": "Letter",
+            "orientation": "landscape",
+            "margins": {"top": "10mm"},
+            "includeCover": True,
+            "scale": 0.9,
+            "fileName": "custom.pdf",
+            "exportConfig": {"watermark": "wm"},
+            "echartsAutoPolish": False,
+            "mermaidAutoFallback": False,
+            "extraCss": "body{}",
+        },
+        ctx,
+        _noop_prog,
+    )
+    req_body = captured_pdf_bodies[0]
+    assert req_body["headerText"] == "页眉" and req_body["includeCover"] is True
+    assert req_body["paperSize"] == "Letter" and req_body["extraCss"] == "body{}"
+
+    # 5. Eval 修复：initial_values 回退、RemoteSseEvalRunner /runs/stream、to_dict、node_errors 透传
+    t_name, t_args = _extract_hitl_pending_confirm(
+        HitlRequestEventPayload(
+            seq=1,
+            request_id="req_iv",
+            kind="form",
+            prompt="确认",
+            options=[],
+            fields=[HitlFormField(name="title", label="标题", field_type="text")],
+            initial_values={"title": "预设值"},
+            metadata={"toolName": "my_tool"},
+        )
+    )
+    assert t_name == "my_tool" and t_args == {"title": "预设值"}
+
+    remote_eval = RemoteSseEvalRunner(
+        "http://eval.local",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    200 if r.url.path == "/runs/stream" else 404,
+                    text="data: {}\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            )
+        ),
+    )
+    assert remote_eval._stream_path == "/runs/stream"
+    await remote_eval.aclose()
+
+    case_r = EvalCaseResult(
+        case_id="c_err",
+        passed=False,
+        latency_ms=10,
+        finish_reason="error",
+        events=("error",),
+        response_text="",
+        completion_tokens=7,
+        llm_calls=2,
+        node_errors=({"node": "E1", "err": "boom"},),
+    )
+    rt = case_result_to_rule_turn(case_r)
+    assert rt.trace is not None and rt.trace.node_errors == ({"node": "E1", "err": "boom"},)
+    suite_dict = EvalSuiteReport(
+        total=1,
+        passed=0,
+        failed=1,
+        pass_rate_pct=0.0,
+        avg_latency_ms=10.0,
+        p95_latency_ms=10,
+        cache_hit_pct=0.0,
+        results=(case_r,),
+    ).to_dict()
+    assert suite_dict["results"][0]["completionTokens"] == 7
+    assert suite_dict["results"][0]["nodeErrors"] == [{"node": "E1", "err": "boom"}]
+
+    # 6. build_headless_schedule_trigger 遇到 hitl_paused 终态报错
+    class _HitlDoneApp:
+        async def run_turn(self, *_a: Any, **_k: Any) -> Any:
+            yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="hitl_paused"))
+
+    sched_fn = build_headless_schedule_trigger(_HitlDoneApp())  # type: ignore[arg-type]
+    from tidaltolabs.agent_runtime import ScheduledJobRecord
+
+    with pytest.raises(RuntimeError, match="hitl_paused"):
+        await sched_fn(
+            ScheduledJobRecord(
+                job_uid="j_hitl",
+                name="j",
+                interval_seconds=60,
+                next_run_at=datetime.now(timezone.utc),
+                prompt="hi",
+                owner_id="u1",
+            )
+        )
+
+    await pdf_client.aclose()
+    await app.aclose()

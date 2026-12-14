@@ -191,6 +191,6 @@ def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
     assert writer_prof.profiler is None
     assert writer_prof.write_rows([["张三", 98], ["李四", None]]) == 2
     prof_summary = writer_prof.close(truncated=False)
-    assert prof_summary["row_count"] == 2
+    assert prof_summary["rowCount"] == 2
     assert len(prof_summary["columnProfiles"]) == 2
     assert prof_summary["columnProfiles"][1]["coveragePct"] == 50.0

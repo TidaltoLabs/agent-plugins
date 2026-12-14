@@ -347,10 +347,10 @@ class MultiRoundHitlConfirmHook:
                 content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
             )
 
-        # 解析最终动作：显式 cancel、approved=False 或选中 cancel 选项均视作取消
+        # 解析最终动作：显式 cancel、approved is False 或选中 cancel 选项均视作取消
         eff_action = (
             "cancel"
-            if (res.action == "cancel" or not res.approved or res.selected_option_id == "cancel")
+            if (res.action == "cancel" or res.approved is False or res.selected_option_id == "cancel")
             else res.action
         )
         custom_text = (res.custom_input or "").strip()

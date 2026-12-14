@@ -69,8 +69,8 @@ _YEAR_STR_RE = re.compile(r"^(?:19|20)\d{2}$")
 _DEFAULT_PERIOD_HEADER_KEYWORDS = ("日期", "时间", "年份", "年月", "月份", "周次", "统计周期")
 _DEFAULT_PERIOD_RAW_KEYS = frozenset(
     {
-        "dt", "etl_date", "stat_date", "check_date",
-        "yr", "year", "exam_year", "stat_year",
+        "dt", "etl_date", "stat_date",
+        "yr", "year", "stat_year",
         "ym", "year_month", "month", "week",
     }
 )
@@ -705,12 +705,12 @@ class StreamingDualSheetWorkbookWriter:
                 column_profiles = self._write_profile_sheet(truncated=truncated)
                 summary: dict[str, Any] = {
                     "title": self.title,
-                    "space_name": self.space_name,
-                    "row_count": self._total_rows,
+                    "spaceName": self.space_name,
+                    "rowCount": self._total_rows,
                     "truncated": truncated,
-                    "max_rows_limit": self.max_rows_limit,
-                    "limit_meta": dict(self.limit_meta),
-                    "masked_columns": masked_hdrs,
+                    "maxRowsLimit": self.max_rows_limit,
+                    "limitMeta": dict(self.limit_meta),
+                    "maskedColumns": masked_hdrs,
                     "columnProfiles": column_profiles,
                 }
             else:
@@ -1359,9 +1359,16 @@ class ExcelExportCapability:
             title="导出 Excel 文件",
         )
         async def delegate_excel_export(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
-            _ = ctx
             task_uid = f"xls_{uuid.uuid4().hex[:10]}"
             title = str(args.get("title") or "全量明细导出")
+            exec_payload = {"taskUid": task_uid, "title": title, **dict(args)}
+            if ctx.dispatch_payload_store is not None:
+                await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
+                summary_payload = {
+                    k: v for k, v in exec_payload.items() if k not in self._protected_arg_keys
+                }
+            else:
+                summary_payload = dict(args)
             return ToolResult(
                 ok=True,
                 text=f"已提交 Excel 导出任务「{title}」（{task_uid}）。",
@@ -1374,7 +1381,7 @@ class ExcelExportCapability:
                             "taskType": "excel_export",
                             "title": title,
                             "status": "queued",
-                            "summaryPayload": dict(args),
+                            "summaryPayload": summary_payload,
                         },
                     }
                 ],

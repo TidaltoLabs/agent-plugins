@@ -370,7 +370,7 @@ async def test_decision_trace_collector_and_app_transitions() -> None:
 
     tr_events = collector.get_events("run_tr")
     assert any(e.event == "phase_transition" for e in tr_events)
-    assert any(e.fields.get("to_phase") == "done" for e in tr_events)
+    assert any(e.fields.get("toPhase") == "done" for e in tr_events)
     assert collector.get_events("not_exists") == []
     serialized = summarize_trace_events(tr_events)
     assert serialized and all("event" in item and "timestampMs" in item for item in serialized)

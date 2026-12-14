@@ -11,9 +11,7 @@ from tidaltolabs.agent_core import UNFINISHED_OPENING, language_ratio
 
 LEXICAL_PREFIX = "措辞："
 
-DEFAULT_META_TOOLS: frozenset[str] = frozenset(
-    {"expand_tool_access", "search_tools", "recall_conversation_history", "whoami"}
-)
+DEFAULT_META_TOOLS: frozenset[str] = frozenset({"expand_tool_access", "search_tools"})
 
 _COMPLETED_RE = re.compile(r"(已|已经|成功|完成|更新为|调整为|修改为|改为|变更为)")
 _REFUSE_RE = re.compile(

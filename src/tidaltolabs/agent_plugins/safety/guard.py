@@ -56,6 +56,7 @@ class SafetyCheckResult:
     stage: Literal["clean", "lexical", "semantic", "fail_closed"]
     hits: tuple[str, ...] = ()
     reason: str = ""
+    overflow: bool = False
 
 
 class SemanticSafetyRechecker:
@@ -194,6 +195,7 @@ class SemanticSafetyRechecker:
                 stage="fail_closed",
                 hits=hits,
                 reason="待复核高危片段批次数超出上限，按 fail-closed 拦截",
+                overflow=True,
             )
 
         spec = JudgmentSpec(
@@ -354,7 +356,7 @@ class TwoStageSafetyGuardHook:
         if result.stage == "semantic":
             guard_source = "llm_fallback"
         elif result.stage == "fail_closed":
-            guard_source = "rule" if "超出上限" in result.reason else "llm_fallback"
+            guard_source = "rule" if result.overflow else "llm_fallback"
         else:
             guard_source = "rule"
         signals: dict[str, Any] = {

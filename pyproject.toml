@@ -119,5 +119,5 @@ explicit_package_bases = true
 mypy_path = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["openpyxl.*", "xlsxwriter", "xlsxwriter.*", "tidaltolabs.morphdoc", "tidaltolabs.morphdoc.*", "yaml"]
+module = ["openpyxl.*", "xlsxwriter", "tidaltolabs.morphdoc", "yaml"]
 ignore_missing_imports = true

@@ -23,6 +23,10 @@ class GatewayQuotaReconciler:
         block_on_over_limit: bool = True,
         over_limit_context_window: int | None = None,
     ) -> None:
+        if failure_policy == "fail_open" and block_on_over_limit:
+            raise ValueError(
+                "GatewayQuotaReconciler 不允许同时设置 failure_policy='fail_open' 与 block_on_over_limit=True"
+            )
         self.order = int(order)
         self.failure_policy: Literal["fail_open", "fail_closed"] = failure_policy
         self._guard = quota_guard

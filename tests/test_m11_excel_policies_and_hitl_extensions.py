@@ -126,7 +126,7 @@ async def test_export_candidate_capture_hook_protects_detail_from_probe_and_tiny
     await hook.after_tool(
         ToolCallRequest(
             call_id="c1",
-            name="ws_run_sql",
+            name="run_sql",
             arguments={"sql": "SELECT COUNT(*) FROM dwd_weight_inc", "space_code": "org.weight_drilldown"},
         ),
         ToolResult(ok=True, text="1", data={"rows": [[1500]], "columns": ["cnt"]}),
@@ -141,7 +141,7 @@ async def test_export_candidate_capture_hook_protects_detail_from_probe_and_tiny
     await hook.after_tool(
         ToolCallRequest(
             call_id="c2",
-            name="ws_run_sql",
+            name="run_sql",
             arguments={"sql": detail_sql, "space_code": "org.weight_drilldown"},
         ),
         ToolResult(
@@ -162,7 +162,7 @@ async def test_export_candidate_capture_hook_protects_detail_from_probe_and_tiny
     await hook.after_tool(
         ToolCallRequest(
             call_id="c3",
-            name="ws_run_sql",
+            name="run_sql",
             arguments={
                 "sql": "SELECT org_level, COUNT(*) FROM ads_weight_org GROUP BY org_level",
                 "space_code": "org.weight",
@@ -181,7 +181,7 @@ async def test_export_candidate_capture_hook_protects_detail_from_probe_and_tiny
     await hook.after_tool(
         ToolCallRequest(
             call_id="c4",
-            name="ws_run_sql",
+            name="run_sql",
             arguments={"sql": "SELECT user_id FROM dwd_weight_inc WHERE 1=0"},
         ),
         ToolResult(ok=True, text="empty", data={"total_rows": 0, "columns": ["user_id"]}),
@@ -196,7 +196,7 @@ async def test_export_candidate_capture_hook_protects_detail_from_probe_and_tiny
     await hook.after_tool(
         ToolCallRequest(
             call_id="c5",
-            name="ws_run_sql",
+            name="run_sql",
             arguments={"sql": refined_sql, "space_code": "org.weight_drilldown"},
         ),
         ToolResult(
@@ -235,7 +235,7 @@ async def test_export_candidate_capture_hook_as_concurrent_subagent_collector() 
                                     {
                                         "id": f"tc_{tag}",
                                         "function": {
-                                            "name": "ws_run_sql",
+                                            "name": "run_sql",
                                             "arguments": json.dumps(
                                                 {
                                                     "sql": (
@@ -259,12 +259,12 @@ async def test_export_candidate_capture_hook_as_concurrent_subagent_collector() 
         )
 
     @local_tool(
-        name="ws_run_sql",
+        name="run_sql",
         description="执行 SQL",
         parameters_schema={"type": "object", "properties": {"sql": {"type": "string"}}},
         pack="core",
     )
-    async def ws_run_sql(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+    async def run_sql(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
         _ = ctx
         await asyncio.sleep(0.01)
         return ToolResult(
@@ -276,7 +276,7 @@ async def test_export_candidate_capture_hook_as_concurrent_subagent_collector() 
     app = AgentRuntimeApp(llm=_build_router(handler))
     mode = ModeSpec(name="data", system_prompt="SYS")
     app.register_mode(mode)
-    app.register_tool(ws_run_sql)
+    app.register_tool(run_sql)
 
     collector = ExportCandidateCaptureHook()
     assert isinstance(collector, SubagentArtifactCollector)
@@ -610,7 +610,7 @@ async def test_capture_hook_dual_mounted_no_double_record_and_refined_detail_rep
                                     {
                                         "id": f"tc_sql_{step}",
                                         "function": {
-                                            "name": "ws_run_sql",
+                                            "name": "run_sql",
                                             "arguments": json.dumps({"sql": sqls[step - 1]}),
                                         },
                                     }
@@ -626,12 +626,12 @@ async def test_capture_hook_dual_mounted_no_double_record_and_refined_detail_rep
         )
 
     @local_tool(
-        name="ws_run_sql",
+        name="run_sql",
         description="执行 SQL",
         parameters_schema={"type": "object", "properties": {"sql": {"type": "string"}}},
         pack="core",
     )
-    async def ws_run_sql(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+    async def run_sql(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
         _ = ctx
         rows = 50 if "dwd_weight_inc" in args["sql"] else 6
         return ToolResult(ok=True, text="ok", data={"total_rows": rows, "columns": ["user_id", "weight_kg"]})
@@ -639,7 +639,7 @@ async def test_capture_hook_dual_mounted_no_double_record_and_refined_detail_rep
     app = AgentRuntimeApp(llm=_build_router(handler))
     mode = ModeSpec(name="data", system_prompt="SYS")
     app.register_mode(mode)
-    app.register_tool(ws_run_sql)
+    app.register_tool(run_sql)
 
     shared_hook = ExportCandidateCaptureHook(modes=("data",))
     # 同时挂在主循环 pipeline 与子代理 artifact_collectors

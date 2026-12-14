@@ -20,6 +20,7 @@ from tidaltolabs.agent_core import (
     ExitAccept,
     ExitForceContinue,
     ExitVerdict,
+    FailurePolicy,
     ModeSpec,
     RouteContinue,
     RouteDispatchAsync,
@@ -502,9 +503,11 @@ class ReportFastRouteHook:
         self,
         *,
         order: int = 20,
+        failure_policy: FailurePolicy = "fail_open",
         trigger_keywords: tuple[str, ...] = ("生成专项报告", "导出深度报告"),
     ) -> None:
         self.order = order
+        self.failure_policy: FailurePolicy = failure_policy
         self._keywords = trigger_keywords
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
@@ -533,11 +536,13 @@ class SingleReportPerTurnGateHook:
         self,
         *,
         order: int = 20,
+        failure_policy: FailurePolicy = "fail_open",
         require_dispatch_when_promised: bool = True,
         tool_names: Collection[str] = ("delegate_deep_report",),
         promise_phrases: tuple[str, ...] = ("报告已加入后台生成",),
     ) -> None:
         self.order = order
+        self.failure_policy: FailurePolicy = failure_policy
         self._require_dispatch = require_dispatch_when_promised
         self._tool_names = frozenset(tool_names)
         self._promise_phrases = tuple(promise_phrases)
@@ -546,7 +551,7 @@ class SingleReportPerTurnGateHook:
         self,
         call: ToolCallRequest,
         result: ToolResult,
-        spec: ToolSpec,
+        spec: ToolSpec | None,
         mode: ModeSpec,
         ctx: AgentContext,
     ) -> AfterToolOutcome:
@@ -729,6 +734,14 @@ class ReportCapability:
             ctx.extras[_REPORT_DISPATCHED_KEY] = True
             task_uid = f"rpt_{uuid.uuid4().hex[:10]}"
             title = str(args.get("title") or f"{str(args.get('topic', '专项'))[:20]}报告")
+            exec_payload = {"taskUid": task_uid, "title": title, **dict(args)}
+            if ctx.dispatch_payload_store is not None:
+                await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
+                summary_payload = {
+                    k: v for k, v in exec_payload.items() if k not in self._protected_arg_keys
+                }
+            else:
+                summary_payload = exec_payload
             return ToolResult(
                 ok=True,
                 text=f"报告任务「{title}」已提交（{task_uid}），完成后将交付到会话中。",
@@ -741,7 +754,7 @@ class ReportCapability:
                             "taskType": "deep_report",
                             "title": title,
                             "status": "queued",
-                            "summaryPayload": dict(args),
+                            "summaryPayload": summary_payload,
                         },
                     }
                 ],

@@ -32,7 +32,10 @@ from tidaltolabs.agent_plugins.eval import (
 
 
 def test_eval_rule_engine_hard_and_lexical_separation() -> None:
-    engine = EvalRuleEngine(ref_resolver=lambda v: "u-99" if v == "$user.alice" else v)
+    engine = EvalRuleEngine(
+        meta_tools={"expand_tool_access", "search_tools", "whoami"},
+        ref_resolver=lambda v: "u-99" if v == "$user.alice" else v,
+    )
 
     assert apply_repeat_cache_buster("查下进度", 1) == "查下进度"
     assert apply_repeat_cache_buster("查下进度", 3) == "查下进度\u200b\u200b"
@@ -367,9 +370,9 @@ def test_coverage_guard_and_ast_scanner(tmp_path: Path) -> None:
     src_dir = tmp_path / "src"
     src_dir.mkdir()
     (src_dir / "flow.py").write_text(
-        'def run(graph_trace):\n'
-        '    graph_trace.branch("路由判断", took="a")\n'
-        '    graph_trace.branch("审批分支", took="b")\n',
+        'def run(trace):\n'
+        '    trace.branch("路由判断", took="a")\n'
+        '    trace.branch("审批分支", took="b")\n',
         encoding="utf-8",
     )
     branches_found, dynamic = scan_branch_calls_ast(src_dir)
@@ -450,9 +453,9 @@ cases:
     backlog = tmp_path / "backlog.md"
     backlog.write_text("- B-100: 待补充工具评测\n", encoding="utf-8")
     (src_dir / "two_args.py").write_text(
-        'def go(trace, graph_trace, name_var):\n'
-        '    graph_trace.branch(trace, "双参分支", took="ok")\n'
-        '    graph_trace.branch(trace, name_var, took="dyn")\n',
+        'def go(trace, run_id, name_var):\n'
+        '    trace.branch(run_id, "双参分支", took="ok")\n'
+        '    trace.branch(run_id, name_var, took="dyn")\n',
         encoding="utf-8",
     )
     two_branches, dyn_calls = scan_branch_calls_ast(src_dir, arg_index=1)

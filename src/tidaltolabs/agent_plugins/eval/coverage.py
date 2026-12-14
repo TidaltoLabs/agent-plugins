@@ -194,7 +194,7 @@ def _extract_branch_name(node: ast.Call, *, arg_index: int | None) -> str | None
 def scan_branch_calls_ast(
     root_dir: Path,
     *,
-    object_name: str = "graph_trace",
+    object_name: str = "trace",
     method_name: str = "branch",
     arg_index: int | None = None,
 ) -> tuple[dict[str, list[str]], list[str]]:

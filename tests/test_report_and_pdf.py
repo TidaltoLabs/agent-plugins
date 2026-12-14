@@ -148,9 +148,10 @@ async def test_pdf_client_and_capability_end_to_end() -> None:
     assert await pdf_client.health_check() is True
 
     themes = await pdf_client.list_themes(allowed_theme_ids=("formal-feasibility", "slate"))
-    assert [t["id"] for t in themes] == ["formal-feasibility", "slate"]
-    assert themes[0]["defaultMargins"]["top"] == "25mm"
-    assert themes[1]["defaultMargins"] == DEFAULT_MARGINS
+    assert [t.id for t in themes] == ["formal-feasibility", "slate"]
+    assert themes[0].default_margins is not None
+    assert themes[0].default_margins["top"] == "25mm"
+    assert themes[1].default_margins == DEFAULT_MARGINS
 
     prev = await pdf_client.render_preview_html(
         PdfRenderRequest(markdown="# 预览", theme="formal-feasibility", margins=DEFAULT_MARGINS)
@@ -182,7 +183,7 @@ async def test_pdf_client_and_capability_end_to_end() -> None:
     down_client = PdfRenderClient("http://down.local", http_client=down_http)
     assert await down_client.health_check() is False
     fb = await down_client.list_themes(fallback_themes=[{"id": "slate", "name": "Slate"}])
-    assert fb == [{"id": "slate", "name": "Slate"}]
+    assert len(fb) == 1 and fb[0].id == "slate" and fb[0].name == "Slate"
     await down_client.aclose()
 
     app = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))

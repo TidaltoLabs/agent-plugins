@@ -20,7 +20,7 @@ from tidaltolabs.agent_core import (
 ExportGranularity = Literal["probe", "aggregate", "detail", "unknown"]
 
 DEFAULT_SQL_TOOL_NAMES: frozenset[str] = frozenset(
-    {"ws_run_sql", "run_sql", "execute_sql", "query_sql", "sql_query"}
+    {"run_sql", "execute_sql", "query_sql", "sql_query"}
 )
 DEFAULT_DETAIL_INTENT_KEYWORDS: tuple[str, ...] = (
     "明细",

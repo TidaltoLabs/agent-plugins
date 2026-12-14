@@ -74,12 +74,12 @@ class DecisionTraceCollector:
         self.emit(
             state.ctx.run_id,
             "phase_transition",
-            from_phase=record.from_phase,
-            to_phase=record.to_phase,
+            fromPhase=record.from_phase,
+            toPhase=record.to_phase,
             reason=record.reason,
             step=record.step,
-            is_subagent=state.spec.is_subagent,
-            subagent_id=subagent_id,
+            isSubagent=state.spec.is_subagent,
+            subagentId=subagent_id,
         )
 
     def get_events(
@@ -95,9 +95,11 @@ class DecisionTraceCollector:
             return []
         out: list[TraceEvent] = []
         for e in buf:
-            if main_only and (e.fields.get("is_subagent") is True or bool(e.fields.get("subagent_id"))):
+            ev_is_sub = e.fields.get("isSubagent") is True or e.fields.get("is_subagent") is True
+            ev_sub_id = e.fields.get("subagentId") if "subagentId" in e.fields else e.fields.get("subagent_id")
+            if main_only and (ev_is_sub or bool(ev_sub_id)):
                 continue
-            if subagent_id is not None and e.fields.get("subagent_id") != subagent_id:
+            if subagent_id is not None and ev_sub_id != subagent_id:
                 continue
             out.append(TraceEvent(event=e.event, fields=dict(e.fields), count=e.count, timestamp_ms=e.timestamp_ms))
         return out
@@ -137,9 +139,11 @@ class DecisionTraceCollector:
         """聚合指定 `run_id`（支持 `subagent_id` / `main_only` 隔离）命中过的 `{branch_point: {outcomes}}`。"""
         hits: dict[str, set[str]] = {}
         for ev in self._runs.get(run_id, ()):
-            if main_only and (ev.fields.get("is_subagent") is True or bool(ev.fields.get("subagent_id"))):
+            ev_is_sub = ev.fields.get("isSubagent") is True or ev.fields.get("is_subagent") is True
+            ev_sub_id = ev.fields.get("subagentId") if "subagentId" in ev.fields else ev.fields.get("subagent_id")
+            if main_only and (ev_is_sub or bool(ev_sub_id)):
                 continue
-            if subagent_id is not None and ev.fields.get("subagent_id") != subagent_id:
+            if subagent_id is not None and ev_sub_id != subagent_id:
                 continue
             if ev.event == "branch":
                 at = str(ev.fields.get("at") or "")

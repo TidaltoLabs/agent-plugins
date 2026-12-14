@@ -12,11 +12,13 @@ from tidaltolabs.agent_core import (
     ToolResult,
     ToolRiskLevel,
     TurnInput,
+    TurnSpec,
     local_tool,
 )
 from tidaltolabs.agent_protocol import (
     CanonicalMessage,
     ContentDeltaPayload,
+    DonePayload,
     ErrorPayload,
     TextBlock,
 )
@@ -64,21 +66,52 @@ def build_headless_schedule_trigger(
 
         chunks: list[str] = []
         error_msg: str | None = None
-        async for frame in app.run_turn(
-            TurnInput(
-                message=job.prompt,
-                mode=job.mode,
-                metadata={"headless": True, "scheduledJobUid": job.job_uid},
-            ),
-            user_id=job.owner_id,
-            username="scheduler",
-            principal=job.principal,
-            conversation_uid=conv_uid,
-        ):
+        turn_in = TurnInput(
+            message=job.prompt,
+            mode=job.mode,
+            metadata={"headless": True, "scheduledJobUid": job.job_uid},
+        )
+        kernel = getattr(app, "kernel", None)
+        get_mode_fn = getattr(app, "get_mode", None)
+        create_ctx_fn = getattr(app, "create_context", None)
+        if kernel is not None and callable(get_mode_fn) and callable(create_ctx_fn):
+            mode_spec = get_mode_fn(job.mode)
+            ctx = create_ctx_fn(
+                user_id=job.owner_id,
+                username="scheduler",
+                mode=mode_spec.name,
+                principal=job.principal,
+                conversation_uid=conv_uid,
+                turn=turn_in,
+            )
+            frame_stream = kernel.stream_spec(
+                TurnSpec(turn_input=turn_in, mode=mode_spec, allow_hitl=False),
+                ctx,
+            )
+        else:
+            frame_stream = app.run_turn(
+                turn_in,
+                user_id=job.owner_id,
+                username="scheduler",
+                principal=job.principal,
+                conversation_uid=conv_uid,
+            )
+
+        async for frame in frame_stream:
             if isinstance(frame.payload, ContentDeltaPayload):
                 chunks.append(frame.payload.delta)
             elif frame.event == "content_reset":
                 chunks.clear()
+            elif isinstance(frame.payload, DonePayload):
+                if frame.payload.finish_reason in {
+                    "hitl_paused",
+                    "disambiguation_required",
+                    "refused",
+                    "circuit_breaker",
+                    "error",
+                }:
+                    detail = frame.payload.reason_detail or "无头定时任务未能正常完结"
+                    error_msg = f"[{frame.payload.finish_reason}] {detail}"
             elif isinstance(frame.payload, ErrorPayload):
                 error_msg = f"[{frame.payload.error_code}] {frame.payload.message}"
 

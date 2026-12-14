@@ -1,4 +1,4 @@
-"""同源分页 PDF 渲染服务客户端与异步导出积木（对齐 morphdoc-server v0.5.0 HTTP 契约）。"""
+"""同源分页 PDF 渲染服务客户端与异步导出积木（对齐 morphdoc HTTP 契约）。"""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def normalize_pdf_filename(source_file_name: str | None, fallback_title: str | N
 
 @dataclass(frozen=True)
 class PdfRenderRequest:
-    """同源分页 PDF / 预览 HTML 渲染请求参数（兼容 morphdoc-server v0.5.0）。"""
+    """同源分页 PDF / 预览 HTML 渲染请求参数（对齐 morphdoc HTTP 契约）。"""
 
     markdown: str
     title: str = "专项报告"
@@ -102,7 +102,7 @@ class RenderedPdf:
 
 
 class PdfRenderClient:
-    """对接 TidaltoLabs morphdoc-server v0.5.0+ 的异步客户端（底层委托 MorphdocClient）。"""
+    """对接 TidaltoLabs morphdoc 渲染服务的异步客户端（底层委托 MorphdocClient）。"""
 
     def __init__(
         self,
@@ -167,14 +167,41 @@ class PdfRenderClient:
         allowed_theme_ids: Sequence[str] | None = None,
         fallback_themes: Sequence[Mapping[str, Any]] | None = None,
         timeout_seconds: float = 5.0,
-    ) -> list[dict[str, Any]]:
-        """获取可用排版主题列表（支持白名单排序过滤、边距归一化与静态兜底）。"""
+    ) -> list[ReportThemeSummary]:
+        """获取可用排版主题列表并返回强类型 `ReportThemeSummary`（支持白名单、边距归一化与静态兜底）。"""
         themes: list[dict[str, Any]] = await self._morphdoc.list_themes(
             allowed_theme_ids=allowed_theme_ids,
             fallback_themes=fallback_themes,
             timeout_seconds=timeout_seconds,
         )
-        return themes
+        summaries: list[ReportThemeSummary] = []
+        for item in themes:
+            raw_profiles = item.get("compatibleProfiles")
+            if raw_profiles is None:
+                raw_profiles = item.get("compatible_profiles")
+            profiles = (
+                tuple(str(p) for p in raw_profiles)
+                if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, (str, bytes))
+                else ()
+            )
+            raw_margins = item.get("defaultMargins")
+            if raw_margins is None:
+                raw_margins = item.get("default_margins")
+            margins = dict(raw_margins) if isinstance(raw_margins, Mapping) else None
+            default_cover = bool(
+                item["defaultCover"] if "defaultCover" in item else item.get("default_cover", False)
+            )
+            summaries.append(
+                ReportThemeSummary(
+                    id=str(item.get("id") or ""),
+                    name=str(item.get("name") or item.get("id") or ""),
+                    description=str(item.get("description") or ""),
+                    compatible_profiles=profiles,
+                    default_margins=margins,
+                    default_cover=default_cover,
+                )
+            )
+        return summaries
 
     async def render_preview_html(
         self,
@@ -261,13 +288,53 @@ class PdfExportExecutor:
             raise CoreError("PDF_EMPTY_MARKDOWN", "待导出的 Markdown 内容不能为空", status_code=400)
         title = str(payload.get("title") or "导出文档")
         theme = str(payload.get("theme") or self._default_theme)
+        page_size = str(payload.get("pageSize") or payload.get("page_size") or "A4")
+        header_text = str(payload.get("headerText") or payload.get("header_text") or "")
+        footer_text = str(payload.get("footerText") or payload.get("footer_text") or "")
+        paper_size = payload.get("paperSize") if "paperSize" in payload else payload.get("paper_size")
+        orientation = payload.get("orientation")
+        raw_margins = payload.get("margins")
+        margins = dict(raw_margins) if isinstance(raw_margins, Mapping) else None
+        include_cover = (
+            payload["includeCover"] if "includeCover" in payload else payload.get("include_cover")
+        )
+        raw_scale = payload.get("scale")
+        scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
+        file_name = payload.get("fileName") if "fileName" in payload else payload.get("file_name")
+        raw_export_cfg = (
+            payload["exportConfig"] if "exportConfig" in payload else payload.get("export_config")
+        )
+        export_config = dict(raw_export_cfg) if isinstance(raw_export_cfg, Mapping) else None
+        echarts_auto_polish = (
+            payload["echartsAutoPolish"]
+            if "echartsAutoPolish" in payload
+            else payload.get("echarts_auto_polish")
+        )
+        mermaid_auto_fallback = (
+            payload["mermaidAutoFallback"]
+            if "mermaidAutoFallback" in payload
+            else payload.get("mermaid_auto_fallback")
+        )
+        extra_css = payload.get("extraCss") if "extraCss" in payload else payload.get("extra_css")
         await progress("rendering_pdf", 60, "正在通过同源分页引擎排版生成 PDF")
         pdf_bytes = await self._client.render_pdf(
             PdfRenderRequest(
                 markdown=markdown,
                 title=title,
                 theme=theme,
-                page_size=str(payload.get("page_size") or "A4"),
+                page_size=page_size,
+                header_text=header_text,
+                footer_text=footer_text,
+                paper_size=str(paper_size) if paper_size is not None else None,
+                orientation=str(orientation) if orientation is not None else None,
+                margins=margins,
+                include_cover=bool(include_cover) if include_cover is not None else None,
+                scale=scale,
+                file_name=str(file_name) if file_name is not None else None,
+                export_config=export_config,
+                echarts_auto_polish=bool(echarts_auto_polish) if echarts_auto_polish is not None else None,
+                mermaid_auto_fallback=bool(mermaid_auto_fallback) if mermaid_auto_fallback is not None else None,
+                extra_css=str(extra_css) if extra_css is not None else None,
             )
         )
         return ArtifactResult(
@@ -323,18 +390,35 @@ class PdfCapability:
             title="导出 PDF 文档",
         )
         async def delegate_pdf_export(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
-            _ = ctx
             task_uid = f"pdf_{uuid.uuid4().hex[:10]}"
             doc_title = str(args.get("title") or "导出文档")
+            resolved_theme = str(args.get("theme") or self._default_theme)
+            exec_payload = {
+                **dict(args),
+                "taskUid": task_uid,
+                "taskKind": "pdf_export",
+                "title": doc_title,
+                "markdown": str(args.get("markdown") or ""),
+                "theme": resolved_theme,
+            }
+            if ctx.dispatch_payload_store is not None:
+                await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
+                summary_payload = {
+                    k: v
+                    for k, v in exec_payload.items()
+                    if k not in {"markdown"}
+                }
+            else:
+                summary_payload = dict(args)
             return ToolResult(
                 ok=True,
                 text="已登记 PDF 排版导出任务。",
                 data={
                     "taskUid": task_uid,
-                    "task_kind": "pdf_export",
+                    "taskKind": "pdf_export",
                     "title": doc_title,
                     "markdown": str(args.get("markdown") or ""),
-                    "theme": str(args.get("theme") or self._default_theme),
+                    "theme": resolved_theme,
                 },
                 extra_events=[
                     {
@@ -344,7 +428,7 @@ class PdfCapability:
                             "taskType": "pdf_export",
                             "title": doc_title,
                             "status": "queued",
-                            "summaryPayload": dict(args),
+                            "summaryPayload": summary_payload,
                         },
                     }
                 ],

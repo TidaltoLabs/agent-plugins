@@ -34,6 +34,9 @@ class _BrokenStore:
     async def incr_with_ttl(self, key: str, *, ttl_seconds: int) -> int:
         raise ConnectionError("redis down")
 
+    async def charge_once(self, counter_key: str, marker_key: str, *, ttl_seconds: int) -> tuple[int, bool]:
+        raise ConnectionError("redis down")
+
 
 class _FakePipeline:
     def __init__(self, backend: dict[str, str]) -> None:

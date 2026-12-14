@@ -75,6 +75,7 @@ class EvalCaseResult:
     trace_events: tuple[dict[str, Any], ...] = ()
     transitions: tuple[dict[str, Any], ...] = ()
     llm_calls: int = 0
+    node_errors: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,7 +110,14 @@ class EvalSuiteReport:
                     "events": list(r.events),
                     "responseText": r.response_text,
                     "promptTokens": r.prompt_tokens,
+                    "completionTokens": r.completion_tokens,
                     "cachedTokens": r.cached_tokens,
+                    "llmCalls": r.llm_calls,
+                    "telemetry": dict(r.telemetry),
+                    "toolCalls": [{"tool": n, "args": dict(a)} for n, a in r.tool_calls],
+                    "toolResults": [{"tool": n, "summary": s} for n, s in r.tool_results],
+                    "transitions": [dict(t) for t in r.transitions],
+                    "nodeErrors": [dict(e) for e in r.node_errors],
                     "failureReasons": list(r.failure_reasons),
                 }
                 for r in self.results
@@ -166,14 +174,15 @@ def case_result_to_rule_turn(
     for tr in result.transitions:
         trace_list.append({"event": "phase_changed", **tr})
 
-    # 追踪事件为空时不得传入空 EvalTraceView，避免 EvalRuleEngine 误判追踪缺失
+    # 追踪事件为空且无节点错误时不得传入空 EvalTraceView，避免 EvalRuleEngine 误判追踪缺失
     trace = (
         EvalTraceView(
             events=tuple(trace_list),
             tool_sequence=tuple(name for name, _ in result.tool_calls),
             model_calls=llm_calls,
+            node_errors=result.node_errors,
         )
-        if trace_list
+        if (trace_list or result.node_errors)
         else None
     )
     usage = EvalUsageSummary(
@@ -289,7 +298,12 @@ def _extract_hitl_pending_confirm(payload: HitlRequestEventPayload) -> tuple[str
     hitl_meta = dict(payload.metadata or {})
     tool_name = str(hitl_meta.get("toolName") or payload.kind)
     raw_args = hitl_meta.get("args") or hitl_meta.get("arguments")
-    args_map = dict(raw_args) if isinstance(raw_args, Mapping) else hitl_meta
+    if isinstance(raw_args, Mapping):
+        args_map = dict(raw_args)
+    elif isinstance(payload.initial_values, Mapping) and payload.initial_values:
+        args_map = dict(payload.initial_values)
+    else:
+        args_map = hitl_meta
     return tool_name, args_map
 
 
@@ -337,13 +351,13 @@ class GoldenEvalRunner:
             ignored_step_ids: set[str] = set()
             pending_confirm: tuple[str, dict[str, Any]] | None = None
             transitions: list[dict[str, Any]] = []
+            node_errors: list[dict[str, Any]] = []
             llm_calls_counted = 0
 
-            owns_local = suite_collector is None and self._trace_collector is None
+            attached_locally = suite_collector is None
             collector = suite_collector or self._trace_collector or DecisionTraceCollector()
-            kernel = getattr(self._app, "kernel", None)
-            if owns_local and kernel is not None and callable(getattr(kernel, "add_transition_listener", None)):
-                kernel.add_transition_listener(collector)
+            if attached_locally:
+                self._app.kernel.add_transition_listener(collector)
 
             try:
                 async for frame in self._app.run_turn(
@@ -359,7 +373,7 @@ class GoldenEvalRunner:
                         chunks.clear()
                     elif isinstance(frame.payload, PhaseChangedPayload):
                         transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
-                        if frame.payload.to_phase == "call_llm" and not frame.payload.is_subagent:
+                        if frame.payload.to_phase in {"call_llm", "synthesis"} and not frame.payload.is_subagent:
                             llm_calls_counted += 1
                     elif isinstance(frame.payload, HitlRequestEventPayload):
                         pending_confirm = _extract_hitl_pending_confirm(frame.payload)
@@ -383,16 +397,14 @@ class GoldenEvalRunner:
                         if isinstance(frame.payload.telemetry, Mapping):
                             telemetry = dict(frame.payload.telemetry)
                     elif isinstance(frame.payload, ErrorPayload):
+                        node_errors.append({"node": frame.payload.error_code, "err": frame.payload.message})
                         failures.append(f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}")
             except Exception as exc:
+                node_errors.append({"node": type(exc).__name__, "err": str(exc)})
                 failures.append(f"运行抛出未捕获异常: {exc}")
             finally:
-                if (
-                    owns_local
-                    and kernel is not None
-                    and callable(getattr(kernel, "remove_transition_listener", None))
-                ):
-                    kernel.remove_transition_listener(collector)
+                if attached_locally:
+                    self._app.kernel.remove_transition_listener(collector)
 
             collected_events = tuple(dict(item) for item in summarize_trace_events(collector.get_events(run_id)))
             telem_llm_calls = int(telemetry.get("llmCalls") or 0)
@@ -415,6 +427,7 @@ class GoldenEvalRunner:
                 trace_events=collected_events,
                 transitions=tuple(transitions),
                 llm_calls=eff_llm_calls,
+                node_errors=tuple(node_errors),
                 rule_engine=self._rule_engine,
                 judge=self._judge,
                 judge_timeout_seconds=self._judge_timeout_seconds,
@@ -423,20 +436,14 @@ class GoldenEvalRunner:
     async def run(self, cases: list[EvalCase] | tuple[EvalCase, ...]) -> EvalSuiteReport:
         """执行全部黄金评测用例并返回聚合报告（suite 级复用单一 DecisionTraceCollector 监听器）。"""
         sem = asyncio.Semaphore(self._concurrency)
-        owns_suite_collector = self._trace_collector is None
         suite_collector = self._trace_collector or DecisionTraceCollector()
-        kernel = getattr(self._app, "kernel", None)
-        attached = False
-        if owns_suite_collector and kernel is not None and callable(getattr(kernel, "add_transition_listener", None)):
-            kernel.add_transition_listener(suite_collector)
-            attached = True
+        self._app.kernel.add_transition_listener(suite_collector)
         try:
             results = list(
                 await asyncio.gather(*(self._run_one(c, sem, suite_collector=suite_collector) for c in cases))
             )
         finally:
-            if attached and kernel is not None and callable(getattr(kernel, "remove_transition_listener", None)):
-                kernel.remove_transition_listener(suite_collector)
+            self._app.kernel.remove_transition_listener(suite_collector)
 
         total = len(results)
         passed = sum(1 for r in results if r.passed)
@@ -482,6 +489,7 @@ async def _finalize_case_result(
     trace_events: tuple[dict[str, Any], ...] = (),
     transitions: tuple[dict[str, Any], ...] = (),
     llm_calls: int = 0,
+    node_errors: tuple[dict[str, Any], ...] = (),
     rule_engine: EvalRuleEngine | None = None,
     judge: LlmReplyJudge | None = None,
     judge_timeout_seconds: float = 30.0,
@@ -503,6 +511,7 @@ async def _finalize_case_result(
         trace_events=trace_events,
         transitions=transitions,
         llm_calls=llm_calls,
+        node_errors=node_errors,
     )
     all_failures = list(base_res.failure_reasons)
     merged_tel = dict(base_res.telemetry)
@@ -545,6 +554,7 @@ async def _finalize_case_result(
         trace_events=base_res.trace_events,
         transitions=base_res.transitions,
         llm_calls=base_res.llm_calls,
+        node_errors=base_res.node_errors,
     )
 
 
@@ -566,6 +576,7 @@ def _evaluate_case_assertions(
     trace_events: tuple[dict[str, Any], ...] = (),
     transitions: tuple[dict[str, Any], ...] = (),
     llm_calls: int = 0,
+    node_errors: tuple[dict[str, Any], ...] = (),
 ) -> EvalCaseResult:
     for exp in case.expected_substrings:
         if exp not in full_text:
@@ -598,6 +609,7 @@ def _evaluate_case_assertions(
         trace_events=trace_events,
         transitions=transitions,
         llm_calls=llm_calls,
+        node_errors=node_errors,
     )
 
 
@@ -608,7 +620,7 @@ class RemoteSseEvalRunner:
         self,
         base_url: str,
         *,
-        stream_path: str = "/chat/stream",
+        stream_path: str = "/runs/stream",
         headers: Mapping[str, str] | None = None,
         http_client: httpx.AsyncClient | None = None,
         concurrency: int = 4,
@@ -648,6 +660,7 @@ class RemoteSseEvalRunner:
             ignored_step_ids: set[str] = set()
             pending_confirm: tuple[str, dict[str, Any]] | None = None
             transitions: list[dict[str, Any]] = []
+            node_errors: list[dict[str, Any]] = []
             llm_calls_counted = 0
 
             body = {
@@ -659,7 +672,9 @@ class RemoteSseEvalRunner:
             try:
                 async with self._client.stream("POST", url, json=body, headers=self._headers) as resp:
                     if resp.status_code >= 400:
-                        failures.append(f"HTTP 状态异常: {resp.status_code}")
+                        msg = f"HTTP 状态异常: {resp.status_code}"
+                        node_errors.append({"node": f"HTTP_{resp.status_code}", "err": msg})
+                        failures.append(msg)
                     else:
                         block_lines: list[str] = []
 
@@ -676,7 +691,10 @@ class RemoteSseEvalRunner:
                                 chunks.clear()
                             elif isinstance(frame.payload, PhaseChangedPayload):
                                 transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
-                                if frame.payload.to_phase == "call_llm" and not frame.payload.is_subagent:
+                                if (
+                                    frame.payload.to_phase in {"call_llm", "synthesis"}
+                                    and not frame.payload.is_subagent
+                                ):
                                     llm_calls_counted += 1
                             elif isinstance(frame.payload, HitlRequestEventPayload):
                                 pending_confirm = _extract_hitl_pending_confirm(frame.payload)
@@ -704,6 +722,7 @@ class RemoteSseEvalRunner:
                                 if isinstance(frame.payload.telemetry, Mapping):
                                     telemetry = dict(frame.payload.telemetry)
                             elif isinstance(frame.payload, ErrorPayload):
+                                node_errors.append({"node": frame.payload.error_code, "err": frame.payload.message})
                                 failures.append(
                                     f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}"
                                 )
@@ -722,6 +741,7 @@ class RemoteSseEvalRunner:
                             _consume_block("\n".join(block_lines) + "\n\n")
                             block_lines.clear()
             except Exception as exc:
+                node_errors.append({"node": type(exc).__name__, "err": str(exc)})
                 failures.append(f"远端 SSE 请求异常: {exc}")
 
             telem_llm_calls = int(telemetry.get("llmCalls") or 0)
@@ -743,6 +763,7 @@ class RemoteSseEvalRunner:
                 pending_confirm=pending_confirm,
                 transitions=tuple(transitions),
                 llm_calls=eff_llm_calls,
+                node_errors=tuple(node_errors),
                 rule_engine=self._rule_engine,
                 judge=self._judge,
                 judge_timeout_seconds=self._judge_timeout_seconds,

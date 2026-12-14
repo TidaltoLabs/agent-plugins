@@ -256,11 +256,14 @@ def make_agent_llm_judge_call(
     model_id: str | None = None,
     max_tokens: int = 400,
 ) -> JudgeCallFn:
-    """基于 `LlmRouter` 构造评审回调，显式关闭思考模式并在空 `content` 时按能力表兜底回落 `thinking`。"""
-    client = router.chat_by_model(model_id) if model_id is not None else router.chat(slot or "chat.main")
-    cap = router.resolve_capability(model_id or (slot or "chat.main"), is_slot=(model_id is None))
+    """基于 `LlmRouter` 构造评审回调，显式关闭思考模式并在空 `content` 时按能力表动态解析上限与回落 `thinking`。"""
+    target_slot = slot or "chat.main"
 
     async def _call(messages: list[dict[str, str]]) -> str:
+        client = router.chat_by_model(model_id) if model_id is not None else router.chat(target_slot)
+        cap = router.resolve_capability(model_id or target_slot, is_slot=(model_id is None))
+        cap_limit = cap.max_output_tokens
+        eff_max_tokens = min(max_tokens, cap_limit) if cap_limit else max_tokens
         llm_messages = [
             LlmMessage.text(cast(Literal["system", "user", "assistant", "tool"], m["role"]), m["content"])
             for m in messages
@@ -270,7 +273,7 @@ def make_agent_llm_judge_call(
             options=ChatOptions(
                 enable_thinking=False,
                 temperature=0.0,
-                max_tokens=max_tokens,
+                max_tokens=eff_max_tokens,
             ),
         )
         if resp.content:

@@ -63,6 +63,10 @@ class AsyncQuotaStore(Protocol):
         """对计数器执行原子自增并刷新过期时间，返回自增后整型值。"""
         ...
 
+    async def charge_once(self, counter_key: str, marker_key: str, *, ttl_seconds: int) -> tuple[int, bool]:
+        """原子完成幂等判重与单次扣减，返回 `(最新计数值, 是否首次扣减)`。"""
+        ...
+
 
 class InMemoryQuotaStore:
     """零依赖异步内存配额存储，支持单调时钟 TTL、LRU 有界淘汰与并发安全原子扣减。"""
@@ -225,31 +229,14 @@ class DailyTurnQuotaGuard:
         try:
             if charge_id is not None:
                 m_key = self.marker_key(charge_id)
-                charge_once_fn = getattr(self._store, "charge_once", None)
-                if callable(charge_once_fn):
-                    count, is_new = await charge_once_fn(c_key, m_key, ttl_seconds=self._ttl_seconds)
-                    return QuotaDecision(
-                        over=count > limit,
-                        count=count,
-                        limit=limit,
-                        first_over=bool(is_new and count == limit + 1),
-                    )
-                first_time = await self._store.set_if_absent(m_key, "0", ttl_seconds=self._ttl_seconds)
-                if not first_time:
-                    stored = await self._store.get_value(m_key)
-                    count = int(stored) if stored not in (None, "", "0") else 0
-                    if count == 0:
-                        current = await self._store.get_value(c_key)
-                        count = int(current) if current is not None else 0
-                    return QuotaDecision(
-                        over=count > limit,
-                        count=count,
-                        limit=limit,
-                        first_over=False,
-                    )
+                count, is_new = await self._store.charge_once(c_key, m_key, ttl_seconds=self._ttl_seconds)
+                return QuotaDecision(
+                    over=count > limit,
+                    count=count,
+                    limit=limit,
+                    first_over=bool(is_new and count == limit + 1),
+                )
             count = await self._store.incr_with_ttl(c_key, ttl_seconds=self._ttl_seconds)
-            if charge_id is not None:
-                await self._store.set_value(self.marker_key(charge_id), str(count), ttl_seconds=self._ttl_seconds)
         except Exception:
             logger.warning("[gateway_admission] 每日对话配额存储异常，Fail-Open 放行", exc_info=True)
             return QuotaDecision(over=False, count=0, limit=limit, first_over=False)

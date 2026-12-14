@@ -10,7 +10,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, TypeVar
 
-from tidaltolabs.agent_protocol import SseEventFrame
+from tidaltolabs.agent_protocol import (
+    ContentDeltaPayload,
+    ErrorPayload,
+    SseEventFrame,
+    SseEventPayload,
+    StepEndPayload,
+    StepStartPayload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,8 +226,8 @@ class ThrottledCardStreamSink:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.shield(self._inflight_create)
 
-    def _is_step_hidden(self, tool_name: str, payload: Any) -> bool:
-        if bool(getattr(payload, "hidden", False)) or bool(getattr(payload, "is_meta", False)):
+    def _is_step_hidden(self, tool_name: str, payload: StepStartPayload) -> bool:
+        if payload.hidden or payload.is_meta:
             return True
         if self._step_visibility_resolver is not None:
             try:
@@ -229,8 +236,8 @@ class ThrottledCardStreamSink:
                 logger.warning("[im_sink] step_visibility_resolver 执行异常，默认按可见处理", exc_info=True)
         return False
 
-    def _resolve_step_title(self, tool_name: str, payload: Any) -> str:
-        raw_title = getattr(payload, "title", None)
+    def _resolve_step_title(self, tool_name: str, payload: StepStartPayload) -> str:
+        raw_title = payload.title
         if isinstance(raw_title, str) and raw_title.strip():
             # 若宿主注册了自定义展示标题解析器且 payload.title 只是退化回工具名，允许覆盖
             if self._step_title_resolver is not None and raw_title.strip() == tool_name:
@@ -247,7 +254,7 @@ class ThrottledCardStreamSink:
     async def on_frame(self, frame: SseEventFrame) -> None:
         """消费单条 SSE v1 事件帧并推进过程卡片状态机。"""
         ev = frame.event
-        payload = frame.payload
+        payload: SseEventPayload = frame.payload
 
         if ev == "run_started":
             if (
@@ -259,9 +266,9 @@ class ThrottledCardStreamSink:
                 self._lazy_timer = asyncio.create_task(self._lazy_create_after_delay())
             return
 
-        if ev == "step_start":
-            step_id = str(getattr(payload, "step_id", "") or f"step_{len(self._steps) + 1}")
-            tool_name = str(getattr(payload, "tool_name", "") or "")
+        if isinstance(payload, StepStartPayload):
+            step_id = payload.step_id or f"step_{len(self._steps) + 1}"
+            tool_name = payload.tool_name
             if self._is_step_hidden(tool_name, payload):
                 self._hidden_step_ids.add(step_id)
                 return
@@ -294,26 +301,28 @@ class ThrottledCardStreamSink:
                 await self._maybe_patch()
             return
 
-        if ev == "step_end":
-            step_id = str(getattr(payload, "step_id", "") or "")
+        if isinstance(payload, StepEndPayload):
+            step_id = payload.step_id
             if step_id in self._hidden_step_ids:
                 self._hidden_step_ids.discard(step_id)
                 return
-            raw_status = str(getattr(payload, "status", "ok") or "ok")
-            status = "ok" if raw_status == "cached" else raw_status
+            status = "ok" if payload.status == "cached" else payload.status
             end_goal_idx = self._step_to_goal_index.get(step_id)
             if end_goal_idx is not None:
                 active_ids = self._active_step_ids_by_goal.get(end_goal_idx)
                 if active_ids is not None:
                     active_ids.discard(step_id)
+                step_view = self._steps[end_goal_idx]
+                if payload.summary:
+                    step_view.summary = payload.summary
                 # 同一目的存在并发步骤时，仅当全部活跃步骤结束或出现非 ok 状态才收敛展示状态
                 if not active_ids or status != "ok":
-                    self._steps[end_goal_idx].status = status
+                    step_view.status = status
             await self._maybe_patch()
             return
 
-        if ev == "content_delta":
-            delta = str(getattr(payload, "delta", "") or "")
+        if isinstance(payload, ContentDeltaPayload):
+            delta = payload.delta
             if delta and self._preview_len < self._max_preview_chars:
                 remain = self._max_preview_chars - self._preview_len
                 accepted = delta[:remain]
@@ -337,10 +346,10 @@ class ThrottledCardStreamSink:
             await self._maybe_patch(force=True)
             return
 
-        if ev == "error":
+        if isinstance(payload, ErrorPayload):
             self._cancel_timer()
             await self._await_inflight_create()
-            self._error_text = str(getattr(payload, "message", "") or "处理异常")
+            self._error_text = payload.message or "处理异常"
             self._closed = True
             if self.card_message_id is not None:
                 await self._maybe_patch(force=True)
