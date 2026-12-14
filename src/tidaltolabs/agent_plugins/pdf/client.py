@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -62,11 +64,11 @@ def normalize_pdf_filename(source_file_name: str | None, fallback_title: str | N
 
 @dataclass(frozen=True)
 class PdfRenderRequest:
-    """同源分页 PDF / 预览 HTML 渲染请求参数（对齐 morphdoc HTTP 契约）。"""
+    """同源分页 PDF / 预览 HTML 渲染请求参数（对齐 morphdoc HTTP 契约，D15 theme 允许为 None）。"""
 
     markdown: str
     title: str = "专项报告"
-    theme: str = "formal-report"
+    theme: str | None = None
     page_size: str = "A4"
     header_text: str = ""
     footer_text: str = ""
@@ -119,8 +121,24 @@ class RenderedPdf:
     render_ms: int
 
 
+def _deep_merge_dicts(
+    base: Mapping[str, Any] | None,
+    override: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if base is None and override is None:
+        return None
+    merged: dict[str, Any] = copy.deepcopy(dict(base)) if base is not None else {}
+    if override is not None:
+        for k, v in override.items():
+            if isinstance(v, Mapping) and isinstance(merged.get(k), Mapping):
+                merged[k] = _deep_merge_dicts(merged[k], v)
+            else:
+                merged[k] = copy.deepcopy(v)
+    return merged
+
+
 class PdfRenderClient:
-    """对接 TidaltoLabs morphdoc 渲染服务的异步客户端（底层委托 MorphdocClient）。"""
+    """对接 TidaltoLabs morphdoc 渲染服务的异步客户端（支持主题锁定、深合并预设与环回清洗透传）。"""
 
     def __init__(
         self,
@@ -130,6 +148,13 @@ class PdfRenderClient:
         http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 60.0,
         max_concurrency: int | None = None,
+        default_theme: str = "formal-report",
+        locked_theme: str | None = None,
+        default_margins: Mapping[str, str] | None = None,
+        default_export_config: Mapping[str, Any] | None = None,
+        default_echarts_auto_polish: bool | None = None,
+        default_mermaid_auto_fallback: bool | None = None,
+        strip_loopback_assets: bool = True,
     ) -> None:
         try:
             from tidaltolabs.morphdoc import MorphdocClient as _MorphdocClient
@@ -139,39 +164,75 @@ class PdfRenderClient:
                 "缺少 tidaltolabs-morphdoc 依赖，请执行 `pip install tidaltolabs-agent-plugins[pdf]`。",
                 status_code=500,
             ) from exc
-        self._morphdoc: MorphdocClient = _MorphdocClient(
-            base_url,
-            api_key=api_key,
-            http_client=http_client,
-            timeout_seconds=timeout_seconds,
-            max_concurrency=max_concurrency,
+        self._default_theme = str(default_theme or "").strip() or "formal-report"
+        self._locked_theme = str(locked_theme).strip() if locked_theme and str(locked_theme).strip() else None
+        self._default_margins: dict[str, str] | None = (
+            copy.deepcopy(dict(default_margins)) if default_margins is not None else None
         )
+        self._default_export_config: dict[str, Any] | None = (
+            copy.deepcopy(dict(default_export_config)) if default_export_config is not None else None
+        )
+        self._default_echarts_auto_polish = default_echarts_auto_polish
+        self._default_mermaid_auto_fallback = default_mermaid_auto_fallback
+        self._strip_loopback_assets = bool(strip_loopback_assets)
+
+        client_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "http_client": http_client,
+            "timeout_seconds": timeout_seconds,
+            "max_concurrency": max_concurrency,
+        }
+        try:
+            sig = inspect.signature(_MorphdocClient.__init__)
+            if "strip_loopback_assets" in sig.parameters:
+                client_kwargs["strip_loopback_assets"] = self._strip_loopback_assets
+        except (TypeError, ValueError):
+            pass
+        self._morphdoc: MorphdocClient = _MorphdocClient(base_url, **client_kwargs)
 
     @staticmethod
     def _to_core_error(exc: MorphdocError) -> CoreError:
         code = exc.error_code.replace("MORPHDOC_", "PDF_")
         return CoreError(code, exc.message, status_code=exc.status_code)
 
-    @staticmethod
-    def _to_render_request(request: PdfRenderRequest) -> RenderRequest:
+    def resolve_effective_theme(self, request_theme: str | None = None) -> str:
+        """按 `D15` 严格优先级解析最终排版主题：`locked_theme > request_theme > default_theme > formal-report`。"""
+        req_theme = str(request_theme).strip() if request_theme is not None else ""
+        return self._locked_theme or req_theme or self._default_theme or "formal-report"
+
+    def _to_render_request(self, request: PdfRenderRequest) -> RenderRequest:
         from tidaltolabs.morphdoc import RenderRequest as _RenderRequest
+
+        eff_theme = self.resolve_effective_theme(request.theme)
+        eff_margins = _deep_merge_dicts(self._default_margins, request.margins)
+        eff_export_cfg = _deep_merge_dicts(self._default_export_config, request.export_config)
+        eff_echarts = (
+            request.echarts_auto_polish
+            if request.echarts_auto_polish is not None
+            else self._default_echarts_auto_polish
+        )
+        eff_mermaid = (
+            request.mermaid_auto_fallback
+            if request.mermaid_auto_fallback is not None
+            else self._default_mermaid_auto_fallback
+        )
 
         return _RenderRequest(
             markdown=request.markdown,
             title=request.title,
-            theme=request.theme,
+            theme=eff_theme,
             page_size=request.page_size,
             header_text=request.header_text,
             footer_text=request.footer_text,
             paper_size=request.paper_size,
             orientation=request.orientation,
-            margins=request.margins,
+            margins=eff_margins,
             include_cover=request.include_cover,
             scale=request.scale,
             file_name=request.file_name,
-            export_config=request.export_config,
-            echarts_auto_polish=request.echarts_auto_polish,
-            mermaid_auto_fallback=request.mermaid_auto_fallback,
+            export_config=eff_export_cfg,
+            echarts_auto_polish=eff_echarts,
+            mermaid_auto_fallback=eff_mermaid,
             extra_css=request.extra_css,
         )
 
@@ -292,9 +353,9 @@ class PdfRenderClient:
 class PdfExportExecutor:
     """将 Markdown 文档转绘为可下载 PDF 产物的异步执行器。"""
 
-    def __init__(self, pdf_client: PdfRenderClient, *, default_theme: str = "formal-report") -> None:
+    def __init__(self, pdf_client: PdfRenderClient, *, default_theme: str | None = None) -> None:
         self._client = pdf_client
-        self._default_theme = default_theme
+        self._default_theme = str(default_theme).strip() if default_theme and str(default_theme).strip() else None
 
     @property
     def task_kind(self) -> str:
@@ -314,7 +375,8 @@ class PdfExportExecutor:
         if not markdown:
             raise CoreError("PDF_EMPTY_MARKDOWN", "待导出的 Markdown 内容不能为空", status_code=400)
         title = str(payload.get("title") or "导出文档")
-        theme = str(payload.get("theme") or self._default_theme)
+        raw_theme = payload.get("theme")
+        req_theme = str(raw_theme).strip() if raw_theme and str(raw_theme).strip() else self._default_theme
         page_size = str(payload.get("pageSize") or payload.get("page_size") or "A4")
         header_text = str(payload.get("headerText") or payload.get("header_text") or "")
         footer_text = str(payload.get("footerText") or payload.get("footer_text") or "")
@@ -347,7 +409,7 @@ class PdfExportExecutor:
         request = PdfRenderRequest(
             markdown=markdown,
             title=title,
-            theme=theme,
+            theme=req_theme,
             page_size=page_size,
             header_text=header_text,
             footer_text=footer_text,
@@ -363,11 +425,18 @@ class PdfExportExecutor:
             extra_css=str(extra_css) if extra_css is not None else None,
         )
         resolved_file_name: str | None = str(file_name) if file_name is not None else None
+        resolved_theme = (
+            self._client.resolve_effective_theme(req_theme)
+            if hasattr(self._client, "resolve_effective_theme")
+            else (req_theme or "formal-report")
+        )
         if hasattr(self._client, "render_pdf_artifact"):
             rendered = await self._client.render_pdf_artifact(request)
             pdf_bytes = rendered.pdf_bytes
             if getattr(rendered, "file_name", None):
                 resolved_file_name = rendered.file_name
+            if getattr(rendered, "theme_id", None):
+                resolved_theme = str(rendered.theme_id)
         else:
             pdf_bytes = await self._client.render_pdf(request)
         if await ctx.is_cancelled():
@@ -376,7 +445,7 @@ class PdfExportExecutor:
             filename=normalize_pdf_filename(resolved_file_name, fallback_title=title),
             mime_type="application/pdf",
             content=pdf_bytes,
-            summary_payload={"title": title, "theme": theme, "sizeBytes": len(pdf_bytes)},
+            summary_payload={"title": title, "theme": resolved_theme, "sizeBytes": len(pdf_bytes)},
         )
 
 
@@ -387,11 +456,11 @@ class PdfCapability:
         self,
         pdf_client: PdfRenderClient,
         *,
-        default_theme: str = "formal-report",
+        default_theme: str | None = None,
         modes: tuple[str, ...] = (),
     ) -> None:
         self._client = pdf_client
-        self._default_theme = default_theme
+        self._default_theme = str(default_theme).strip() if default_theme and str(default_theme).strip() else None
         self._modes = frozenset(modes)
 
     @property
@@ -414,7 +483,7 @@ class PdfCapability:
                 "properties": {
                     "title": {"type": "string", "description": "文档标题"},
                     "markdown": {"type": "string", "description": "待排版渲染的 Markdown 内容"},
-                    "theme": {"type": "string", "description": "排版主题名（如 formal-feasibility）"},
+                    "theme": {"type": "string", "description": "排版主题名（如 formal-report / business-brief）"},
                 },
                 "required": ["title", "markdown"],
             },
@@ -427,7 +496,13 @@ class PdfCapability:
         async def delegate_pdf_export(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
             task_uid = f"pdf_{uuid.uuid4().hex[:10]}"
             doc_title = str(args.get("title") or "导出文档")
-            resolved_theme = str(args.get("theme") or self._default_theme)
+            raw_theme = args.get("theme")
+            req_theme = str(raw_theme).strip() if raw_theme and str(raw_theme).strip() else self._default_theme
+            resolved_theme = (
+                self._client.resolve_effective_theme(req_theme)
+                if hasattr(self._client, "resolve_effective_theme")
+                else (req_theme or "formal-report")
+            )
             exec_payload = {
                 **dict(args),
                 "taskUid": task_uid,

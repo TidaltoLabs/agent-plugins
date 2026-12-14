@@ -24,6 +24,7 @@ from tidaltolabs.agent_core import (
     ModeSpec,
     RouteContinue,
     RouteDispatchAsync,
+    RouteHitlPause,
     RouteVerdict,
     ToolCallRequest,
     ToolResult,
@@ -40,12 +41,18 @@ from tidaltolabs.agent_plugins.hitl_confirm import (
     DEFAULT_PROTECTED_ARG_KEYS,
     AmbiguityDetectorFn,
     DraftDispatchPayloadFn,
+    DraftEnricherFn,
     HitlDraft,
     HitlDraftStore,
     InMemoryHitlDraftStore,
     MultiRoundHitlConfirmHook,
+    ReviseHandlerFn,
 )
 from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient, PdfRenderRequest
+from tidaltolabs.agent_plugins.report.postprocess import (
+    audit_and_filter_echarts_fences,
+    post_process_report_markdown,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,8 +172,25 @@ def sanitize_report_markdown(
 
 
 @dataclass(frozen=True)
+class ReportOutlineDraft:
+    """带自定义修订意见重规划产出的结构化报告大纲草案。"""
+
+    outline: str
+    title: str | None = None
+    theme: str | None = None
+    output_format: Literal["markdown", "pdf"] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+ReportOutlinePlannerFn = Callable[
+    [str, dict[str, Any], str, AgentContext],
+    ReportOutlineDraft | str | Awaitable[ReportOutlineDraft | str],
+]
+
+
+@dataclass(frozen=True)
 class ReportPlanHitlSpec:
-    """深度专项报告多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口）。"""
+    """深度专项报告多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口与可配置锁定项）。"""
 
     prompt_prefix: str = "请确认以下深度报告规划大纲与参数；您可直接编辑章节大纲，或在下方填写自定义调整意见："
     submit_label: str = "确认大纲并生成报告"
@@ -179,6 +203,11 @@ class ReportPlanHitlSpec:
         ("tech-spec", "技术评审风（tech-spec）"),
     )
     extra_fields: tuple[HitlFormField, ...] = field(default_factory=tuple)
+    allow_theme_selection: bool = True
+    allow_output_format_selection: bool = True
+    locked_theme: str | None = None
+    locked_output_format: Literal["markdown", "pdf"] | None = None
+    default_output_format: Literal["markdown", "pdf"] = "markdown"
 
 
 def build_report_confirm_request(
@@ -186,7 +215,7 @@ def build_report_confirm_request(
     *,
     spec: ReportPlanHitlSpec | None = None,
 ) -> HitlRequestPayload:
-    """为深度专项报告草案构造标准多轮 HITL 确认请求（含可编辑大纲与自定义输入出口）。"""
+    """为深度专项报告草案构造标准多轮 HITL 确认请求（支持大纲可编辑、表单项隐藏与主题锁定）。"""
     eff_spec = spec or ReportPlanHitlSpec()
     pub = draft.public_args
     topic = str(pub.get("topic") or draft.title or "专项分析报告").strip()
@@ -198,8 +227,10 @@ def build_report_confirm_request(
         outline_text = raw_outline.strip()
     else:
         outline_text = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
-    theme = str(pub.get("theme") or eff_spec.default_theme)
-    output_format = str(pub.get("output_format") or "markdown").lower()
+    theme = str(eff_spec.locked_theme or pub.get("theme") or eff_spec.default_theme)
+    output_format = str(
+        eff_spec.locked_output_format or pub.get("output_format") or eff_spec.default_output_format
+    ).lower()
 
     prompt_lines = [eff_spec.prompt_prefix]
     if draft.round_num > 1:
@@ -227,28 +258,58 @@ def build_report_confirm_request(
             required=True,
             placeholder="每行一个章节标题",
         ),
-        HitlFormField(
-            name="theme",
-            label="排版主题",
-            field_type="select",
-            required=False,
-            allow_custom=False,
-            options=[HitlOption(id=tid, label=tlabel) for tid, tlabel in eff_spec.theme_options],
-        ),
-        HitlFormField(
-            name="output_format",
-            label="产出格式",
-            field_type="select",
-            required=False,
-            allow_custom=False,
-            options=[
-                HitlOption(id="markdown", label="Markdown（含图表）"),
-                HitlOption(id="pdf", label="PDF 分页报告"),
-            ],
-        ),
     ]
+    initial_values: dict[str, Any] = {
+        "title": title,
+        "topic": topic,
+        "locked_outline": outline_text,
+    }
+    if eff_spec.allow_theme_selection and eff_spec.locked_theme is None:
+        fields.append(
+            HitlFormField(
+                name="theme",
+                label="排版主题",
+                field_type="select",
+                required=False,
+                allow_custom=False,
+                options=[HitlOption(id=tid, label=tlabel) for tid, tlabel in eff_spec.theme_options],
+            )
+        )
+        initial_values["theme"] = theme
+    if eff_spec.allow_output_format_selection and eff_spec.locked_output_format is None:
+        fields.append(
+            HitlFormField(
+                name="output_format",
+                label="产出格式",
+                field_type="select",
+                required=False,
+                allow_custom=False,
+                options=[
+                    HitlOption(id="markdown", label="Markdown（含图表）"),
+                    HitlOption(id="pdf", label="PDF 分页报告"),
+                ],
+            )
+        )
+        initial_values["output_format"] = output_format
     if eff_spec.extra_fields:
         fields.extend(eff_spec.extra_fields)
+        for extra_fld in eff_spec.extra_fields:
+            if (
+                extra_fld.name not in initial_values
+                and extra_fld.name in pub
+                and pub[extra_fld.name] is not None
+            ):
+                initial_values[extra_fld.name] = pub[extra_fld.name]
+
+    req_meta: dict[str, Any] = {
+        "taskKind": "deep_report",
+        "round": draft.round_num,
+        "maxRevisions": draft.max_revisions,
+    }
+    if eff_spec.locked_theme is not None:
+        req_meta["lockedTheme"] = eff_spec.locked_theme
+    if eff_spec.locked_output_format is not None:
+        req_meta["lockedOutputFormat"] = eff_spec.locked_output_format
 
     return HitlRequestPayload(
         request_id=draft.draft_id,
@@ -261,22 +322,12 @@ def build_report_confirm_request(
             HitlOption(id="cancel", label="取消生成", description="取消本次报告任务"),
         ],
         fields=fields,
-        initial_values={
-            "title": title,
-            "topic": topic,
-            "locked_outline": outline_text,
-            "theme": theme,
-            "output_format": output_format,
-        },
+        initial_values=initial_values,
         submit_label=eff_spec.submit_label,
         allow_custom_input=True,
         custom_input_label=eff_spec.custom_input_label,
         custom_input_placeholder=eff_spec.custom_input_placeholder,
-        metadata={
-            "taskKind": "deep_report",
-            "round": draft.round_num,
-            "maxRevisions": draft.max_revisions,
-        },
+        metadata=req_meta,
     )
 
 
@@ -294,7 +345,7 @@ class DeepReportExecutor:
         chat_slot: str = "chat.main",
         evidence_collector: EvidenceCollectorFn | None = None,
         pdf_client: PdfRenderClient | None = None,
-        default_theme: str = "formal-report",
+        default_theme: str | None = None,
         plan_prompt_builder: PlanPromptBuilderFn | None = None,
         draft_prompt_builder: DraftPromptBuilderFn | None = None,
         chat_options_builder: ReportChatOptionsBuilderFn | None = None,
@@ -309,7 +360,8 @@ class DeepReportExecutor:
         self._chat_slot = chat_slot
         self._collector = evidence_collector
         self._pdf_client = pdf_client
-        self._default_theme = default_theme
+        cleaned_theme = str(default_theme).strip() if default_theme is not None else ""
+        self._default_theme: str | None = cleaned_theme or None
         self._plan_prompt_builder = plan_prompt_builder
         self._draft_prompt_builder = draft_prompt_builder
         self._chat_options_builder = chat_options_builder
@@ -379,7 +431,6 @@ class DeepReportExecutor:
         topic = str(payload.get("topic") or payload.get("title") or "专项分析报告").strip()
         output_format = str(payload.get("output_format") or "markdown").lower()
         title = str(payload.get("title") or f"{topic[:24]}专项报告")
-        theme = str(payload.get("theme") or self._default_theme)
 
         await self._check_cancelled(ctx)
         # 阶段 1：规划分析大纲（若已由用户多轮 HITL 锁定 locked_outline，跳过 Stage A 直奔 Stage B）
@@ -449,11 +500,20 @@ class DeepReportExecutor:
             draft = f"# {title}\n\n## 一、规划大纲\n{outline}\n\n## 二、事实证据\n{evidence}\n"
 
         await self._check_cancelled(ctx)
-        # 阶段 4：图表与结构图围栏安全校验、宿主后处理及产物导出
+        # 阶段 4：严格固定顺序：围栏安全校验 -> CommonMark 后处理（含全零图拦截）-> 宿主回调 -> 导出
         await progress("validate_and_export", 95, "正在校验图表/结构图安全性并封装交付物")
-        cleaned_md, chart_cnt, mermaid_cnt = sanitize_report_markdown(
+        cleaned_md, _, mermaid_cnt = sanitize_report_markdown(
             draft,
             invalid_fence_policy=self._invalid_fence_policy,
+        )
+        cleaned_md = post_process_report_markdown(
+            cleaned_md,
+            invalid_fence_policy=self._invalid_fence_policy,
+        )
+        cleaned_md, chart_cnt = audit_and_filter_echarts_fences(
+            cleaned_md,
+            drop_zero_series=True,
+            policy=self._invalid_fence_policy,
         )
         if self._post_process_markdown is not None:
             processed = self._post_process_markdown(cleaned_md, payload, ctx)
@@ -463,13 +523,24 @@ class DeepReportExecutor:
                 cleaned_md = processed
         pdf_fallback = output_format == "pdf" and self._pdf_client is None
         effective_format = "markdown" if pdf_fallback else output_format
+        raw_req_theme = payload.get("theme")
+        req_theme = (
+            str(raw_req_theme).strip()
+            if raw_req_theme is not None and str(raw_req_theme).strip()
+            else self._default_theme
+        )
+        effective_theme = (
+            self._pdf_client.resolve_effective_theme(req_theme)
+            if self._pdf_client is not None
+            else (req_theme or "formal-report")
+        )
         summary_meta: dict[str, Any] = {
             "title": title,
             "chartCount": chart_cnt,
             "mermaidCount": mermaid_cnt,
             "format": effective_format,
             "outlineLocked": outline_locked,
-            "theme": theme,
+            "theme": effective_theme,
         }
         if pdf_fallback:
             summary_meta["pdfFallback"] = True
@@ -479,7 +550,7 @@ class DeepReportExecutor:
         if effective_format == "pdf" and self._pdf_client is not None:
             render_timeout = self._stage_timeouts.get("render")
             render_coro = self._pdf_client.render_pdf(
-                PdfRenderRequest(markdown=cleaned_md, title=title, theme=theme)
+                PdfRenderRequest(markdown=cleaned_md, title=title, theme=req_theme)
             )
             pdf_bytes = (
                 await asyncio.wait_for(render_coro, timeout=render_timeout)
@@ -596,7 +667,7 @@ class ReportCapability:
         chat_slot: str = "chat.main",
         evidence_collector: EvidenceCollectorFn | None = None,
         pdf_client: PdfRenderClient | None = None,
-        default_theme: str = "formal-report",
+        default_theme: str | None = None,
         plan_prompt_builder: PlanPromptBuilderFn | None = None,
         draft_prompt_builder: DraftPromptBuilderFn | None = None,
         chat_options_builder: ReportChatOptionsBuilderFn | None = None,
@@ -618,12 +689,17 @@ class ReportCapability:
         dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
         max_revisions: int = 3,
         confirm_spec: ReportPlanHitlSpec | None = None,
+        outline_planner: ReportOutlinePlannerFn | None = None,
+        on_revise: ReviseHandlerFn | None = None,
+        draft_enricher: DraftEnricherFn | None = None,
+        expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = True,
     ) -> None:
         self._executor = executor
         self._chat_slot = chat_slot
         self._collector = evidence_collector
         self._pdf_client = pdf_client
-        self._default_theme = default_theme
+        cleaned_cap_theme = str(default_theme).strip() if default_theme is not None else ""
+        self._default_theme: str | None = cleaned_cap_theme or None
         self._plan_prompt_builder = plan_prompt_builder
         self._draft_prompt_builder = draft_prompt_builder
         self._chat_options_builder = chat_options_builder
@@ -644,6 +720,10 @@ class ReportCapability:
         self._dispatch_payload_builder = dispatch_payload_builder
         self._max_revisions = max(1, int(max_revisions))
         self._confirm_spec = confirm_spec
+        self._outline_planner = outline_planner
+        self._on_revise = on_revise
+        self._draft_enricher = draft_enricher
+        self._expose_tool_name_in_metadata = expose_tool_name_in_metadata
 
     @property
     def name(self) -> str:
@@ -682,6 +762,12 @@ class ReportCapability:
                 app.register_hook(ReportFastRouteHook(modes=self._modes or None))
         if self._require_confirmation:
             store = self._draft_store or InMemoryHitlDraftStore()
+            inferred_theme = self._default_theme or (
+                self._pdf_client.resolve_effective_theme(None) if self._pdf_client is not None else None
+            )
+            eff_confirm_spec = self._confirm_spec or (
+                ReportPlanHitlSpec(default_theme=inferred_theme) if inferred_theme is not None else None
+            )
 
             def _mark_dispatched(_draft: HitlDraft, _payload: dict[str, Any], ctx: AgentContext) -> None:
                 ctx.extras[_REPORT_DISPATCHED_KEY] = True
@@ -713,7 +799,92 @@ class ReportCapability:
                         merged["locked_outline"] = (
                             "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
                         )
+                if eff_confirm_spec is not None:
+                    if eff_confirm_spec.locked_theme is not None:
+                        merged["theme"] = eff_confirm_spec.locked_theme
+                    elif not merged.get("theme"):
+                        merged["theme"] = eff_confirm_spec.default_theme
+                    if eff_confirm_spec.locked_output_format is not None:
+                        merged["output_format"] = eff_confirm_spec.locked_output_format
                 return merged
+
+            async def _default_outline_revise(
+                draft: HitlDraft,
+                user_values: dict[str, Any],
+                custom_text: str,
+                ctx: AgentContext,
+            ) -> RouteVerdict | None:
+                """无自定义意见时 0-LLM 原地更新草案重发确认卡；有意见时交由 outline_planner 或回流主循环。"""
+                merged_pub = {**draft.public_args, **user_values}
+                if custom_text:
+                    if self._outline_planner is None:
+                        return None
+                    topic = str(merged_pub.get("topic") or draft.title or "专项分析报告")
+                    planned = self._outline_planner(topic, merged_pub, custom_text, ctx)
+                    if inspect.isawaitable(planned):
+                        planned = await planned
+                    if isinstance(planned, ReportOutlineDraft):
+                        planned_outline = str(planned.outline or "").strip()
+                        if planned_outline:
+                            merged_pub["locked_outline"] = planned_outline
+                        if planned.title:
+                            merged_pub["title"] = planned.title
+                        if planned.theme:
+                            merged_pub["theme"] = planned.theme
+                        if planned.output_format:
+                            merged_pub["output_format"] = planned.output_format
+                    else:
+                        planned_text = str(planned or "").strip()
+                        if planned_text:
+                            merged_pub["locked_outline"] = planned_text
+
+                next_draft_id = f"hitl_{draft.task_kind}_{uuid.uuid4().hex[:12]}"
+                next_draft = HitlDraft(
+                    draft_id=next_draft_id,
+                    task_kind=draft.task_kind,
+                    tool_name=draft.tool_name,
+                    user_id=draft.user_id,
+                    conversation_uid=draft.conversation_uid,
+                    mode=draft.mode,
+                    round_num=draft.round_num + 1,
+                    max_revisions=draft.max_revisions,
+                    title=str(merged_pub.get("title") or draft.title),
+                    public_args=merged_pub,
+                    protected_payload=dict(draft.protected_payload),
+                    metadata=dict(draft.metadata),
+                )
+                saved_next = await store.save(next_draft)
+                try:
+                    req = build_report_confirm_request(saved_next, spec=eff_confirm_spec)
+                except Exception:
+                    await store.delete(saved_next.draft_id)
+                    raise
+                next_meta = dict(req.metadata or {})
+                next_meta["taskKind"] = saved_next.task_kind
+                expose = (
+                    self._expose_tool_name_in_metadata(ctx)
+                    if callable(self._expose_tool_name_in_metadata)
+                    else self._expose_tool_name_in_metadata
+                )
+                if expose:
+                    next_meta.setdefault("toolName", saved_next.tool_name)
+                next_meta["round"] = saved_next.round_num
+                next_meta["maxRevisions"] = saved_next.max_revisions
+                next_meta["revisionsExhausted"] = saved_next.round_num >= saved_next.max_revisions
+                eff_opts = (
+                    [opt for opt in req.options if opt.id != "revise"]
+                    if next_meta["revisionsExhausted"]
+                    else list(req.options)
+                )
+                return RouteHitlPause(
+                    request=req.model_copy(
+                        update={
+                            "request_id": saved_next.draft_id,
+                            "options": eff_opts,
+                            "metadata": next_meta,
+                        }
+                    )
+                )
 
             app.register_hook(
                 MultiRoundHitlConfirmHook(
@@ -722,14 +893,17 @@ class ReportCapability:
                     draft_store=store,
                     request_builder=lambda draft, _ctx: build_report_confirm_request(
                         draft,
-                        spec=self._confirm_spec,
+                        spec=eff_confirm_spec,
                     ),
                     confirm_policy=self._confirm_policy,
                     ambiguity_detector=self._ambiguity_detector,
                     protected_arg_keys=self._protected_arg_keys,
                     dispatch_payload_builder=self._dispatch_payload_builder or _default_dispatch_builder,
+                    draft_enricher=self._draft_enricher,
+                    on_revise=self._on_revise or _default_outline_revise,
                     max_revisions=self._max_revisions,
                     modes=self._modes or None,
+                    expose_tool_name_in_metadata=self._expose_tool_name_in_metadata,
                     on_confirmed_dispatch=_mark_dispatched,
                     immediate_reply_builder=lambda _d, payload: (
                         f"已按您确认的大纲提交深度报告任务「{payload.get('title', '专项分析报告')}」，"

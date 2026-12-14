@@ -19,6 +19,13 @@
   - 公开 `sanitize_sheet_name()` 与 `SummaryTableSection`，`StreamingDualSheetWorkbookWriter` 新增 `sheet_max_rows` 原生多 Sheet 懒切换、`row_transformer` 前置热路径及 `camelCase` 分片元信息；
   - 新增零外部依赖 `excel/chunker.py`（`prepare_export_sql`、`PlainSelectContext`、`DateRangeChunkStrategy`、`KeyPrefixBucketChunkStrategy` 与防重行 `stream_chunked_export_rows`）；
   - `GranularityAwareFastlaneGuard` 新增 `preaggregated_classifier` 与跨空间越权拦截，`ExcelExportHitlSpec` 补齐 `build_export_count_sql` 与真实量级估算元数据。
+- **深度报告后处理、大纲 0-LLM 修订与 PDF 主题优先级（`report/` & `pdf/client.py`）**：
+  - 新增 `report/postprocess.py`（严格 `0..3` 空格 CommonMark 围栏状态机、6 个纯函数与 `dataset.source` 全零图识别），固化 Stage-4 执行序；
+  - `ReportCapability` 与 `ReportPlanHitlSpec` 接入 `ReportOutlineDraft`、`ReportOutlinePlannerFn`、0-LLM 手工改大纲重发与主题/格式锁定；
+  - `PdfRenderRequest.theme` 按 `D15` 改型为 `str | None = None`（优先级 `locked_theme > request.theme > default_theme > "formal-report"`），`PdfRenderClient` 新增深合并预设配置与 `strip_loopback_assets=True` 优雅透传。
+- **多轮异步与交付产物体检评测套件（`eval/artifacts.py` & `eval/async_runner.py`）**：
+  - 新增零额外依赖 `XlsxArtifactValidator`、`MarkdownReportValidator`、`PdfArtifactValidator`、`PreviewHtmlValidator`；
+  - 新增 `AsyncMultiTurnEvalRunner`、`InProcessRuntimeEvalTransport`、`RemoteHttpSseEvalTransport` 与 `load_async_eval_cases()`，支持多轮对话、多轮 HITL 脚本、异步等待超时、产物体检及防泄漏清理验证。
 
 ## [1.0.0-beta.6] - 2026-12-14
 

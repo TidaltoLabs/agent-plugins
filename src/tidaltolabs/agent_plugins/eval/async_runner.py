@@ -1,0 +1,907 @@
+"""多轮异步 + HITL 全流程端到端评测引擎（支持进程内 Runtime 与远端 HTTP SSE 双传输）。"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+import httpx
+from tidaltolabs.agent_core import AgentRuntimeApp, CoreError, HitlResolution, TurnInput
+from tidaltolabs.agent_protocol import (
+    AsyncTaskCreatedPayload,
+    AsyncTaskUpdatedPayload,
+    ContentDeltaPayload,
+    DonePayload,
+    ErrorPayload,
+    HitlRequestEventPayload,
+    PhaseChangedPayload,
+    StepEndPayload,
+    StepStartPayload,
+    parse_sse_frame,
+)
+from tidaltolabs.agent_runtime import ArtifactStore, AsyncJobManager, TaskLedgerStore
+
+from tidaltolabs.agent_plugins.eval.artifacts import ArtifactValidationReport
+from tidaltolabs.agent_plugins.eval.runner import EvalCaseResult, EvalSuiteReport
+
+
+@runtime_checkable
+class ArtifactValidatorProtocol(Protocol):
+    """产物体检器最小统一协议。"""
+
+    def validate(self, artifact: bytes | Path | str) -> ArtifactValidationReport: ...
+
+
+CleanupCallbackFn = Callable[[Any, "AsyncEvalResult"], Any]
+LeakDetectorFn = Callable[[Any, "AsyncEvalResult"], bool | str | None | Awaitable[bool | str | None]]
+
+
+@dataclass(frozen=True)
+class AsyncEvalCase:
+    """多轮 + 多轮 HITL + 异步任务产物交付黄金评测用例。"""
+
+    case_id: str
+    turns: tuple[str, ...]
+    mode: str = "default"
+    user_id: str | int = "eval_async"
+    username: str = "eval_async"
+    conversation_uid: str | None = None
+    hitl_responses: tuple[dict[str, Any], ...] = ()
+    expected_substrings: tuple[str, ...] = ()
+    forbidden_substrings: tuple[str, ...] = ()
+    expected_events: tuple[str, ...] = ()
+    expect_task_kind: str | None = None
+    expect_task_status: str | None = "succeeded"
+    artifact_validator: ArtifactValidatorProtocol | None = None
+    timeout_seconds: float = 30.0
+    cleanup_after: bool = True
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AsyncEvalResult:
+    """单个多轮异步评测用例的执行实证报告（支持无损降维转 EvalCaseResult）。"""
+
+    case_id: str
+    passed: bool
+    latency_ms: int
+    turns_executed: int
+    hitl_rounds: int
+    events: tuple[str, ...]
+    response_text: str
+    task_uid: str | None = None
+    task_type: str | None = None
+    task_status: str | None = None
+    storage_key: str | None = None
+    artifact_filename: str | None = None
+    artifact_bytes: bytes | None = None
+    artifact_validation: ArtifactValidationReport | None = None
+    failure_reasons: tuple[str, ...] = ()
+    finish_reason: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    tool_calls: tuple[tuple[str, dict[str, Any]], ...] = ()
+    tool_results: tuple[tuple[str, str], ...] = ()
+    transitions: tuple[dict[str, Any], ...] = ()
+    user_text: str = ""
+    llm_calls: int = 0
+    case_metadata: dict[str, Any] = field(default_factory=dict)
+    cleanup_verified: bool | None = None
+
+    def to_eval_case_result(self) -> EvalCaseResult:
+        """无损桥接为标准 `EvalCaseResult`，直接复用 `EvalRuleEngine` 与基线对比工具。"""
+        return EvalCaseResult(
+            case_id=self.case_id,
+            passed=self.passed,
+            latency_ms=self.latency_ms,
+            finish_reason=self.finish_reason,
+            events=self.events,
+            response_text=self.response_text,
+            prompt_tokens=self.prompt_tokens,
+            cached_tokens=self.cached_tokens,
+            completion_tokens=self.completion_tokens,
+            failure_reasons=self.failure_reasons,
+            telemetry=dict(self.telemetry),
+            user_text=self.user_text,
+            tool_calls=self.tool_calls,
+            tool_results=self.tool_results,
+            transitions=self.transitions,
+            llm_calls=self.llm_calls,
+            case_metadata=dict(self.case_metadata),
+        )
+
+
+@dataclass(frozen=True)
+class AsyncEvalSuiteReport:
+    """多轮异步评测套件汇总报告（支持转换为标准 `EvalSuiteReport`）。"""
+
+    total: int
+    passed: int
+    failed: int
+    pass_rate_pct: float
+    avg_latency_ms: float
+    p95_latency_ms: int
+    cache_hit_pct: float
+    results: tuple[AsyncEvalResult, ...]
+
+    def to_eval_suite_report(self) -> EvalSuiteReport:
+        """转换为标准 `EvalSuiteReport`，可直接输出基线对比与覆盖门禁。"""
+        return EvalSuiteReport(
+            total=self.total,
+            passed=self.passed,
+            failed=self.failed,
+            pass_rate_pct=self.pass_rate_pct,
+            avg_latency_ms=self.avg_latency_ms,
+            p95_latency_ms=self.p95_latency_ms,
+            cache_hit_pct=self.cache_hit_pct,
+            results=tuple(r.to_eval_case_result() for r in self.results),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total": self.total,
+            "passed": self.passed,
+            "failed": self.failed,
+            "passRatePct": self.pass_rate_pct,
+            "avgLatencyMs": self.avg_latency_ms,
+            "p95LatencyMs": self.p95_latency_ms,
+            "cacheHitPct": self.cache_hit_pct,
+            "results": [
+                {
+                    "caseId": r.case_id,
+                    "passed": r.passed,
+                    "latencyMs": r.latency_ms,
+                    "turnsExecuted": r.turns_executed,
+                    "hitlRounds": r.hitl_rounds,
+                    "taskUid": r.task_uid,
+                    "taskStatus": r.task_status,
+                    "artifactFilename": r.artifact_filename,
+                    "cleanupVerified": r.cleanup_verified,
+                    "failureReasons": list(r.failure_reasons),
+                }
+                for r in self.results
+            ],
+        }
+
+    def to_markdown(self) -> str:
+        return self.to_eval_suite_report().to_markdown()
+
+
+class AsyncEvalTransport(Protocol):
+    """多轮异步评测传输层抽象接口（进程内 vs 远端 HTTP SSE 统一驱动）。"""
+
+    async def execute_case(self, case: AsyncEvalCase) -> AsyncEvalResult: ...
+
+
+def _evaluate_common_assertions(
+    case: AsyncEvalCase,
+    *,
+    events: Sequence[str],
+    response_text: str,
+    task_uid: str | None,
+    task_type: str | None,
+    task_status: str | None,
+    artifact_bytes: bytes | None,
+) -> tuple[list[str], ArtifactValidationReport | None]:
+    failures: list[str] = []
+    for ev in case.expected_events:
+        if ev not in events:
+            failures.append(f"缺少预期事件: {ev}")
+    for sub in case.expected_substrings:
+        if sub not in response_text:
+            failures.append(f"响应缺失预期文本: {sub}")
+    for forb in case.forbidden_substrings:
+        if forb in response_text:
+            failures.append(f"响应命中禁止文本: {forb}")
+    if case.expect_task_kind is not None:
+        if task_uid is None:
+            failures.append(f"预期创建异步任务 ({case.expect_task_kind}) 但未捕获 taskUid")
+        elif task_type != case.expect_task_kind:
+            failures.append(f"异步任务类型不匹配: 期望 {case.expect_task_kind}, 实际 {task_type}")
+    if case.expect_task_status is not None and task_uid is not None and task_status != case.expect_task_status:
+        failures.append(f"异步任务终态不匹配: 期望 {case.expect_task_status}, 实际 {task_status}")
+
+    art_rep: ArtifactValidationReport | None = None
+    if case.artifact_validator is not None:
+        if artifact_bytes is None:
+            failures.append("配置了产物体检器但未获取到交付产物字节流")
+        else:
+            art_rep = case.artifact_validator.validate(artifact_bytes)
+            if not art_rep.valid:
+                for iss in art_rep.issues:
+                    if iss.severity == "error":
+                        failures.append(f"[{iss.code}] {iss.message}")
+    return failures, art_rep
+
+
+def _build_hitl_resolution_from_script(request_id: str, cfg: Mapping[str, Any]) -> HitlResolution:
+    action_raw = str(cfg.get("action") or "confirm")
+    action: Any = action_raw if action_raw in {"confirm", "revise", "cancel"} else "confirm"
+    approved_raw = cfg.get("approved")
+    approved = bool(approved_raw) if isinstance(approved_raw, bool) else (action != "cancel")
+    payload = dict(cfg.get("payload") or {}) if isinstance(cfg.get("payload"), Mapping) else {}
+    if "values" in cfg and isinstance(cfg["values"], Mapping) and "values" not in payload:
+        payload["values"] = dict(cfg["values"])
+    sel_id = cfg.get("selectedOptionId") or cfg.get("selected_option_id")
+    custom = cfg.get("customInput") if "customInput" in cfg else cfg.get("custom_input")
+    return HitlResolution(
+        request_id=request_id,
+        selected_option_id=str(sel_id) if sel_id is not None else action_raw,
+        approved=approved,
+        action=action,
+        custom_input=str(custom) if custom is not None else None,
+        payload=payload,
+    )
+
+
+class InProcessRuntimeEvalTransport:
+    """基于进程内 `AgentRuntimeApp` + `AsyncJobManager` + `ArtifactStore` 的零网络评测传输器。"""
+
+    def __init__(
+        self,
+        app: AgentRuntimeApp,
+        *,
+        job_manager: AsyncJobManager | None = None,
+        artifact_store: ArtifactStore | None = None,
+        task_ledger: TaskLedgerStore | None = None,
+        cleanup_callback: CleanupCallbackFn | None = None,
+        leak_detector: LeakDetectorFn | None = None,
+    ) -> None:
+        self._app = app
+        self._job_manager = job_manager
+        self._artifact_store = artifact_store
+        self._task_ledger = task_ledger
+        self._cleanup_callback = cleanup_callback
+        self._leak_detector = leak_detector
+
+    async def execute_case(self, case: AsyncEvalCase) -> AsyncEvalResult:
+        t0 = time.perf_counter()
+        conv_uid = case.conversation_uid or f"conv_{case.case_id}"
+        ctx = self._app.create_context(
+            user_id=case.user_id,
+            username=case.username,
+            mode=case.mode,
+            conversation_uid=conv_uid,
+            turn=TurnInput(message=case.turns[0] if case.turns else "", mode=case.mode, metadata=dict(case.metadata)),
+        )
+        events: list[str] = []
+        chunks: list[str] = []
+        tool_calls: list[tuple[str, dict[str, Any]]] = []
+        tool_results: list[tuple[str, str]] = []
+        transitions: list[dict[str, Any]] = []
+        failures: list[str] = []
+        telemetry: dict[str, Any] = {}
+        finish_reason: str | None = None
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+        llm_calls_counted = 0
+        task_uid: str | None = None
+        task_type: str | None = None
+        task_status: str | None = None
+        storage_key: str | None = None
+        artifact_filename: str | None = None
+        artifact_bytes: bytes | None = None
+        turns_executed = 0
+        hitl_rounds = 0
+        hitl_idx = 0
+
+        async def _consume_one(inp: TurnInput) -> str | None:
+            nonlocal task_uid, task_type, finish_reason, telemetry
+            nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
+            step_names: dict[str, str] = {}
+            ignored_steps: set[str] = set()
+            pending_id: str | None = None
+            async for frame in self._app.run_turn(
+                inp,
+                user_id=case.user_id,
+                username=case.username,
+                conversation_uid=conv_uid,
+            ):
+                events.append(frame.event)
+                p = frame.payload
+                if isinstance(p, ContentDeltaPayload):
+                    chunks.append(p.delta)
+                elif frame.event == "content_reset":
+                    chunks.clear()
+                elif isinstance(p, PhaseChangedPayload):
+                    transitions.append(p.model_dump(by_alias=True, exclude_none=True))
+                    if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
+                        llm_calls_counted += 1
+                elif isinstance(p, HitlRequestEventPayload):
+                    pending_id = p.request_id
+                elif isinstance(p, StepStartPayload):
+                    if p.hidden:
+                        ignored_steps.add(p.step_id)
+                    else:
+                        step_names[p.step_id] = p.tool_name
+                        tool_calls.append((p.tool_name, dict(p.args_summary or {})))
+                elif isinstance(p, StepEndPayload):
+                    if p.step_id not in ignored_steps:
+                        tname = step_names.get(p.step_id, p.step_id)
+                        obs = str(p.summary or p.error_code or ("ok" if p.ok else "err"))
+                        tool_results.append((tname, obs))
+                elif isinstance(p, AsyncTaskCreatedPayload):
+                    task_uid = p.task_uid
+                    task_type = p.task_type
+                    if self._job_manager is not None:
+                        executor = self._app.get_executor(p.task_type)
+                        if executor is not None:
+                            stashed = await self._app.dispatch_payload_store.pop(p.task_uid)
+                            exec_payload = dict(stashed) if stashed is not None else dict(p.summary_payload or {})
+                            await self._job_manager.submit(
+                                handler=executor,
+                                task_type=p.task_type,
+                                title=p.title,
+                                payload=exec_payload,
+                                ctx=ctx,
+                                task_uid=p.task_uid,
+                                emit_created_event=False,
+                            )
+                elif isinstance(p, ErrorPayload):
+                    failures.append(f"[{p.error_code}] {p.message}")
+                elif isinstance(p, DonePayload):
+                    finish_reason = p.finish_reason
+                    telemetry = dict(p.telemetry or {})
+                    usage = p.usage if isinstance(p.usage, Mapping) else {}
+                    prompt_tokens += int(usage.get("promptTokens") or 0)
+                    completion_tokens += int(usage.get("completionTokens") or 0)
+                    cached_tokens += int(usage.get("cachedTokens") or 0)
+            return pending_id
+
+        try:
+            for prompt_msg in case.turns:
+                turns_executed += 1
+                pending_req = await _consume_one(
+                    TurnInput(message=prompt_msg, mode=case.mode, metadata=dict(case.metadata))
+                )
+                while pending_req is not None and hitl_idx < len(case.hitl_responses):
+                    hitl_rounds += 1
+                    res_cfg = case.hitl_responses[hitl_idx]
+                    hitl_idx += 1
+                    resolution = _build_hitl_resolution_from_script(pending_req, res_cfg)
+                    pending_req = await _consume_one(
+                        TurnInput(
+                            message=str(res_cfg.get("message") or ""),
+                            mode=case.mode,
+                            hitl_resolution=resolution,
+                            metadata=dict(case.metadata),
+                        )
+                    )
+
+            if task_uid is not None and self._job_manager is not None:
+                try:
+                    rec = await asyncio.wait_for(
+                        self._job_manager.wait_for(task_uid),
+                        timeout=max(0.05, float(case.timeout_seconds)),
+                    )
+                except asyncio.TimeoutError:
+                    failures.append(f"ASYNC_TASK_TIMEOUT: {task_uid}")
+                    rec = None
+                if rec is not None:
+                    task_status = rec.status
+                    if rec.artifact is not None:
+                        storage_key = rec.artifact.storage_key
+                        artifact_filename = rec.artifact.filename
+                        if self._artifact_store is not None:
+                            _, artifact_bytes = await self._artifact_store.read_bytes(
+                                rec.artifact.storage_key,
+                                expected_owner_id=str(ctx.user_id),
+                            )
+            elif task_uid is not None and self._task_ledger is not None:
+                rec = await self._task_ledger.get_task(task_uid)
+                if rec is not None:
+                    task_status = rec.status
+                    if rec.artifact is not None:
+                        storage_key = rec.artifact.storage_key
+                        artifact_filename = rec.artifact.filename
+                        if self._artifact_store is not None:
+                            _, artifact_bytes = await self._artifact_store.read_bytes(
+                                rec.artifact.storage_key,
+                                expected_owner_id=str(ctx.user_id),
+                            )
+        except Exception as exc:
+            failures.append(f"异常中断: {type(exc).__name__}: {exc}")
+
+        response_text = "".join(chunks)
+        common_fails, art_rep = _evaluate_common_assertions(
+            case,
+            events=events,
+            response_text=response_text,
+            task_uid=task_uid,
+            task_type=task_type,
+            task_status=task_status,
+            artifact_bytes=artifact_bytes,
+        )
+        failures.extend(common_fails)
+
+        prelim_result = AsyncEvalResult(
+            case_id=case.case_id,
+            passed=len(failures) == 0,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            turns_executed=turns_executed,
+            hitl_rounds=hitl_rounds,
+            events=tuple(events),
+            response_text=response_text,
+            task_uid=task_uid,
+            task_type=task_type,
+            task_status=task_status,
+            storage_key=storage_key,
+            artifact_filename=artifact_filename,
+            artifact_bytes=artifact_bytes,
+            artifact_validation=art_rep,
+            failure_reasons=tuple(failures),
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            telemetry=telemetry,
+            tool_calls=tuple(tool_calls),
+            tool_results=tuple(tool_results),
+            transitions=tuple(transitions),
+            user_text=case.turns[0] if case.turns else "",
+            llm_calls=max(llm_calls_counted, int(telemetry.get("llmCalls") or 0)),
+            case_metadata=dict(case.metadata),
+        )
+
+        cleanup_ok: bool | None = None
+        if case.cleanup_after:
+            try:
+                if self._cleanup_callback is not None:
+                    cb_res = self._cleanup_callback(ctx, prelim_result)
+                    if inspect.isawaitable(cb_res):
+                        await cb_res
+                elif storage_key is not None and self._artifact_store is not None:
+                    await self._artifact_store.delete(storage_key)
+
+                if self._leak_detector is not None:
+                    leak_res = self._leak_detector(ctx, prelim_result)
+                    if inspect.isawaitable(leak_res):
+                        leak_res = await leak_res
+                    if leak_res is True:
+                        cleanup_ok = False
+                        failures.append("LEAK_DETECTED: 清理后检测到残留对象或资源泄漏")
+                    elif isinstance(leak_res, str) and leak_res.strip():
+                        cleanup_ok = False
+                        failures.append(f"LEAK_DETECTED: {leak_res.strip()}")
+                    else:
+                        cleanup_ok = True
+                else:
+                    cleanup_ok = True
+            except Exception as exc:
+                cleanup_ok = False
+                failures.append(f"CLEANUP_ERROR: {type(exc).__name__}: {exc}")
+
+        return AsyncEvalResult(
+            case_id=prelim_result.case_id,
+            passed=len(failures) == 0,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            turns_executed=turns_executed,
+            hitl_rounds=hitl_rounds,
+            events=tuple(events),
+            response_text=response_text,
+            task_uid=task_uid,
+            task_type=task_type,
+            task_status=task_status,
+            storage_key=storage_key,
+            artifact_filename=artifact_filename,
+            artifact_bytes=artifact_bytes,
+            artifact_validation=art_rep,
+            failure_reasons=tuple(failures),
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            telemetry=telemetry,
+            tool_calls=tuple(tool_calls),
+            tool_results=tuple(tool_results),
+            transitions=tuple(transitions),
+            user_text=prelim_result.user_text,
+            llm_calls=prelim_result.llm_calls,
+            case_metadata=dict(case.metadata),
+            cleanup_verified=cleanup_ok,
+        )
+
+
+class RemoteHttpSseEvalTransport:
+    """面向远端 FastAPI / HTTP SSE 服务端的跨进程多轮异步评测传输器（支持轮询超时与防泄漏校验）。"""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        stream_path: str = "/runs/stream",
+        task_status_path: str = "/tasks/{task_uid}",
+        artifact_download_path: str = "/artifacts/{storage_key}",
+        headers: Mapping[str, str] | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        poll_interval_seconds: float = 0.05,
+        cleanup_callback: CleanupCallbackFn | None = None,
+        leak_detector: LeakDetectorFn | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._stream_path = stream_path if stream_path.startswith("/") else f"/{stream_path}"
+        self._task_status_path = task_status_path
+        self._artifact_download_path = artifact_download_path
+        self._headers = dict(headers or {})
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=60.0)
+        self._poll_interval = max(0.01, float(poll_interval_seconds))
+        self._cleanup_callback = cleanup_callback
+        self._leak_detector = leak_detector
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def execute_case(self, case: AsyncEvalCase) -> AsyncEvalResult:
+        t0 = time.perf_counter()
+        events: list[str] = []
+        chunks: list[str] = []
+        tool_calls: list[tuple[str, dict[str, Any]]] = []
+        tool_results: list[tuple[str, str]] = []
+        transitions: list[dict[str, Any]] = []
+        failures: list[str] = []
+        telemetry: dict[str, Any] = {}
+        finish_reason: str | None = None
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+        llm_calls_counted = 0
+        task_uid: str | None = None
+        task_type: str | None = None
+        task_status: str | None = None
+        storage_key: str | None = None
+        artifact_filename: str | None = None
+        artifact_bytes: bytes | None = None
+        turns_executed = 0
+        hitl_rounds = 0
+        hitl_idx = 0
+        conv_uid = case.conversation_uid or f"conv_{case.case_id}"
+
+        async def _post_sse(body: dict[str, Any]) -> str | None:
+            nonlocal task_uid, task_type, finish_reason, telemetry
+            nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
+            pending_id: str | None = None
+            step_names: dict[str, str] = {}
+            ignored: set[str] = set()
+            url = f"{self._base_url}{self._stream_path}"
+            async with self._client.stream("POST", url, json=body, headers=self._headers) as resp:
+                if resp.status_code >= 400:
+                    failures.append(f"HTTP 状态异常: {resp.status_code}")
+                    return None
+                block_lines: list[str] = []
+
+                def _consume(raw_block: str) -> None:
+                    nonlocal pending_id, task_uid, task_type, finish_reason, telemetry
+                    nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
+                    if raw_block.startswith(":"):
+                        return
+                    frame = parse_sse_frame(raw_block)
+                    events.append(frame.event)
+                    p = frame.payload
+                    if isinstance(p, ContentDeltaPayload):
+                        chunks.append(p.delta)
+                    elif frame.event == "content_reset":
+                        chunks.clear()
+                    elif isinstance(p, PhaseChangedPayload):
+                        transitions.append(p.model_dump(by_alias=True, exclude_none=True))
+                        if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
+                            llm_calls_counted += 1
+                    elif isinstance(p, HitlRequestEventPayload):
+                        pending_id = p.request_id
+                    elif isinstance(p, StepStartPayload):
+                        if p.hidden:
+                            ignored.add(p.step_id)
+                        else:
+                            step_names[p.step_id] = p.tool_name
+                            tool_calls.append((p.tool_name, dict(p.args_summary or {})))
+                    elif isinstance(p, StepEndPayload):
+                        if p.step_id not in ignored:
+                            tool_results.append(
+                                (step_names.get(p.step_id, p.step_id), str(p.summary or p.error_code or "ok"))
+                            )
+                    elif isinstance(p, AsyncTaskCreatedPayload):
+                        task_uid = p.task_uid
+                        task_type = p.task_type
+                    elif isinstance(p, AsyncTaskUpdatedPayload):
+                        if p.task_uid == task_uid and p.status in {"succeeded", "failed", "cancelled"}:
+                            pass
+                    elif isinstance(p, ErrorPayload):
+                        failures.append(f"[{p.error_code}] {p.message}")
+                    elif isinstance(p, DonePayload):
+                        finish_reason = p.finish_reason
+                        telemetry = dict(p.telemetry or {})
+                        usage = p.usage if isinstance(p.usage, Mapping) else {}
+                        prompt_tokens += int(usage.get("promptTokens") or 0)
+                        completion_tokens += int(usage.get("completionTokens") or 0)
+                        cached_tokens += int(usage.get("cachedTokens") or 0)
+
+                async for ln in resp.aiter_lines():
+                    if ln.startswith(":"):
+                        continue
+                    if ln == "":
+                        if block_lines:
+                            _consume("\n".join(block_lines))
+                            block_lines.clear()
+                    else:
+                        block_lines.append(ln)
+                if block_lines:
+                    _consume("\n".join(block_lines))
+            return pending_id
+
+        try:
+            for msg in case.turns:
+                turns_executed += 1
+                pending_req = await _post_sse(
+                    {
+                        "message": msg,
+                        "mode": case.mode,
+                        "conversationUid": conv_uid,
+                        "metadata": dict(case.metadata),
+                    }
+                )
+                while pending_req is not None and hitl_idx < len(case.hitl_responses):
+                    hitl_rounds += 1
+                    res_cfg = case.hitl_responses[hitl_idx]
+                    hitl_idx += 1
+                    resolution = _build_hitl_resolution_from_script(pending_req, res_cfg)
+                    pending_req = await _post_sse(
+                        {
+                            "message": str(res_cfg.get("message") or ""),
+                            "mode": case.mode,
+                            "conversationUid": conv_uid,
+                            "hitlResolution": {
+                                "requestId": resolution.request_id,
+                                "selectedOptionId": resolution.selected_option_id,
+                                "approved": resolution.approved,
+                                "action": resolution.action,
+                                "customInput": resolution.custom_input,
+                                "payload": dict(resolution.payload),
+                            },
+                        }
+                    )
+
+            if task_uid is not None:
+                deadline = time.monotonic() + max(0.05, float(case.timeout_seconds))
+                status_url = f"{self._base_url}{self._task_status_path.format(task_uid=task_uid)}"
+                while True:
+                    st_resp = await self._client.get(status_url, headers=self._headers)
+                    if st_resp.status_code >= 400:
+                        failures.append(f"查询任务状态失败: HTTP {st_resp.status_code}")
+                        break
+                    st_doc = st_resp.json()
+                    task_status = str(st_doc.get("status") or "")
+                    if task_status in {"succeeded", "failed", "cancelled"}:
+                        art = st_doc.get("artifact")
+                        if isinstance(art, Mapping):
+                            raw_sk = art.get("storageKey") if "storageKey" in art else art.get("storage_key")
+                            storage_key = str(raw_sk) if raw_sk else None
+                            raw_fn = art.get("filename")
+                            artifact_filename = str(raw_fn) if raw_fn else None
+                        break
+                    if time.monotonic() >= deadline:
+                        failures.append(f"ASYNC_TASK_TIMEOUT: 轮询 {task_uid} 超时")
+                        break
+                    await asyncio.sleep(self._poll_interval)
+
+                if storage_key:
+                    dl_url = f"{self._base_url}{self._artifact_download_path.format(storage_key=storage_key)}"
+                    dl_resp = await self._client.get(dl_url, headers=self._headers)
+                    if dl_resp.status_code >= 400:
+                        failures.append(f"下载产物失败: HTTP {dl_resp.status_code}")
+                    else:
+                        artifact_bytes = dl_resp.content
+        except Exception as exc:
+            failures.append(f"远端评测异常: {type(exc).__name__}: {exc}")
+
+        response_text = "".join(chunks)
+        common_fails, art_rep = _evaluate_common_assertions(
+            case,
+            events=events,
+            response_text=response_text,
+            task_uid=task_uid,
+            task_type=task_type,
+            task_status=task_status,
+            artifact_bytes=artifact_bytes,
+        )
+        failures.extend(common_fails)
+
+        prelim = AsyncEvalResult(
+            case_id=case.case_id,
+            passed=len(failures) == 0,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            turns_executed=turns_executed,
+            hitl_rounds=hitl_rounds,
+            events=tuple(events),
+            response_text=response_text,
+            task_uid=task_uid,
+            task_type=task_type,
+            task_status=task_status,
+            storage_key=storage_key,
+            artifact_filename=artifact_filename,
+            artifact_bytes=artifact_bytes,
+            artifact_validation=art_rep,
+            failure_reasons=tuple(failures),
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            telemetry=telemetry,
+            tool_calls=tuple(tool_calls),
+            tool_results=tuple(tool_results),
+            transitions=tuple(transitions),
+            user_text=case.turns[0] if case.turns else "",
+            llm_calls=max(llm_calls_counted, int(telemetry.get("llmCalls") or 0)),
+            case_metadata=dict(case.metadata),
+        )
+
+        cleanup_ok: bool | None = None
+        if case.cleanup_after:
+            try:
+                if self._cleanup_callback is not None:
+                    cb_res = self._cleanup_callback(conv_uid, prelim)
+                    if inspect.isawaitable(cb_res):
+                        await cb_res
+                if self._leak_detector is not None:
+                    leak_res = self._leak_detector(conv_uid, prelim)
+                    if inspect.isawaitable(leak_res):
+                        leak_res = await leak_res
+                    if leak_res is True:
+                        cleanup_ok = False
+                        failures.append("LEAK_DETECTED: 远端清理后仍检测到残留对象")
+                    elif isinstance(leak_res, str) and leak_res.strip():
+                        cleanup_ok = False
+                        failures.append(f"LEAK_DETECTED: {leak_res.strip()}")
+                    else:
+                        cleanup_ok = True
+                else:
+                    cleanup_ok = True
+            except Exception as exc:
+                cleanup_ok = False
+                failures.append(f"CLEANUP_ERROR: {type(exc).__name__}: {exc}")
+
+        return AsyncEvalResult(
+            case_id=prelim.case_id,
+            passed=len(failures) == 0,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            turns_executed=turns_executed,
+            hitl_rounds=hitl_rounds,
+            events=tuple(events),
+            response_text=response_text,
+            task_uid=task_uid,
+            task_type=task_type,
+            task_status=task_status,
+            storage_key=storage_key,
+            artifact_filename=artifact_filename,
+            artifact_bytes=artifact_bytes,
+            artifact_validation=art_rep,
+            failure_reasons=tuple(failures),
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            telemetry=telemetry,
+            tool_calls=tuple(tool_calls),
+            tool_results=tuple(tool_results),
+            transitions=tuple(transitions),
+            user_text=prelim.user_text,
+            llm_calls=prelim.llm_calls,
+            case_metadata=dict(case.metadata),
+            cleanup_verified=cleanup_ok,
+        )
+
+
+class AsyncMultiTurnEvalRunner:
+    """多轮异步 + HITL 并发黄金评测运行器。"""
+
+    def __init__(self, transport: AsyncEvalTransport, *, concurrency: int = 2) -> None:
+        self._transport = transport
+        self._concurrency = max(1, int(concurrency))
+
+    async def run(self, cases: Sequence[AsyncEvalCase]) -> AsyncEvalSuiteReport:
+        sem = asyncio.Semaphore(self._concurrency)
+
+        async def _run_one(c: AsyncEvalCase) -> AsyncEvalResult:
+            async with sem:
+                return await self._transport.execute_case(c)
+
+        results = tuple(await asyncio.gather(*(_run_one(c) for c in cases)))
+        total = len(results)
+        passed = sum(1 for r in results if r.passed)
+        failed = total - passed
+        latencies = sorted(r.latency_ms for r in results)
+        avg_lat = round(sum(latencies) / total, 2) if total else 0.0
+        p95_idx = min(total - 1, max(0, int(total * 0.95) - 1)) if total else 0
+        p95_lat = latencies[p95_idx] if latencies else 0
+        total_prompt = sum(r.prompt_tokens for r in results)
+        total_cached = sum(r.cached_tokens for r in results)
+        cache_pct = round(total_cached / total_prompt * 100.0, 2) if total_prompt > 0 else 0.0
+
+        return AsyncEvalSuiteReport(
+            total=total,
+            passed=passed,
+            failed=failed,
+            pass_rate_pct=round(passed / total * 100.0, 2) if total else 100.0,
+            avg_latency_ms=avg_lat,
+            p95_latency_ms=p95_lat,
+            cache_hit_pct=cache_pct,
+            results=results,
+        )
+
+
+def load_async_eval_cases(directory: str | Path) -> list[AsyncEvalCase]:
+    """从 YAML 目录批量加载多轮异步黄金测试用例（按文件名升序排列）。"""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise CoreError(
+            "EVAL_DEPENDENCY_MISSING",
+            "加载 YAML 评测用例需要 pyyaml，请执行 `pip install tidaltolabs-agent-plugins[eval]`。",
+            status_code=500,
+        ) from exc
+
+    root = Path(directory)
+    if not root.is_dir():
+        return []
+    cases: list[AsyncEvalCase] = []
+    files = sorted([*root.glob("*.yaml"), *root.glob("*.yml")])
+    for fp in files:
+        doc = yaml.safe_load(fp.read_text(encoding="utf-8"))
+        if not doc:
+            continue
+        raw_list = doc if isinstance(doc, list) else (doc.get("cases", [doc]) if isinstance(doc, Mapping) else [])
+        for idx, raw in enumerate(raw_list, start=1):
+            if not isinstance(raw, Mapping):
+                continue
+            raw_turns = raw.get("turns")
+            if isinstance(raw_turns, Sequence) and not isinstance(raw_turns, (str, bytes)):
+                turns = tuple(str(t) for t in raw_turns)
+            elif raw.get("prompt"):
+                turns = (str(raw["prompt"]),)
+            else:
+                continue
+            raw_hitl = raw.get("hitl_responses") or raw.get("hitlResponses") or ()
+            hitl_resps = tuple(dict(r) for r in raw_hitl if isinstance(r, Mapping))
+            cases.append(
+                AsyncEvalCase(
+                    case_id=str(raw.get("case_id") or raw.get("id") or f"{fp.stem}_{idx}"),
+                    turns=turns,
+                    mode=str(raw.get("mode") or "default"),
+                    user_id=raw.get("user_id") or "eval_async",
+                    username=str(raw.get("username") or "eval_async"),
+                    conversation_uid=str(raw["conversation_uid"]) if raw.get("conversation_uid") else None,
+                    hitl_responses=hitl_resps,
+                    expected_substrings=tuple(str(x) for x in (raw.get("expected_substrings") or ())),
+                    forbidden_substrings=tuple(str(x) for x in (raw.get("forbidden_substrings") or ())),
+                    expected_events=tuple(str(x) for x in (raw.get("expected_events") or ())),
+                    expect_task_kind=str(raw["expect_task_kind"]) if raw.get("expect_task_kind") else None,
+                    expect_task_status=str(raw.get("expect_task_status") or "succeeded"),
+                    timeout_seconds=float(raw.get("timeout_seconds") or 30.0),
+                    cleanup_after=bool(raw.get("cleanup_after", True)),
+                    metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {},
+                )
+            )
+    return cases
+
+
+__all__ = [
+    "ArtifactValidatorProtocol",
+    "AsyncEvalCase",
+    "AsyncEvalResult",
+    "AsyncEvalSuiteReport",
+    "AsyncEvalTransport",
+    "AsyncMultiTurnEvalRunner",
+    "CleanupCallbackFn",
+    "InProcessRuntimeEvalTransport",
+    "LeakDetectorFn",
+    "RemoteHttpSseEvalTransport",
+    "load_async_eval_cases",
+]
