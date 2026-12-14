@@ -327,6 +327,38 @@ class GoldenEvalRunner:
         self._trace_collector = trace_collector
         self._judge_timeout_seconds = max(0.05, float(judge_timeout_seconds))
 
+        self._collector_lock = asyncio.Lock()
+        self._collector_refcounts: dict[int, int] = {}
+        self._preexisting_collectors: set[int] = set()
+
+    async def _acquire_collector(self, collector: DecisionTraceCollector, *, managed: bool) -> None:
+        """按引用计数挂载追踪监听器；对外部传入的 collector 保持幂等挂载且不擅自卸载。"""
+        async with self._collector_lock:
+            cid = id(collector)
+            if not managed:
+                self._preexisting_collectors.add(cid)
+                self._app.kernel.add_transition_listener(collector)
+                return
+            cnt = self._collector_refcounts.get(cid, 0)
+            if cnt == 0:
+                self._app.kernel.add_transition_listener(collector)
+            self._collector_refcounts[cid] = cnt + 1
+
+    async def _release_collector(self, collector: DecisionTraceCollector, *, managed: bool) -> None:
+        """仅当由本 Runner 自管且并发计数归零时才卸载监听器，避免误拆预注册或并发中监听。"""
+        if not managed:
+            return
+        async with self._collector_lock:
+            cid = id(collector)
+            if cid in self._preexisting_collectors:
+                return
+            cnt = self._collector_refcounts.get(cid, 0)
+            if cnt <= 1:
+                self._collector_refcounts.pop(cid, None)
+                self._app.kernel.remove_transition_listener(collector)
+            else:
+                self._collector_refcounts[cid] = cnt - 1
+
     async def _run_one(
         self,
         case: EvalCase,
@@ -354,10 +386,10 @@ class GoldenEvalRunner:
             node_errors: list[dict[str, Any]] = []
             llm_calls_counted = 0
 
-            attached_locally = suite_collector is None
+            managed_locally = suite_collector is None and self._trace_collector is None
             collector = suite_collector or self._trace_collector or DecisionTraceCollector()
-            if attached_locally:
-                self._app.kernel.add_transition_listener(collector)
+            if suite_collector is None:
+                await self._acquire_collector(collector, managed=managed_locally)
 
             try:
                 async for frame in self._app.run_turn(
@@ -378,7 +410,7 @@ class GoldenEvalRunner:
                     elif isinstance(frame.payload, HitlRequestEventPayload):
                         pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                     elif isinstance(frame.payload, StepStartPayload):
-                        if frame.payload.is_meta or frame.payload.hidden:
+                        if frame.payload.hidden:
                             ignored_step_ids.add(frame.payload.step_id)
                         else:
                             step_names[frame.payload.step_id] = frame.payload.tool_name
@@ -403,8 +435,8 @@ class GoldenEvalRunner:
                 node_errors.append({"node": type(exc).__name__, "err": str(exc)})
                 failures.append(f"运行抛出未捕获异常: {exc}")
             finally:
-                if attached_locally:
-                    self._app.kernel.remove_transition_listener(collector)
+                if suite_collector is None:
+                    await self._release_collector(collector, managed=managed_locally)
 
             collected_events = tuple(dict(item) for item in summarize_trace_events(collector.get_events(run_id)))
             telem_llm_calls = int(telemetry.get("llmCalls") or 0)
@@ -436,14 +468,15 @@ class GoldenEvalRunner:
     async def run(self, cases: list[EvalCase] | tuple[EvalCase, ...]) -> EvalSuiteReport:
         """执行全部黄金评测用例并返回聚合报告（suite 级复用单一 DecisionTraceCollector 监听器）。"""
         sem = asyncio.Semaphore(self._concurrency)
+        managed_suite = self._trace_collector is None
         suite_collector = self._trace_collector or DecisionTraceCollector()
-        self._app.kernel.add_transition_listener(suite_collector)
+        await self._acquire_collector(suite_collector, managed=managed_suite)
         try:
             results = list(
                 await asyncio.gather(*(self._run_one(c, sem, suite_collector=suite_collector) for c in cases))
             )
         finally:
-            self._app.kernel.remove_transition_listener(suite_collector)
+            await self._release_collector(suite_collector, managed=managed_suite)
 
         total = len(results)
         passed = sum(1 for r in results if r.passed)
@@ -699,7 +732,7 @@ class RemoteSseEvalRunner:
                             elif isinstance(frame.payload, HitlRequestEventPayload):
                                 pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                             elif isinstance(frame.payload, StepStartPayload):
-                                if frame.payload.is_meta or frame.payload.hidden:
+                                if frame.payload.hidden:
                                     ignored_step_ids.add(frame.payload.step_id)
                                 else:
                                     step_names[frame.payload.step_id] = frame.payload.tool_name

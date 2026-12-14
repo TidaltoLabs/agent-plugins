@@ -9,6 +9,7 @@ from typing import Any
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
+    CoreError,
     ToolResult,
     ToolRiskLevel,
     TurnInput,
@@ -35,6 +36,21 @@ from tidaltolabs.agent_plugins._version import __version__
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_bool_flag(raw: Any) -> bool | None:
+    """严格解析布尔开关，避免 `bool(\"false\") is True` 类误判。"""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+        if norm in {"false", "0", "no", "off"}:
+            return False
+    return None
 
 
 def build_headless_schedule_trigger(
@@ -107,6 +123,7 @@ def build_headless_schedule_trigger(
                     "hitl_paused",
                     "disambiguation_required",
                     "refused",
+                    "cancelled",
                     "circuit_breaker",
                     "error",
                 }:
@@ -216,6 +233,31 @@ class SchedulerCapability:
             title="创建定时任务",
         )
         async def schedule_create_job(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                return ToolResult(
+                    ok=False,
+                    error_code="INVALID_SCHEDULE",
+                    error_message="定时任务指令 prompt 不能为空。",
+                )
+            target_mode = str(args.get("mode") or ctx.mode or "default").strip() or "default"
+            try:
+                mode_spec = app.get_mode(target_mode)
+            except (CoreError, KeyError):
+                return ToolResult(
+                    ok=False,
+                    error_code="INVALID_SCHEDULE",
+                    error_message=f"未注册的执行模式: {target_mode!r}",
+                )
+            try:
+                mode_spec.access_policy.check_mode_access(mode_spec.name, ctx.principal)
+            except Exception as exc:
+                return ToolResult(
+                    ok=False,
+                    error_code="MODE_ACCESS_DENIED",
+                    error_message=f"无权使用模式 {mode_spec.name!r} 创建定时任务: {exc}",
+                )
+
             raw_cron = str(args.get("cron_expr") or "").strip() or None
             tz_name = str(args.get("timezone") or "UTC").strip() or "UTC"
             job_uid = f"job_{uuid.uuid4().hex[:10]}"
@@ -232,8 +274,8 @@ class SchedulerCapability:
                         timezone=tz_name,
                         next_run_at=next_run,
                         enabled=True,
-                        mode=str(args.get("mode") or ctx.mode or "default"),
-                        prompt=str(args.get("prompt") or ""),
+                        mode=mode_spec.name,
+                        prompt=prompt,
                         owner_id=str(ctx.user_id),
                         principal=str(ctx.principal) if ctx.principal is not None else None,
                     )
@@ -262,8 +304,8 @@ class SchedulerCapability:
                         timezone=tz_name,
                         next_run_at=now + timedelta(seconds=interval),
                         enabled=True,
-                        mode=str(args.get("mode") or ctx.mode or "default"),
-                        prompt=str(args.get("prompt") or ""),
+                        mode=mode_spec.name,
+                        prompt=prompt,
                         owner_id=str(ctx.user_id),
                         principal=str(ctx.principal) if ctx.principal is not None else None,
                     )
@@ -301,7 +343,13 @@ class SchedulerCapability:
         )
         async def schedule_toggle_job(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
             job_uid = str(args.get("job_uid") or "")
-            enabled = bool(args.get("enabled"))
+            enabled = _parse_bool_flag(args.get("enabled"))
+            if enabled is None:
+                return ToolResult(
+                    ok=False,
+                    error_code="INVALID_ARGUMENT",
+                    error_message="enabled 必须为有效的布尔值（true/false）。",
+                )
             owner = str(ctx.user_id)
             try:
                 updated = await self._store.toggle_job(job_uid, enabled=enabled, owner_id=owner)

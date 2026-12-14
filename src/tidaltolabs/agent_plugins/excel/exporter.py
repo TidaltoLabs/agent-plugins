@@ -336,8 +336,8 @@ class RichCoverageProfiler:
                         "column": h,
                         "min": self._period_min[i],
                         "max": self._period_max[i],
-                        "distinct_count": len(self._period_distinct[i]),
-                        "distinct_overflow": self._period_overflow[i],
+                        "distinctCount": len(self._period_distinct[i]),
+                        "distinctOverflow": self._period_overflow[i],
                     }
                 )
 
@@ -352,8 +352,8 @@ class RichCoverageProfiler:
                 dims.append(
                     {
                         "column": h,
-                        "distinct_count": distinct_cnt,
-                        "top_values": [
+                        "distinctCount": distinct_cnt,
+                        "topValues": [
                             {"value": k, "count": v, "pct": round(v / total * 100.0, 1)}
                             for k, v in top_items
                         ],
@@ -365,9 +365,9 @@ class RichCoverageProfiler:
         completeness = [
             {
                 "column": h,
-                "non_null": self.non_null_counts[i],
-                "null_count": max(0, total - self.non_null_counts[i]),
-                "non_null_rate": round(self.non_null_counts[i] / total * 100.0, 1) if total > 0 else 0.0,
+                "nonNull": self.non_null_counts[i],
+                "nullCount": max(0, total - self.non_null_counts[i]),
+                "nonNullRate": round(self.non_null_counts[i] / total * 100.0, 1) if total > 0 else 0.0,
             }
             for i, h in enumerate(self.display_headers)
         ]
@@ -386,14 +386,14 @@ class RichCoverageProfiler:
         if periods:
             p0 = periods[0]
             span = f"{p0['min']} 至 {p0['max']}" if p0["min"] != p0["max"] else str(p0["min"])
-            cnt_txt = f"{p0['distinct_count']}+ 个周期" if p0["distinct_overflow"] else f"{p0['distinct_count']} 个"
+            cnt_txt = f"{p0['distinctCount']}+ 个周期" if p0["distinctOverflow"] else f"{p0['distinctCount']} 个"
             period_brief = f"{p0['column']}覆盖 {span}（共 {cnt_txt}）"
 
         dim_brief = ""
         if dims:
             d0 = dims[0]
-            top_str = "、".join(f"{it['value']}({it['count']})" for it in d0["top_values"][:3])
-            dim_brief = f"{d0['column']}共 {d0['distinct_count']} 项（主要：{top_str}）"
+            top_str = "、".join(f"{it['value']}({it['count']})" for it in d0["topValues"][:3])
+            dim_brief = f"{d0['column']}共 {d0['distinctCount']} 项（主要：{top_str}）"
 
         safe_space = (
             self._scope_sanitizer(space_name)
@@ -402,22 +402,33 @@ class RichCoverageProfiler:
         )
         return {
             "title": title,
-            "space_name": safe_space,
-            "generated_at_cst": ts.strftime("%Y-%m-%d %H:%M:%S (UTC+8)"),
-            "row_count": total,
-            "col_count": self.col_count,
+            "spaceName": safe_space,
+            "generatedAtCst": ts.strftime("%Y-%m-%d %H:%M:%S (UTC+8)"),
+            "rowCount": total,
+            "colCount": self.col_count,
             "truncated": bool(truncated),
-            "max_rows_limit": int(max_rows_limit),
-            "limit_mode": limit_mode,
-            "top_n_limit": int(top_n_limit) if top_n_limit else None,
-            "caliber_note": caliber_note,
-            "period_coverage": periods,
-            "dimension_distributions": dims,
-            "column_completeness": completeness,
-            "masked_columns": [str(m) for m in masked_headers if m],
-            "period_brief": period_brief,
-            "dimension_brief": dim_brief,
+            "maxRowsLimit": int(max_rows_limit),
+            "limitMode": limit_mode,
+            "topNLimit": int(top_n_limit) if top_n_limit else None,
+            "caliberNote": caliber_note,
+            "periodCoverage": periods,
+            "dimensionDistributions": dims,
+            "columnCompleteness": completeness,
+            "maskedColumns": [str(m) for m in masked_headers if m],
+            "periodBrief": period_brief,
+            "dimensionBrief": dim_brief,
         }
+
+
+def _sanitize_sheet_name(name: str, *, fallback: str = "Sheet") -> str:
+    """清洗 Excel 工作表标签名：去除非法字符、首尾单引号，限制 31 字符内并支持空回退。"""
+    cleaned = re.sub(r"[\\/?*\[\]:]+", "_", str(name or "")).strip("' ")
+    if len(cleaned) > 31:
+        cleaned = cleaned[:31].rstrip("' ")
+    if not cleaned:
+        fb = re.sub(r"[\\/?*\[\]:]+", "_", str(fallback or "Sheet")).strip("' ")[:31]
+        return fb or "Sheet"
+    return cleaned
 
 
 class StreamingDualSheetWorkbookWriter:
@@ -462,8 +473,10 @@ class StreamingDualSheetWorkbookWriter:
         )
         self.max_rows_limit = int(max_rows_limit)
         self.limit_meta = dict(limit_meta or {})
-        self._data_sheet_name = str(data_sheet_name or "数据明细")[:31]
-        self._summary_sheet_name = str(summary_sheet_name or "数据说明与覆盖摘要")[:31]
+        self._data_sheet_name = _sanitize_sheet_name(data_sheet_name, fallback="数据明细")
+        self._summary_sheet_name = _sanitize_sheet_name(summary_sheet_name, fallback="数据说明与覆盖摘要")
+        if self._summary_sheet_name == self._data_sheet_name:
+            self._summary_sheet_name = _sanitize_sheet_name(f"{self._summary_sheet_name[:28]}_摘要", fallback="摘要")
         self._escape_formulas = escape_formulas
         self.masked_set = {str(m).strip() for m in masked_headers if str(m).strip()}
         self.masked_set_lower = {m.lower() for m in self.masked_set}
@@ -592,18 +605,18 @@ class StreamingDualSheetWorkbookWriter:
         r += 1
 
         masked_text = (
-            "、".join(summary["masked_columns"])
-            if summary["masked_columns"]
+            "、".join(summary["maskedColumns"])
+            if summary["maskedColumns"]
             else "无敏感字段脱敏（已按当前账号数据域权限受控导出）"
         )
         overview_rows = [
             ("报表业务名称", summary["title"]),
-            ("所属业务主题", summary["space_name"]),
-            ("生成时间", summary["generated_at_cst"]),
-            ("导出总行数", f"{summary['row_count']:,} 行"),
-            ("导出字段数", f"{summary['col_count']} 列"),
-            ("量级与口径说明", summary["caliber_note"]),
-            ("时间周期覆盖", summary["period_brief"]),
+            ("所属业务主题", summary["spaceName"]),
+            ("生成时间", summary["generatedAtCst"]),
+            ("导出总行数", f"{summary['rowCount']:,} 行"),
+            ("导出字段数", f"{summary['colCount']} 列"),
+            ("量级与口径说明", summary["caliberNote"]),
+            ("时间周期覆盖", summary["periodBrief"]),
             ("脱敏保护说明", masked_text),
         ]
         for k, v in overview_rows:
@@ -611,7 +624,7 @@ class StreamingDualSheetWorkbookWriter:
             ws.write_string(r, 1, self._safe_summary_text(v), self._cell_fmt)
             r += 1
 
-        if summary["period_coverage"]:
+        if summary["periodCoverage"]:
             r += 1
             ws.write_string(r, 0, "二、时间周期覆盖明细", self._sec_fmt)
             ws.write_blank(r, 1, None, self._sec_fmt)
@@ -621,15 +634,15 @@ class StreamingDualSheetWorkbookWriter:
             for ci, label in enumerate(("周期字段", "起始值", "结束值", "覆盖周期数")):
                 ws.write_string(r, ci, label, self._hdr_fmt)
             r += 1
-            for p in summary["period_coverage"]:
-                cnt_s = f"{p['distinct_count']}+ 个" if p["distinct_overflow"] else f"{p['distinct_count']} 个"
+            for p in summary["periodCoverage"]:
+                cnt_s = f"{p['distinctCount']}+ 个" if p["distinctOverflow"] else f"{p['distinctCount']} 个"
                 ws.write_string(r, 0, self._safe_summary_text(p["column"]), self._cell_fmt)
                 ws.write_string(r, 1, self._safe_summary_text(p["min"]), self._cell_fmt)
                 ws.write_string(r, 2, self._safe_summary_text(p["max"]), self._cell_fmt)
                 ws.write_string(r, 3, cnt_s, self._cell_fmt)
                 r += 1
 
-        if summary["dimension_distributions"]:
+        if summary["dimensionDistributions"]:
             r += 1
             ws.write_string(r, 0, "三、核心维度分类覆盖分布（Top 5）", self._sec_fmt)
             ws.write_blank(r, 1, None, self._sec_fmt)
@@ -639,10 +652,10 @@ class StreamingDualSheetWorkbookWriter:
             for ci, label in enumerate(("分类维度", "去重项数", "主要分布（前 5 项及占比）", "说明")):
                 ws.write_string(r, ci, label, self._hdr_fmt)
             r += 1
-            for d in summary["dimension_distributions"]:
-                top_text = "；".join(f"{it['value']}：{it['count']:,} ({it['pct']}%)" for it in d["top_values"])
+            for d in summary["dimensionDistributions"]:
+                top_text = "；".join(f"{it['value']}：{it['count']:,} ({it['pct']}%)" for it in d["topValues"])
                 ws.write_string(r, 0, self._safe_summary_text(d["column"]), self._cell_fmt)
-                ws.write_string(r, 1, f"{d['distinct_count']} 项", self._cell_fmt)
+                ws.write_string(r, 1, f"{d['distinctCount']} 项", self._cell_fmt)
                 ws.write_string(r, 2, self._safe_summary_text(top_text), self._cell_fmt)
                 ws.write_string(r, 3, "按全量导出结果实时统计", self._cell_fmt)
                 r += 1
@@ -656,11 +669,11 @@ class StreamingDualSheetWorkbookWriter:
         for ci, label in enumerate(("业务列名", "有效非空行数", "空值行数", "非空率")):
             ws.write_string(r, ci, label, self._hdr_fmt)
         r += 1
-        for item in summary["column_completeness"]:
+        for item in summary["columnCompleteness"]:
             ws.write_string(r, 0, self._safe_summary_text(item["column"]), self._cell_fmt)
-            ws.write_number(r, 1, int(item["non_null"]), self._cell_fmt)
-            ws.write_number(r, 2, int(item["null_count"]), self._cell_fmt)
-            ws.write_string(r, 3, f"{item['non_null_rate']:.1f}%", self._cell_fmt)
+            ws.write_number(r, 1, int(item["nonNull"]), self._cell_fmt)
+            ws.write_number(r, 2, int(item["nullCount"]), self._cell_fmt)
+            ws.write_string(r, 3, f"{item['nonNullRate']:.1f}%", self._cell_fmt)
             r += 1
 
     def _write_profile_sheet(self, *, truncated: bool) -> list[dict[str, Any]]:
@@ -1172,9 +1185,16 @@ class ExcelExportExecutor:
     ) -> ArtifactResult:
         _ = task_uid
         title = str(payload.get("title") or "数据导出")
-        sheet_name = str(payload.get("sheet_name") or "数据明细")[:31] or "数据明细"
-        profile_sheet_raw = str(payload.get("profile_sheet_name") or "数据覆盖率与字段画像")[:31] or "字段画像"
-        profile_sheet = f"{profile_sheet_raw[:28]}_画像" if profile_sheet_raw == sheet_name else profile_sheet_raw
+        sheet_name = _sanitize_sheet_name(str(payload.get("sheet_name") or "数据明细"), fallback="数据明细")
+        profile_sheet_raw = _sanitize_sheet_name(
+            str(payload.get("profile_sheet_name") or "数据覆盖率与字段画像"),
+            fallback="字段画像",
+        )
+        profile_sheet = (
+            _sanitize_sheet_name(f"{profile_sheet_raw[:28]}_画像", fallback="字段画像")
+            if profile_sheet_raw == sheet_name
+            else profile_sheet_raw
+        )
 
         await self._check_cancelled(ctx)
         await progress("querying_data", 25, "正在拉取待导出全量数据集")
@@ -1361,7 +1381,7 @@ class ExcelExportCapability:
         async def delegate_excel_export(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
             task_uid = f"xls_{uuid.uuid4().hex[:10]}"
             title = str(args.get("title") or "全量明细导出")
-            exec_payload = {"taskUid": task_uid, "title": title, **dict(args)}
+            exec_payload = {**dict(args), "taskUid": task_uid, "title": title}
             if ctx.dispatch_payload_store is not None:
                 await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
                 summary_payload = {

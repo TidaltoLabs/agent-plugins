@@ -461,17 +461,22 @@ class DeepReportExecutor:
                 processed = await processed
             if isinstance(processed, str):
                 cleaned_md = processed
+        pdf_fallback = output_format == "pdf" and self._pdf_client is None
+        effective_format = "markdown" if pdf_fallback else output_format
         summary_meta: dict[str, Any] = {
             "title": title,
             "chartCount": chart_cnt,
             "mermaidCount": mermaid_cnt,
-            "format": output_format,
+            "format": effective_format,
             "outlineLocked": outline_locked,
             "theme": theme,
         }
+        if pdf_fallback:
+            summary_meta["pdfFallback"] = True
+            summary_meta["fallbackReason"] = "未配置 PDF 渲染客户端，已自动降级为 Markdown"
 
         safe_name = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", title).replace("..", "_").strip(" ._") or "report"
-        if output_format == "pdf" and self._pdf_client is not None:
+        if effective_format == "pdf" and self._pdf_client is not None:
             render_timeout = self._stage_timeouts.get("render")
             render_coro = self._pdf_client.render_pdf(
                 PdfRenderRequest(markdown=cleaned_md, title=title, theme=theme)
@@ -505,13 +510,16 @@ class ReportFastRouteHook:
         order: int = 20,
         failure_policy: FailurePolicy = "fail_open",
         trigger_keywords: tuple[str, ...] = ("生成专项报告", "导出深度报告"),
+        modes: Collection[str] | None = None,
     ) -> None:
         self.order = order
         self.failure_policy: FailurePolicy = failure_policy
         self._keywords = trigger_keywords
+        self._modes = frozenset(str(m) for m in modes) if modes is not None else None
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
-        _ = mode
+        if self._modes is not None and mode.name not in self._modes:
+            return RouteContinue()
         # HITL 确认/修订回执绝不可被快车道劫持直发
         if turn.hitl_resolution is not None:
             return RouteContinue()
@@ -540,12 +548,14 @@ class SingleReportPerTurnGateHook:
         require_dispatch_when_promised: bool = True,
         tool_names: Collection[str] = ("delegate_deep_report",),
         promise_phrases: tuple[str, ...] = ("报告已加入后台生成",),
+        modes: Collection[str] | None = None,
     ) -> None:
         self.order = order
         self.failure_policy: FailurePolicy = failure_policy
         self._require_dispatch = require_dispatch_when_promised
         self._tool_names = frozenset(tool_names)
         self._promise_phrases = tuple(promise_phrases)
+        self._modes = frozenset(str(m) for m in modes) if modes is not None else None
 
     async def after_tool(
         self,
@@ -555,13 +565,16 @@ class SingleReportPerTurnGateHook:
         mode: ModeSpec,
         ctx: AgentContext,
     ) -> AfterToolOutcome:
-        _ = (spec, mode)
+        _ = spec
+        if self._modes is not None and mode.name not in self._modes:
+            return AfterToolOutcome(observation_text=result.text)
         if call.name in self._tool_names and result.ok:
             ctx.extras[_REPORT_DISPATCHED_KEY] = True
         return AfterToolOutcome(observation_text=result.text)
 
     async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
-        _ = mode
+        if self._modes is not None and mode.name not in self._modes:
+            return ExitAccept(final_text=draft_text)
         if (
             self._require_dispatch
             and any(phrase in draft_text for phrase in self._promise_phrases)
@@ -666,12 +679,41 @@ class ReportCapability:
                     "时自动跳过快车道直发，防止绕过多轮 HITL 确认"
                 )
             else:
-                app.register_hook(ReportFastRouteHook())
+                app.register_hook(ReportFastRouteHook(modes=self._modes or None))
         if self._require_confirmation:
             store = self._draft_store or InMemoryHitlDraftStore()
 
             def _mark_dispatched(_draft: HitlDraft, _payload: dict[str, Any], ctx: AgentContext) -> None:
                 ctx.extras[_REPORT_DISPATCHED_KEY] = True
+
+            def _default_dispatch_builder(
+                draft: HitlDraft,
+                user_values: Mapping[str, Any],
+                _ctx: AgentContext,
+            ) -> dict[str, Any]:
+                """在空表单确认时也完整保留草案大纲（`locked_outline` / `outline`）与受保护载荷。"""
+                merged = {
+                    **draft.public_args,
+                    **dict(user_values),
+                    **draft.protected_payload,
+                }
+                if not merged.get("locked_outline"):
+                    fallback_outline = (
+                        merged.get("outline")
+                        or draft.public_args.get("locked_outline")
+                        or draft.public_args.get("outline")
+                    )
+                    if isinstance(fallback_outline, (list, tuple)):
+                        joined = "\n".join(str(x).strip() for x in fallback_outline if str(x).strip())
+                        if joined:
+                            merged["locked_outline"] = joined
+                    elif isinstance(fallback_outline, str) and fallback_outline.strip():
+                        merged["locked_outline"] = fallback_outline.strip()
+                    else:
+                        merged["locked_outline"] = (
+                            "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
+                        )
+                return merged
 
             app.register_hook(
                 MultiRoundHitlConfirmHook(
@@ -685,7 +727,7 @@ class ReportCapability:
                     confirm_policy=self._confirm_policy,
                     ambiguity_detector=self._ambiguity_detector,
                     protected_arg_keys=self._protected_arg_keys,
-                    dispatch_payload_builder=self._dispatch_payload_builder,
+                    dispatch_payload_builder=self._dispatch_payload_builder or _default_dispatch_builder,
                     max_revisions=self._max_revisions,
                     modes=self._modes or None,
                     on_confirmed_dispatch=_mark_dispatched,
@@ -695,7 +737,7 @@ class ReportCapability:
                     ),
                 )
             )
-        app.register_hook(SingleReportPerTurnGateHook())
+        app.register_hook(SingleReportPerTurnGateHook(modes=self._modes or None))
 
         report_props: dict[str, Any] = {
             "title": {"type": "string", "description": "报告标题"},
@@ -734,7 +776,7 @@ class ReportCapability:
             ctx.extras[_REPORT_DISPATCHED_KEY] = True
             task_uid = f"rpt_{uuid.uuid4().hex[:10]}"
             title = str(args.get("title") or f"{str(args.get('topic', '专项'))[:20]}报告")
-            exec_payload = {"taskUid": task_uid, "title": title, **dict(args)}
+            exec_payload = {**dict(args), "taskUid": task_uid, "title": title}
             if ctx.dispatch_payload_store is not None:
                 await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
                 summary_payload = {

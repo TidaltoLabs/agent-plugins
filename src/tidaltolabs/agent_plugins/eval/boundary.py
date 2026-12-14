@@ -208,8 +208,20 @@ class KernelBoundaryGuard:
                                 )
                             )
 
+        # 若同一文件同一行对同一 token 已报精确规则（kernel_leak/side_table），去除重复 prompt_leak
+        exact_hits = {
+            (v.module, v.line, v.literal)
+            for v in violations
+            if v.rule in {"kernel_leak", "side_table"}
+        }
+        deduped = [
+            v
+            for v in violations
+            if not (v.rule == "prompt_leak" and (v.module, v.line, v.literal) in exact_hits)
+        ]
+
         return BoundaryAuditReport(
-            violations=tuple(violations),
+            violations=tuple(deduped),
             scanned_files=scanned,
             tool_names_count=len(self._tool_names),
         )

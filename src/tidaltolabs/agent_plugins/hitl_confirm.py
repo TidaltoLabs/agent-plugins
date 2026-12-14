@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -123,11 +124,11 @@ class InMemoryHitlDraftStore:
             round_num=max(1, int(draft.round_num)),
             max_revisions=max(1, int(draft.max_revisions)),
             title=str(draft.title or ""),
-            public_args=dict(draft.public_args),
-            protected_payload=dict(draft.protected_payload),
+            public_args=copy.deepcopy(draft.public_args),
+            protected_payload=copy.deepcopy(draft.protected_payload),
             created_at=draft.created_at or now_wall,
             expires_at=now_wall + eff_ttl,
-            metadata=dict(draft.metadata),
+            metadata=copy.deepcopy(draft.metadata),
         )
         async with self._lock:
             self._prune_expired(now_mono)
@@ -135,11 +136,11 @@ class InMemoryHitlDraftStore:
             self._entries.move_to_end(stored.draft_id)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
-        return stored
+        return self._clone_draft(stored)
 
     @staticmethod
     def _clone_draft(draft: HitlDraft) -> HitlDraft:
-        """返回草案隔离副本，避免调用方修改可变字典字段污染进程内缓存。"""
+        """返回草案深拷贝隔离副本，避免调用方修改嵌套字典/列表污染进程内缓存。"""
         return HitlDraft(
             draft_id=draft.draft_id,
             task_kind=draft.task_kind,
@@ -150,11 +151,11 @@ class InMemoryHitlDraftStore:
             round_num=draft.round_num,
             max_revisions=draft.max_revisions,
             title=draft.title,
-            public_args=dict(draft.public_args),
-            protected_payload=dict(draft.protected_payload),
+            public_args=copy.deepcopy(draft.public_args),
+            protected_payload=copy.deepcopy(draft.protected_payload),
             created_at=draft.created_at,
             expires_at=draft.expires_at,
-            metadata=dict(draft.metadata),
+            metadata=copy.deepcopy(draft.metadata),
         )
 
     async def get(self, draft_id: str) -> HitlDraft | None:
@@ -347,11 +348,11 @@ class MultiRoundHitlConfirmHook:
                 content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
             )
 
-        # 解析最终动作：显式 cancel、approved is False 或选中 cancel 选项均视作取消
+        # 解析最终动作：显式 cancel、approved is False 或选中 cancel 选项均视作取消；缺省 action 按 confirm 处理
         eff_action = (
             "cancel"
             if (res.action == "cancel" or res.approved is False or res.selected_option_id == "cancel")
-            else res.action
+            else (res.action or "confirm")
         )
         custom_text = (res.custom_input or "").strip()
         user_values = _extract_user_values(res.payload)

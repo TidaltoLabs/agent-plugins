@@ -376,7 +376,7 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
     assert writer._id_flags == [True, False, False, False]
     writer.write_rows([[123456, Decimal("88.50"), 10, "=cmd|' /C calc'!A0"]])
     summary = writer.close()
-    assert summary["row_count"] == 1
+    assert summary["rowCount"] == 1
 
     # 直接解包 OOXML（sharedStrings + sheet1）真实校验表头、ID 字符串单元格、数值列类型与摘要公式转义
     import xml.etree.ElementTree as ET
@@ -778,3 +778,298 @@ async def test_hitl_security_isolation_edge_cases_and_safety_telemetry() -> None
     assert v_fo.kind == "allow"
     assert v_fo.enriched_signals["guardSource"] == "fail_open"
 
+
+@pytest.mark.asyncio
+async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """全面验证 beta6 第二轮零基审查在 safety/hitl/scheduler/pdf/report/excel/eval/im/gateway 的修复。"""
+    import time
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from tidaltolabs.agent_core import (
+        GuardRefuse,
+        ModeAccessError,
+        RouteContinue,
+    )
+    from tidaltolabs.agent_protocol import HitlRequestPayload, SseEventFrame, StepEndPayload, StepStartPayload
+    from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
+
+    from tidaltolabs.agent_plugins.eval.boundary import KernelBoundaryGuard
+    from tidaltolabs.agent_plugins.eval.coverage import scan_branch_calls_ast
+    from tidaltolabs.agent_plugins.eval.rules import EvalRuleEngine, EvalTraceView, RuleTurnResult
+    from tidaltolabs.agent_plugins.excel.exporter import _sanitize_sheet_name
+    from tidaltolabs.agent_plugins.excel.policies import _strip_sql_comments_and_literals
+    from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard, InMemoryQuotaStore
+    from tidaltolabs.agent_plugins.gateway.commands import CommandSpec, SlashCommandRouterHook
+    from tidaltolabs.agent_plugins.gateway.reconciler import GatewayQuotaReconciler
+    from tidaltolabs.agent_plugins.hitl_confirm import HitlDraft, MultiRoundHitlConfirmHook
+    from tidaltolabs.agent_plugins.im.feishu import build_feishu_process_card
+    from tidaltolabs.agent_plugins.im.sink import ThrottledCardStreamSink
+    from tidaltolabs.agent_plugins.pdf.client import PdfExportExecutor
+    from tidaltolabs.agent_plugins.report.pipeline import (
+        ReportFastRouteHook,
+        SingleReportPerTurnGateHook,
+    )
+    from tidaltolabs.agent_plugins.scheduler.capability import (
+        SchedulerCapability,
+        build_headless_schedule_trigger,
+    )
+
+    router = _build_router(lambda _r: httpx.Response(200, json={}))
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="data", system_prompt="sys"))
+    ctx = app.create_context(user_id="u1", username="alice", mode="data")
+
+    # 1. safety: SemanticSafetyRechecker 总 deadline 拦截 + TwoStageSafetyGuardHook 覆盖 HITL 输入
+    rechecker = SemanticSafetyRechecker(timeout_seconds=0.1, max_excerpt_chars=500, window_radius=120)
+
+    async def _slow_judgment(*_a: Any, **_kw: Any) -> Any:
+        await asyncio.sleep(0.07)
+        return SimpleNamespace(outcome="ok", value={"is_violation": False, "reason": "ok"}, error=None)
+
+    monkeypatch.setattr("tidaltolabs.agent_plugins.safety.guard.run_judgment", _slow_judgment)
+    t_start = time.monotonic()
+    s_res = await rechecker.recheck(
+        "x" * 2600,
+        ("触发",),
+        router=router,
+        spans=[(10, 12, "触发"), (1000, 1002, "触发"), (2000, 2002, "触发")],
+    )
+    assert s_res.blocked is True and s_res.stage == "fail_closed"
+    assert (time.monotonic() - t_start) < 0.25
+
+    guard_hook = TwoStageSafetyGuardHook(AhoCorasickMatcher(["违规口令"]))
+    v_hitl = await guard_hook.evaluate(
+        TurnInput(
+            message="正常",
+            mode="data",
+            hitl_resolution=HitlResolution(request_id="r1", action="confirm", payload={"note": "违规口令"}),
+        ),
+        app.get_mode("data"),
+        ctx,
+    )
+    assert isinstance(v_hitl, GuardRefuse)
+
+    # 2. hitl_confirm: deepcopy 隔离 + action=None 且含 custom_input 走修订而非丢失
+    store = InMemoryHitlDraftStore()
+    d_nested = await store.save(
+        HitlDraft(
+            draft_id="d_nested",
+            task_kind="deep_report",
+            tool_name="delegate_deep_report",
+            user_id="u1",
+            conversation_uid=ctx.conversation_uid,
+            mode="data",
+            public_args={"nested": {"a": 1}, "outline": "1. 第一章"},
+        )
+    )
+    d_nested.public_args["nested"]["a"] = 999
+    d_again = await store.get("d_nested")
+    assert d_again is not None and d_again.public_args["nested"]["a"] == 1
+
+    hook_none_action = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_deep_report",),
+        task_kind="deep_report",
+        draft_store=store,
+        request_builder=lambda d, _c: HitlRequestPayload(request_id=d.draft_id, kind="approval", prompt="ok"),
+    )
+    v_rev = await hook_none_action.route(
+        TurnInput(
+            message="",
+            mode="data",
+            hitl_resolution=HitlResolution(
+                request_id="d_nested",
+                action=None,  # type: ignore[arg-type]
+                custom_input="补充第二章",
+            ),
+        ),
+        app.get_mode("data"),
+        ctx,
+    )
+    assert v_rev.kind == "continue"
+
+    # 3. scheduler: empty prompt / invalid mode / mode access denied / strict bool & cancelled finish_reason
+    class _DenyPolicy:
+        def check_mode_access(self, mode: str, principal: Any) -> None:
+            raise ModeAccessError(mode)
+
+        def can_use_tool(self, spec: Any, ctx: AgentContext) -> bool:
+            _ = (spec, ctx)
+            return False
+
+    app.register_mode(ModeSpec(name="restricted", system_prompt="sys", access_policy=_DenyPolicy()))
+    sched_cap = SchedulerCapability(InMemoryScheduleStore(), modes=("data",))
+    sched_cap.install(app)
+    create_tool = app.registry.get("schedule_create_job")
+    toggle_tool = app.registry.get("schedule_toggle_job")
+    assert create_tool is not None and toggle_tool is not None
+
+    bad_prompt = await create_tool.handler({"name": "n", "prompt": "   "}, ctx)
+    assert bad_prompt.ok is False and bad_prompt.error_code == "INVALID_SCHEDULE"
+    bad_mode = await create_tool.handler({"name": "n", "prompt": "巡检", "mode": "no_such_mode"}, ctx)
+    assert bad_mode.ok is False and bad_mode.error_code == "INVALID_SCHEDULE"
+    denied_mode = await create_tool.handler({"name": "n", "prompt": "巡检", "mode": "restricted"}, ctx)
+    assert denied_mode.ok is False and denied_mode.error_code == "MODE_ACCESS_DENIED"
+    bad_toggle = await toggle_tool.handler({"job_uid": "j1", "enabled": "invalid_bool"}, ctx)
+    assert bad_toggle.ok is False and bad_toggle.error_code == "INVALID_ARGUMENT"
+
+    class _CancelledApp:
+        async def run_turn(self, *_a: Any, **_kw: Any) -> AsyncIterator[Any]:
+            from tidaltolabs.agent_protocol import DonePayload, SseEventFrame
+
+            yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="cancelled"))
+
+    trig = build_headless_schedule_trigger(_CancelledApp())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="cancelled"):
+        await trig(
+            ScheduledJobRecord(
+                job_uid="j_c",
+                name="cancel",
+                interval_seconds=60,
+                next_run_at=datetime.now(timezone.utc),
+                enabled=True,
+                mode="data",
+                prompt="hi",
+                owner_id="u1",
+            )
+        )
+
+    # 4. pdf: async context manager + cancel check + false string parsing + artifact file_name
+    class _FakeMorphClient:
+        async def __aenter__(self) -> _FakeMorphClient:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def render_pdf_artifact(self, req: Any) -> Any:
+            assert req.include_cover is False
+            return SimpleNamespace(
+                pdf_bytes=b"%PDF-1.4\n",
+                file_name="自定义成果.pdf",
+                page_count=1,
+                body_page_count=1,
+                theme_id="t",
+                render_ms=1,
+            )
+
+    pdf_exec = PdfExportExecutor(_FakeMorphClient())  # type: ignore[arg-type]
+    art_pdf = await pdf_exec.run(
+        "t1",
+        {"markdown": "# hi", "title": "原标题", "includeCover": "false"},
+        ctx,
+        lambda _s, _p, _m: asyncio.sleep(0),
+    )
+    assert art_pdf.filename == "自定义成果.pdf"
+
+    # 5. report: pdf_client=None 降级 + modes 过滤 + 空表单确认保留 locked_outline
+    rpt_exec = DeepReportExecutor(pdf_client=None)
+    monkeypatch.setattr(rpt_exec, "_complete_llm", lambda *_a, **_kw: asyncio.sleep(0, result="# 报告\n正文"))
+    rpt_art = await rpt_exec.run(
+        "r_fb",
+        {"topic": "主题", "title": "测试", "output_format": "pdf", "locked_outline": "1. A\n2. B"},
+        ctx,
+        lambda _s, _p, _m: asyncio.sleep(0),
+    )
+    assert rpt_art.summary_payload["format"] == "markdown"
+    assert rpt_art.summary_payload["pdfFallback"] is True
+
+    fast_mode_hook = ReportFastRouteHook(modes=("only_report",))
+    fast_v = await fast_mode_hook.route(TurnInput(message="生成专项报告", mode="data"), app.get_mode("data"), ctx)
+    assert isinstance(fast_v, RouteContinue)
+    gate_hook = SingleReportPerTurnGateHook(modes=("only_report",))
+    gate_exit = await gate_hook.check_exit("报告已加入后台生成", app.get_mode("data"), ctx)
+    assert gate_exit.kind == "accept"
+
+    # 6. excel: SQL 单趟词法保留字符串内注释 + sheet_name 清洗
+    stripped = _strip_sql_comments_and_literals("SELECT '-- not comment', '/* also */' FROM t -- real comment")
+    assert "FROM t" in stripped and "real comment" not in stripped
+    assert _sanitize_sheet_name("  'A/B:C[1]*?'  ") == "A_B_C_1_"
+    assert len(_sanitize_sheet_name("x" * 50)) <= 31
+
+    # 7. eval: 空 events 不吞 node_errors + ast.Attribute branch 扫描 + boundary 同行去重
+    eng = EvalRuleEngine()
+    tr_err = RuleTurnResult(
+        reply="",
+        user_text="hi",
+        trace=EvalTraceView(
+            events=(),
+            tool_sequence=(),
+            model_calls=0,
+            node_errors=({"node": "E", "err": "boom"},),
+        ),
+    )
+    eval_res = eng.evaluate({"events_include": ["done"]}, tr_err)
+    assert any("boom" in e for e in eval_res.all_failures)
+
+    ast_dir = tmp_path / "ast_src"
+    ast_dir.mkdir()
+    (ast_dir / "a.py").write_text(
+        'self.trace.branch(run_id, "命中分支", took=True)\n'
+        'self.trace.branch(run_id, at="具名分支")\n',
+        encoding="utf-8",
+    )
+    bmap, bdym = scan_branch_calls_ast(ast_dir)
+    assert "命中分支" in bmap and "具名分支" in bmap and bdym == []
+
+    bnd_dir = tmp_path / "bnd_src"
+    bnd_dir.mkdir()
+    (bnd_dir / "leak.py").write_text('msg = f"call {secret_tool}"\nsecret_tool = "secret_tool"\n', encoding="utf-8")
+    (bnd_dir / "dup.py").write_text('x = f"prefix secret_tool"\n', encoding="utf-8")
+    b_rep = KernelBoundaryGuard(tool_names={"secret_tool"}).scan_directory(bnd_dir)
+    assert any(v.rule == "kernel_leak" for v in b_rep.violations)
+    line1_rules = [v.rule for v in b_rep.violations if v.module == "leak.py" and v.line == 1]
+    assert "prompt_leak" not in line1_rules
+
+    # 8. im: resolver 异常隔离 + 并发严重度不降级 + 飞书标题摘要折行
+    sent_cards: list[dict[str, Any]] = []
+
+    async def _send_card(c: dict[str, Any]) -> str:
+        sent_cards.append(c)
+        return "m1"
+
+    sink = ThrottledCardStreamSink(
+        renderer=SimpleNamespace(render=build_feishu_process_card),
+        send_card_fn=_send_card,
+        patch_card_fn=lambda _id, _c: asyncio.sleep(0, result=True),
+        initial_delay_seconds=0.0,
+        step_title_resolver=lambda _n, _p: (_ for _ in ()).throw(RuntimeError("bad title")),
+    )
+    f1 = SseEventFrame(
+        event="step_start",
+        seq=1,
+        payload=StepStartPayload(seq=1, step_id="s1", tool_name="q", title="查数"),
+    )
+    f2 = SseEventFrame(
+        event="step_start",
+        seq=2,
+        payload=StepStartPayload(seq=2, step_id="s2", tool_name="q", title="查数"),
+    )
+    f3 = SseEventFrame(
+        event="step_end",
+        seq=3,
+        payload=StepEndPayload(seq=3, step_id="s1", status="error", latency_ms=10, summary="第一行\n第二行"),
+    )
+    f4 = SseEventFrame(
+        event="step_end",
+        seq=4,
+        payload=StepEndPayload(seq=4, step_id="s2", status="ok", latency_ms=5),
+    )
+    await sink.on_frame(f1)
+    await sink.on_frame(f2)
+    await sink.on_frame(f3)
+    await sink.on_frame(f4)
+    assert sink._steps[0].status == "error"
+    card = build_feishu_process_card(steps=[{"title": "t", "status": "ok", "summary": "a\nb"}])
+    assert "\n" not in card["body"]["elements"][1]["content"]
+
+    # 9. gateway: over_limit_context_window 校验 + commands 不误拦 HITL
+    with pytest.raises(ValueError):
+        GatewayQuotaReconciler(DailyTurnQuotaGuard(InMemoryQuotaStore(), daily_limit=1), over_limit_context_window=0)
+    cmd_hook = SlashCommandRouterHook(commands=[CommandSpec(name="help", handler=lambda *_a: "h")])
+    cmd_v = await cmd_hook.route(
+        TurnInput(message="/help", mode="data", hitl_resolution=HitlResolution(request_id="x", action="confirm")),
+        app.get_mode("data"),
+        ctx,
+    )
+    assert isinstance(cmd_v, RouteContinue)

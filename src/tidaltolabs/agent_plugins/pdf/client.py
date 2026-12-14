@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,6 +30,23 @@ DEFAULT_MARGINS: dict[str, str] = {
     "bottom": "16mm",
     "left": "16mm",
 }
+
+
+def _parse_optional_bool(raw: Any) -> bool | None:
+    """安全解析可选布尔参数，避免字符串 `\"false\"` 被 `bool()` 误判为 `True`。"""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+        if norm in {"false", "0", "no", "off"}:
+            return False
+    return None
 
 
 def normalize_pdf_filename(source_file_name: str | None, fallback_title: str | None = None) -> str:
@@ -259,6 +277,13 @@ class PdfRenderClient:
         artifact = await self.render_pdf_artifact(request, timeout_seconds=timeout_seconds)
         return artifact.pdf_bytes
 
+    async def __aenter__(self) -> PdfRenderClient:
+        await self._morphdoc.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self._morphdoc.__aexit__(exc_type, exc, tb)
+
     async def aclose(self) -> None:
         """释放自持的异步 HTTP 连接池。"""
         await self._morphdoc.aclose()
@@ -282,7 +307,9 @@ class PdfExportExecutor:
         ctx: AgentContext,
         progress: Callable[[str, int, str], Awaitable[None]],
     ) -> ArtifactResult:
-        _ = (task_uid, ctx)
+        _ = task_uid
+        if await ctx.is_cancelled():
+            raise asyncio.CancelledError("PDF 导出任务已取消")
         markdown = str(payload.get("markdown") or "").strip()
         if not markdown:
             raise CoreError("PDF_EMPTY_MARKDOWN", "待导出的 Markdown 内容不能为空", status_code=400)
@@ -295,7 +322,7 @@ class PdfExportExecutor:
         orientation = payload.get("orientation")
         raw_margins = payload.get("margins")
         margins = dict(raw_margins) if isinstance(raw_margins, Mapping) else None
-        include_cover = (
+        include_cover = _parse_optional_bool(
             payload["includeCover"] if "includeCover" in payload else payload.get("include_cover")
         )
         raw_scale = payload.get("scale")
@@ -305,40 +332,48 @@ class PdfExportExecutor:
             payload["exportConfig"] if "exportConfig" in payload else payload.get("export_config")
         )
         export_config = dict(raw_export_cfg) if isinstance(raw_export_cfg, Mapping) else None
-        echarts_auto_polish = (
+        echarts_auto_polish = _parse_optional_bool(
             payload["echartsAutoPolish"]
             if "echartsAutoPolish" in payload
             else payload.get("echarts_auto_polish")
         )
-        mermaid_auto_fallback = (
+        mermaid_auto_fallback = _parse_optional_bool(
             payload["mermaidAutoFallback"]
             if "mermaidAutoFallback" in payload
             else payload.get("mermaid_auto_fallback")
         )
         extra_css = payload.get("extraCss") if "extraCss" in payload else payload.get("extra_css")
         await progress("rendering_pdf", 60, "正在通过同源分页引擎排版生成 PDF")
-        pdf_bytes = await self._client.render_pdf(
-            PdfRenderRequest(
-                markdown=markdown,
-                title=title,
-                theme=theme,
-                page_size=page_size,
-                header_text=header_text,
-                footer_text=footer_text,
-                paper_size=str(paper_size) if paper_size is not None else None,
-                orientation=str(orientation) if orientation is not None else None,
-                margins=margins,
-                include_cover=bool(include_cover) if include_cover is not None else None,
-                scale=scale,
-                file_name=str(file_name) if file_name is not None else None,
-                export_config=export_config,
-                echarts_auto_polish=bool(echarts_auto_polish) if echarts_auto_polish is not None else None,
-                mermaid_auto_fallback=bool(mermaid_auto_fallback) if mermaid_auto_fallback is not None else None,
-                extra_css=str(extra_css) if extra_css is not None else None,
-            )
+        request = PdfRenderRequest(
+            markdown=markdown,
+            title=title,
+            theme=theme,
+            page_size=page_size,
+            header_text=header_text,
+            footer_text=footer_text,
+            paper_size=str(paper_size) if paper_size is not None else None,
+            orientation=str(orientation) if orientation is not None else None,
+            margins=margins,
+            include_cover=include_cover,
+            scale=scale,
+            file_name=str(file_name) if file_name is not None else None,
+            export_config=export_config,
+            echarts_auto_polish=echarts_auto_polish,
+            mermaid_auto_fallback=mermaid_auto_fallback,
+            extra_css=str(extra_css) if extra_css is not None else None,
         )
+        resolved_file_name: str | None = str(file_name) if file_name is not None else None
+        if hasattr(self._client, "render_pdf_artifact"):
+            rendered = await self._client.render_pdf_artifact(request)
+            pdf_bytes = rendered.pdf_bytes
+            if getattr(rendered, "file_name", None):
+                resolved_file_name = rendered.file_name
+        else:
+            pdf_bytes = await self._client.render_pdf(request)
+        if await ctx.is_cancelled():
+            raise asyncio.CancelledError("PDF 导出任务已取消")
         return ArtifactResult(
-            filename=normalize_pdf_filename(None, fallback_title=title),
+            filename=normalize_pdf_filename(resolved_file_name, fallback_title=title),
             mime_type="application/pdf",
             content=pdf_bytes,
             summary_payload={"title": title, "theme": theme, "sizeBytes": len(pdf_bytes)},

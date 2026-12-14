@@ -212,7 +212,21 @@ class SemanticSafetyRechecker:
         )
         last_reason = ""
         batch_total = len(batches)
+        deadline = time.monotonic() + self._timeout_seconds
         for idx, excerpt in enumerate(batches):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "[agent_plugins.safety] 语义复核总超时（%.2fs），按 fail-closed 拦截",
+                    self._timeout_seconds,
+                )
+                return SafetyCheckResult(
+                    blocked=True,
+                    stage="fail_closed",
+                    hits=hits,
+                    reason=f"语义复核超时（>{self._timeout_seconds:.1f}s），按 fail-closed 拦截",
+                )
+
             def _build_recheck_input(
                 _att: int,
                 _rej: str | None,
@@ -238,7 +252,7 @@ class SemanticSafetyRechecker:
                         router=router,
                         slot=slot or self._slot,
                     ),
-                    timeout=self._timeout_seconds,
+                    timeout=remaining,
                 )
             except asyncio.CancelledError:
                 raise
@@ -323,13 +337,34 @@ class TwoStageSafetyGuardHook:
             )
         return await self._rechecker.recheck(text, hits, router=ctx.llm, spans=spans)
 
+    @staticmethod
+    def _extract_turn_texts(turn: TurnInput) -> str:
+        """收集主消息及 HITL 恢复输入中的全部待检文本，防止经自定义输入或表单绕过安检。"""
+        parts: list[str] = []
+        if turn.message:
+            parts.append(str(turn.message))
+        res = turn.hitl_resolution
+        if res is not None:
+            if getattr(res, "custom_input", None):
+                parts.append(str(res.custom_input))
+            stack: list[Any] = [getattr(res, "payload", None)]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, str) and item:
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    stack.extend(item.values())
+                elif isinstance(item, (list, tuple)):
+                    stack.extend(item)
+        return "\n".join(parts)
+
     async def evaluate(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
         """实现 `PreTurnGuardHook` 契约，支持按模式过滤并上报标准化 `guardSource`/`guardLatencyMs` 遥测。"""
         if self._modes is not None and mode.name not in self._modes:
             return GuardAllow()
         t0 = time.perf_counter()
         try:
-            result = await self.check(turn.message or "", ctx)
+            result = await self.check(self._extract_turn_texts(turn), ctx)
         except asyncio.CancelledError:
             raise
         except Exception:

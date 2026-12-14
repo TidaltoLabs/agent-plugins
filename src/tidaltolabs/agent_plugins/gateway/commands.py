@@ -73,7 +73,9 @@ class SlashCommandRouterHook:
         return out
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
-        """实现 `TurnRouterHook` 契约：命中已注册命令时短路返回 `RouteDirectAnswer`。"""
+        """实现 `TurnRouterHook` 契约：命中已注册命令时短路返回 `RouteDirectAnswer`；HITL 续跑不拦截。"""
+        if turn.hitl_resolution is not None:
+            return RouteContinue()
         text = (turn.message or "").strip()
         if not text.startswith("/"):
             return RouteContinue()

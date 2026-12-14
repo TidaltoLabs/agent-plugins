@@ -69,9 +69,10 @@ DEFAULT_AGGREGATE_TABLE_HINTS: tuple[str, ...] = (
     "_rollup",
 )
 
-_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SINGLE_QUOTED_RE = re.compile(r"'(?:\\.|''|[^'\\])*'")
+_SQL_LEX_STRIP_RE = re.compile(
+    r"'(?:\\.|''|[^'\\])*'|/\*.*?\*/|--[^\n]*",
+    re.DOTALL,
+)
 _AGG_FUNC_RE = re.compile(
     r"\b(?:count|sum|avg|min|max|approx_count_distinct|group_concat|"
     r"string_agg|array_agg|bitmap_union_count|hll_union_agg|percentile_approx)\s*\(",
@@ -92,10 +93,11 @@ _TABLE_REF_RE = re.compile(r"\b(?:from|join)\s+([`\"'\w\.]+)", re.IGNORECASE)
 
 
 def _strip_sql_comments_and_literals(sql: str) -> str:
-    """剥离 SQL 注释与单引号字符串字面量（兼容反斜杠转义与双单引号），防止正则误命中。"""
-    cleaned = _BLOCK_COMMENT_RE.sub(" ", str(sql or ""))
-    cleaned = _LINE_COMMENT_RE.sub(" ", cleaned)
-    cleaned = _SINGLE_QUOTED_RE.sub("''", cleaned)
+    """单趟词法扫描：优先保留并脱敏单引号字符串字面量，再剥离 `/*...*/` 与 `--` 注释。"""
+    cleaned = _SQL_LEX_STRIP_RE.sub(
+        lambda m: "''" if m.group(0).startswith("'") else " ",
+        str(sql or ""),
+    )
     return cleaned.strip()
 
 

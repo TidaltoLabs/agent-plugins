@@ -221,7 +221,7 @@ def build_feishu_process_card(
             count = int(s.get("count") or 1)
             if count > 1:
                 line += f" ×{count}"
-            summary = str(s.get("summary") or "").strip()
+            summary = " ".join(str(s.get("summary") or "").splitlines()).strip()
             if summary:
                 line += f" — {escape_feishu_markdown(summary[:60])}"
             lines.append(line)

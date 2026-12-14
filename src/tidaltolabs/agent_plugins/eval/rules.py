@@ -394,7 +394,9 @@ class EvalRuleEngine:
             joined = " | ".join("；".join(b) for b in branch_failures)
             return [f"以下几种合理表现都没有出现：{joined}"]
 
-        if result.trace is not None and not result.trace.events:
+        has_node_errors = bool(result.trace is not None and result.trace.node_errors)
+        empty_trace_events = result.trace is not None and not result.trace.events
+        if empty_trace_events and not has_node_errors:
             return ["本轮追踪事件列表为空——链路类断言无法生效，按失败处理"]
 
         effective = dict(expect)
@@ -413,6 +415,8 @@ class EvalRuleEngine:
                 out.append(f"未注册的评测规则键: {key!r}")
                 continue
             out.extend(handler(value, result))
+        if empty_trace_events:
+            out.append("本轮追踪事件列表为空——链路类断言无法生效，按失败处理")
         return out
 
     def evaluate(self, expect: Mapping[str, Any], result: RuleTurnResult) -> RuleEvaluation:

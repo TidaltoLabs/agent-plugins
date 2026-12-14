@@ -155,12 +155,12 @@ def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
     summary = writer.close(truncated=False)
 
     assert isinstance(writer.profiler, RichCoverageProfiler)
-    assert summary["row_count"] == 3
-    assert summary["period_coverage"][0]["min"] == "2026-12-01"
-    assert summary["period_coverage"][0]["max"] == "2026-12-03"
-    assert summary["dimension_distributions"][0]["column"] == "分厂名称"
-    assert summary["dimension_distributions"][0]["top_values"][0]["value"] == "一厂"
-    assert summary["masked_columns"] == ["手机号（已脱敏）"]
+    assert summary["rowCount"] == 3
+    assert summary["periodCoverage"][0]["min"] == "2026-12-01"
+    assert summary["periodCoverage"][0]["max"] == "2026-12-03"
+    assert summary["dimensionDistributions"][0]["column"] == "分厂名称"
+    assert summary["dimensionDistributions"][0]["topValues"][0]["value"] == "一厂"
+    assert summary["maskedColumns"] == ["手机号（已脱敏）"]
 
     wb = load_workbook(out_file, read_only=True)
     assert wb.sheetnames == ["数据明细", "数据说明与覆盖摘要"]

@@ -180,14 +180,23 @@ def _extract_branch_name(node: ast.Call, *, arg_index: int | None) -> str | None
                 return arg.value
         return None
 
+    # 优先读取具名参数 at / name，避免位置参数 run_id 字符串抢占
+    for kw in node.keywords:
+        if kw.arg in ("at", "name") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value
+
+    # 三参签名为 branch(run_id, at, took)，分支名固定在第 2 个位置参数
+    if len(node.args) >= 3:
+        arg1 = node.args[1]
+        if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+            return arg1.value
+        return None
+
     for idx in (0, 1):
         if idx < len(node.args):
             arg = node.args[idx]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 return arg.value
-    for kw in node.keywords:
-        if kw.arg in ("name", "at") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-            return kw.value.value
     return None
 
 
@@ -198,7 +207,7 @@ def scan_branch_calls_ast(
     method_name: str = "branch",
     arg_index: int | None = None,
 ) -> tuple[dict[str, list[str]], list[str]]:
-    """通用 AST 静态扫描源码中形如 `<object_name>.<method_name>(..., "<branch_name>")` 的分支决策点。"""
+    """通用 AST 静态扫描 `<object_name>.<method_name>` 或 `self.<object_name>.<method_name>` 分支决策点。"""
     found: dict[str, list[str]] = {}
     dynamic: list[str] = []
 
@@ -206,13 +215,17 @@ def scan_branch_calls_ast(
         tree = ast.parse(path.read_text(encoding="utf-8"))
         rel = path.relative_to(root_dir).as_posix()
         for node in ast.walk(tree):
-            if (
+            if not (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == method_name
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == object_name
             ):
+                continue
+            target = node.func.value
+            matches_target = (isinstance(target, ast.Name) and target.id == object_name) or (
+                isinstance(target, ast.Attribute) and target.attr == object_name
+            )
+            if matches_target:
                 where = f"{rel}:{node.lineno}"
                 branch_name = _extract_branch_name(node, arg_index=arg_index)
                 if branch_name:

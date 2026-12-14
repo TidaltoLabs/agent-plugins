@@ -205,12 +205,14 @@ class DailyTurnQuotaGuard:
         self._ttl_seconds = max(60, int(ttl_seconds))
 
     def counter_key(self, user_id: str, now: datetime | None = None) -> str:
-        """生成自然日计数键。"""
+        """生成自然日计数键（含 Redis Cluster `{user_id}` hash tag）。"""
         current = now.astimezone(self._tz) if now is not None else datetime.now(self._tz)
-        return f"{self._key_prefix}:daily_turns:{user_id}:{current.date().isoformat()}"
+        return f"{self._key_prefix}:daily_turns:{{{user_id}}}:{current.date().isoformat()}"
 
-    def marker_key(self, charge_id: str) -> str:
-        """生成幂等去重标记键。"""
+    def marker_key(self, charge_id: str, *, user_id: str | None = None) -> str:
+        """生成幂等去重标记键；提供 `user_id` 时使用 `{user_id}` hash tag 与计数键同槽。"""
+        if user_id is not None:
+            return f"{self._key_prefix}:turn_charged:{{{user_id}}}:{charge_id}"
         return f"{self._key_prefix}:turn_charged:{charge_id}"
 
     async def charge(
@@ -225,10 +227,11 @@ class DailyTurnQuotaGuard:
         if limit <= 0:
             return QuotaDecision(over=False, count=0, limit=0, first_over=False)
 
-        c_key = self.counter_key(str(user_id), now)
+        uid = str(user_id)
+        c_key = self.counter_key(uid, now)
         try:
             if charge_id is not None:
-                m_key = self.marker_key(charge_id)
+                m_key = self.marker_key(charge_id, user_id=uid)
                 count, is_new = await self._store.charge_once(c_key, m_key, ttl_seconds=self._ttl_seconds)
                 return QuotaDecision(
                     over=count > limit,

@@ -177,11 +177,11 @@ class ThrottledCardStreamSink:
         async with self._lock:
             if self._closed or self._failed or self.card_message_id is not None:
                 return False
-            card = self._renderer.render(self._snapshot_state())
             try:
+                card = self._renderer.render(self._snapshot_state())
                 msg_id = await self._send_card_fn(card)
             except Exception:
-                logger.warning("[im_sink] 过程卡片创建失败（Fail-Open 熔断过程展示）", exc_info=True)
+                logger.warning("[im_sink] 过程卡片渲染/创建失败（Fail-Open 熔断过程展示）", exc_info=True)
                 self._failed = True
                 return False
             if msg_id:
@@ -201,12 +201,12 @@ class ThrottledCardStreamSink:
             now = self._clock()
             if not force and (now - self._last_patch_at) < self._min_patch_interval:
                 return False
-            card = self._renderer.render(self._snapshot_state())
             try:
+                card = self._renderer.render(self._snapshot_state())
                 ok = await self._patch_card_fn(self.card_message_id, card)
             except Exception:
                 logger.warning(
-                    "[im_sink] 过程卡片 PATCH 失败（Fail-Open）：message_id=%s",
+                    "[im_sink] 过程卡片渲染/PATCH 失败（Fail-Open）：message_id=%s",
                     self.card_message_id,
                     exc_info=True,
                 )
@@ -239,16 +239,22 @@ class ThrottledCardStreamSink:
     def _resolve_step_title(self, tool_name: str, payload: StepStartPayload) -> str:
         raw_title = payload.title
         if isinstance(raw_title, str) and raw_title.strip():
-            # 若宿主注册了自定义展示标题解析器且 payload.title 只是退化回工具名，允许覆盖
+            # 若宿主注册了自定义展示标题解析器且 payload.title 只是退化回工具名，允许覆盖（异常隔离）
             if self._step_title_resolver is not None and raw_title.strip() == tool_name:
+                try:
+                    custom = self._step_title_resolver(tool_name, payload)
+                    if custom:
+                        return custom
+                except Exception:
+                    logger.warning("[im_sink] step_title_resolver 执行异常，回退默认标题", exc_info=True)
+            return raw_title.strip()
+        if self._step_title_resolver is not None:
+            try:
                 custom = self._step_title_resolver(tool_name, payload)
                 if custom:
                     return custom
-            return raw_title.strip()
-        if self._step_title_resolver is not None:
-            custom = self._step_title_resolver(tool_name, payload)
-            if custom:
-                return custom
+            except Exception:
+                logger.warning("[im_sink] step_title_resolver 执行异常，回退默认标题", exc_info=True)
         return tool_name or "处理请求"
 
     async def on_frame(self, frame: SseEventFrame) -> None:
@@ -315,8 +321,13 @@ class ThrottledCardStreamSink:
                 step_view = self._steps[end_goal_idx]
                 if payload.summary:
                     step_view.summary = payload.summary
-                # 同一目的存在并发步骤时，仅当全部活跃步骤结束或出现非 ok 状态才收敛展示状态
-                if not active_ids or status != "ok":
+                # 并发步骤归并状态：始终保留最严重等级（error > blocked > warn > ok），末步完成才收敛 running
+                severity = {"error": 4, "blocked": 3, "warn": 2, "ok": 1, "running": 0}
+                prev_sev = severity.get(step_view.status, 0)
+                curr_sev = severity.get(status, 0)
+                if curr_sev >= prev_sev and (not active_ids or curr_sev >= 2):
+                    step_view.status = status
+                elif not active_ids and prev_sev <= 1:
                     step_view.status = status
             await self._maybe_patch()
             return

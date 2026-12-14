@@ -109,8 +109,10 @@ async def test_daily_quota_idempotent_first_over_cross_day_and_fail_open() -> No
     d_next = await guard.charge("u1", charge_id="m5", now=day2)
     assert (d_next.over, d_next.count, d_next.first_over) == (False, 1, False)
 
-    # 占位 "0"（并发写入尚未回写）降级读取计数器而不重扣
-    await store.set_if_absent(guard.marker_key("m_crash"), "0", ttl_seconds=60)
+    # Redis Cluster 同槽 hash tag 校验与占位 "0"（并发写入尚未回写）降级读取计数器而不重扣
+    assert "{u1}" in guard.counter_key("u1", day2)
+    assert "{u1}" in guard.marker_key("m_crash", user_id="u1")
+    await store.set_if_absent(guard.marker_key("m_crash", user_id="u1"), "0", ttl_seconds=60)
     d_crash = await guard.charge("u1", charge_id="m_crash", now=day2)
     assert d_crash.count == 1
 
