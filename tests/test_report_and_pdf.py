@@ -202,7 +202,7 @@ async def test_pdf_client_and_capability_end_to_end() -> None:
     res = await executor.run("t_pdf", {"markdown": "# 正文", "title": "演示文档"}, ctx, prog)
     assert res.filename == "演示文档.pdf"
     assert res.mime_type == "application/pdf"
-    assert res.content.startswith(b"%PDF-1.7")
+    assert res.content is not None and res.content.startswith(b"%PDF-1.7")
     assert "rendering_pdf" in steps
 
     await pdf_client.aclose()
@@ -298,7 +298,8 @@ async def test_report_capability_four_stages_fast_route_and_gate() -> None:
         ctx,
         prog,
     )
-    assert pdf_res.mime_type == "application/pdf" and pdf_res.content.startswith(b"%PDF-1.4")
+    assert pdf_res.mime_type == "application/pdf"
+    assert pdf_res.content is not None and pdf_res.content.startswith(b"%PDF-1.4")
 
     # 3. 验证 SingleReportPerTurnGateHook 拦截空口承诺未调用工具的退出草稿
     gate = SingleReportPerTurnGateHook()

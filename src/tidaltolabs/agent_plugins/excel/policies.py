@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -381,8 +381,29 @@ def _extract_columns(data: Any) -> tuple[str, ...]:
     return ()
 
 
+def _looks_like_packed_single_column(data: Mapping[str, Any], columns: Sequence[str], row_count: int) -> bool:
+    """识别单列打包 JSON/数组或有效标量 1 行窥探响应，防止单列表达式探针污染导出候选。"""
+    if len(columns) != 1:
+        return False
+    rows = data.get("rows")
+    if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)) and rows:
+        first_row = rows[0]
+        val: Any = None
+        if isinstance(first_row, Mapping):
+            val = next(iter(first_row.values()), None)
+        elif isinstance(first_row, Sequence) and not isinstance(first_row, (str, bytes)):
+            val = first_row[0] if first_row else None
+        if isinstance(val, str):
+            s = val.strip()
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                return True
+        if row_count == 1:
+            return True
+    return row_count == 1
+
+
 class DefaultExportSqlCapturePolicy:
-    """默认导出候选捕获策略：自动区分探查/聚合/明细，并禁止探查与微小汇总覆盖已有明细候选。"""
+    """默认导出候选捕获策略：区分探查/聚合/明细，并按 D18 防污染开关拦截探针覆盖。"""
 
     def __init__(
         self,
@@ -394,6 +415,11 @@ class DefaultExportSqlCapturePolicy:
         detail_table_hints: Sequence[str] = DEFAULT_DETAIL_TABLE_HINTS,
         aggregate_table_hints: Sequence[str] = DEFAULT_AGGREGATE_TABLE_HINTS,
         tiny_aggregate_max_rows: int = 10,
+        reject_packed_single_column: bool = True,
+        protect_range_against_narrow_probe: bool = True,
+        protect_multicolumn_against_scalar: bool = True,
+        promote_multicolumn_sample_to_detail: bool = False,
+        allow_initial_probe_fallback: bool = False,
     ) -> None:
         self._tool_names = frozenset(str(n) for n in tool_names if str(n))
         self._sql_arg_keys = tuple(sql_arg_keys)
@@ -402,6 +428,11 @@ class DefaultExportSqlCapturePolicy:
         self._detail_hints = tuple(str(h).lower() for h in detail_table_hints if str(h))
         self._agg_hints = tuple(str(h).lower() for h in aggregate_table_hints if str(h))
         self._tiny_agg_max_rows = max(1, int(tiny_aggregate_max_rows))
+        self._reject_packed_single_column = bool(reject_packed_single_column)
+        self._protect_range_against_narrow_probe = bool(protect_range_against_narrow_probe)
+        self._protect_multicolumn_against_scalar = bool(protect_multicolumn_against_scalar)
+        self._promote_multicolumn_sample_to_detail = bool(promote_multicolumn_sample_to_detail)
+        self._allow_initial_probe_fallback = bool(allow_initial_probe_fallback)
 
     def _score_candidate(
         self,
@@ -452,6 +483,37 @@ class DefaultExportSqlCapturePolicy:
         row_count = _extract_row_count(data)
         columns = _extract_columns(data)
         granularity = classify_sql_granularity(sql, row_count=row_count, columns=columns)
+        if (
+            self._reject_packed_single_column
+            and granularity != "detail"
+            and _looks_like_packed_single_column(data, columns, row_count)
+        ) or (
+            self._reject_packed_single_column
+            and len(columns) == 1
+            and row_count > 0
+            and _looks_like_packed_single_column(data, columns, row_count)
+        ):
+            # 降级标记为探查口径（仍留存历史审计记录，但由 should_replace 阻断污染主导出候选）
+            granularity = "probe"
+        if self._promote_multicolumn_sample_to_detail and granularity == "probe":
+            cleaned_sql = _strip_sql_comments_and_literals(sql)
+            main_sql = _extract_main_query(cleaned_sql)
+            depth0_sql = _mask_nested_parens(main_sql)
+            sel_match = _SELECT_WORD_RE.search(depth0_sql)
+            from_match = _FROM_WORD_RE.search(depth0_sql, sel_match.end()) if sel_match else None
+            raw_head = main_sql[sel_match.end() : from_match.start()] if (sel_match and from_match) else ""
+            clean_head = _strip_window_aggregates_and_subqueries(raw_head)
+            has_agg = bool(_AGG_FUNC_RE.search(clean_head))
+            has_grp = bool(_GROUP_BY_RE.search(depth0_sql) or _HAVING_RE.search(depth0_sql))
+            if (
+                not _META_PROBE_RE.match(cleaned_sql)
+                and not has_agg
+                and not has_grp
+                and from_match is not None
+                and len(columns) >= 3
+                and row_count >= 2
+            ):
+                granularity = "detail"
         score = self._score_candidate(sql=sql, granularity=granularity, row_count=row_count)
 
         space_code = _extract_first_str(args, self._space_arg_keys) or _extract_first_str(
@@ -483,15 +545,36 @@ class DefaultExportSqlCapturePolicy:
         current: ExportCandidate | None,
         candidate: ExportCandidate,
     ) -> bool:
-        # 永不接受纯探查 SQL 作为导出候选（无论当前是否已有候选）
         if candidate.granularity == "probe":
-            return False
+            # 仅当显式开启 allow_initial_probe_fallback 且当前尚无任何候选、且未命中单列打包拒收时才允许作为初期兜底
+            if self._reject_packed_single_column and len(candidate.columns) == 1 and candidate.row_count <= 1:
+                return False
+            return bool(self._allow_initial_probe_fallback and current is None and candidate.row_count > 0)
 
         if current is None:
             return True
 
         # 不允许 0 行空结果覆盖已有非空候选
         if candidate.row_count <= 0 and current.row_count > 0:
+            return False
+
+        # D18 纯防污染：防止多列有效查询被单列/标量探查回执覆盖
+        if (
+            self._protect_multicolumn_against_scalar
+            and len(current.columns) >= 3
+            and current.row_count > 1
+            and (len(candidate.columns) <= 1 or candidate.row_count <= 1)
+        ):
+            return False
+
+        # D18 纯防污染：防止宽范围有效查询被窄口径探针或微小结果集覆盖
+        if (
+            self._protect_range_against_narrow_probe
+            and current.granularity != "probe"
+            and current.row_count > self._tiny_agg_max_rows
+            and candidate.row_count <= self._tiny_agg_max_rows
+            and candidate.granularity != "detail"
+        ):
             return False
 
         # 非空明细查询始终优先替换非明细候选
@@ -646,24 +729,29 @@ class ExportFastlaneGuard(Protocol):
 
 
 class GranularityAwareFastlaneGuard:
-    """粒度感知快车道守卫：阻止「明细导出意图」短路复用「聚合/探查前序票据」。"""
+    """粒度感知快车道守卫：阻止「明细导出意图」短路复用「聚合/探查前序票据」及跨空间越权复用。"""
 
     def __init__(
         self,
         *,
         detail_keywords: Sequence[str] = DEFAULT_DETAIL_INTENT_KEYWORDS,
         reject_zero_rows: bool = True,
+        preaggregated_classifier: Callable[[ExportCandidate], bool] | None = None,
+        allowed_spaces_resolver: Callable[[AgentContext], Collection[str] | None] | None = None,
     ) -> None:
         self._detail_keywords = tuple(detail_keywords)
         self._reject_zero_rows = bool(reject_zero_rows)
+        self._preaggregated_classifier = preaggregated_classifier
+        self._allowed_spaces_resolver = allowed_spaces_resolver
 
     def can_reuse(
         self,
         turn_message: str,
         candidate: ExportCandidate | None,
         ctx: AgentContext,
+        *,
+        allowed_spaces: Collection[str] | None = None,
     ) -> FastlaneReuseDecision:
-        _ = ctx
         if candidate is None:
             return FastlaneReuseDecision(
                 allow=False,
@@ -682,9 +770,24 @@ class GranularityAwareFastlaneGuard:
                 reason_code="EMPTY_CANDIDATE",
                 message="前序候选返回 0 行数据，禁止快车道直接导出。",
             )
-        if detect_detail_intent(turn_message, detail_keywords=self._detail_keywords) and (
-            candidate.granularity == "aggregate"
-        ):
+        eff_spaces = (
+            allowed_spaces
+            if allowed_spaces is not None
+            else (self._allowed_spaces_resolver(ctx) if self._allowed_spaces_resolver is not None else None)
+        )
+        if eff_spaces is not None:
+            allowed_norm = {str(s).strip().lower() for s in eff_spaces if str(s).strip()}
+            cand_space = str(candidate.space_code or "").strip().lower()
+            if not cand_space or cand_space not in allowed_norm:
+                return FastlaneReuseDecision(
+                    allow=False,
+                    reason_code="SPACE_MISMATCH",
+                    message="前序导出候选归属数据空间与当前授权上下文不匹配，禁止快车道直接复用。",
+                )
+        is_agg = candidate.granularity == "aggregate" or (
+            self._preaggregated_classifier is not None and bool(self._preaggregated_classifier(candidate))
+        )
+        if detect_detail_intent(turn_message, detail_keywords=self._detail_keywords) and is_agg:
             return FastlaneReuseDecision(
                 allow=False,
                 reason_code="GRANULARITY_MISMATCH",

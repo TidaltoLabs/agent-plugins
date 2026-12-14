@@ -2,7 +2,25 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
-## [1.0.0-beta.6] - Unreleased
+## [1.0.0-beta.7] - Unreleased
+
+> PyPI PEP 440 版本号：`1.0.0b7`。
+
+### Changed (Breaking - `D16` / `D17` / `D18` 默认行为强化)
+- **Excel 导出执行器默认零内存落盘（`D17`）**：`ExcelExportExecutor` 与 `ExcelExportCapability` 新增 `spool_to_disk: bool = True` 与 `temp_dir`，默认写临时文件返回 `ArtifactResult(file_path=..., delete_source_after_save=True)`，消除百万行导出大字节缓冲区内存峰值；直接读取 `res.content` 的调用方可从 `res.file_path.read_bytes()` 读取或显式传入 `spool_to_disk=False`。
+- **Redis HITL 草案存储默认 Fail-Closed（`D16`）**：新增 `RedisHitlDraftStore` 默认 `fail_open: bool = False`，防止多副本环境下 Redis 故障静默退回单机内存。
+- **SQL 捕获防污染开关分级默认（`D18`）**：`DefaultExportSqlCapturePolicy` 新增 5 项精细防污染参数（纯防污染开关默认 `True`，`promote_multicolumn_sample_to_detail=False` 与 `allow_initial_probe_fallback=False` 保持 `b6` 兼容）。
+
+### Added
+- **分布式 HITL 控制平面（`hitl_confirm.py`）**：
+  - `RedisHitlDraftStore`（Cluster hash-tag、5-`ARGV` Lua 原子消费、`draft_id` 安全校验与非 Lua `DEL` 返回值并发防护）；
+  - `MultiRoundHitlConfirmHook` 扩展 `draft_enricher`、0-LLM `on_revise`、`expose_tool_name_in_metadata` 与只读 `verify_resolution() -> HitlResolutionVerification`，并导出公开 `sanitize_hitl_request_payload()`。
+- **Excel 全链路增强（`excel/exporter.py` & `excel/chunker.py` & `excel/policies.py`）**：
+  - 公开 `sanitize_sheet_name()` 与 `SummaryTableSection`，`StreamingDualSheetWorkbookWriter` 新增 `sheet_max_rows` 原生多 Sheet 懒切换、`row_transformer` 前置热路径及 `camelCase` 分片元信息；
+  - 新增零外部依赖 `excel/chunker.py`（`prepare_export_sql`、`PlainSelectContext`、`DateRangeChunkStrategy`、`KeyPrefixBucketChunkStrategy` 与防重行 `stream_chunked_export_rows`）；
+  - `GranularityAwareFastlaneGuard` 新增 `preaggregated_classifier` 与跨空间越权拦截，`ExcelExportHitlSpec` 补齐 `build_export_count_sql` 与真实量级估算元数据。
+
+## [1.0.0-beta.6] - 2026-12-14
 
 > PyPI PEP 440 版本号：`1.0.0b6`。
 

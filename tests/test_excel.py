@@ -82,22 +82,30 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
     res = await executor.run("x1", {"title": "财务导出", "sheet_name": "Ledger"}, ctx, prog)
 
     assert res.filename == "财务导出.xlsx"
+    assert res.file_path is not None and res.delete_source_after_save is True
+    assert res.content is None
     assert res.summary_payload["exportedRows"] == 3
     assert res.summary_payload["truncated"] is True
     assert stages == ["querying_data", "writing_workbook"]
 
-    wb = load_workbook(io.BytesIO(res.content), read_only=True)
-    assert "数据覆盖率与字段画像" in wb.sheetnames
-    ws = wb["Ledger"]
-    loaded_rows = list(ws.iter_rows(values_only=True))
-    assert len(loaded_rows) == 4  # 1 表头 + 3 数据行
-    assert loaded_rows[1][1] == "'=HYPERLINK(\"http://evil\")"
-    assert loaded_rows[2][1] == "'+200"
+    try:
+        wb = load_workbook(res.file_path, read_only=True)
+        try:
+            assert "数据覆盖率与字段画像" in wb.sheetnames
+            ws = wb["Ledger"]
+            loaded_rows = list(ws.iter_rows(values_only=True))
+            assert len(loaded_rows) == 4  # 1 表头 + 3 数据行
+            assert loaded_rows[1][1] == "'=HYPERLINK(\"http://evil\")"
+            assert loaded_rows[2][1] == "'+200"
 
-    ws_prof = wb["数据覆盖率与字段画像"]
-    prof_rows = list(ws_prof.iter_rows(values_only=True))
-    assert prof_rows[0][0] == "字段名"
-    assert prof_rows[1][0] == "姓名" and prof_rows[1][3] == 100.0
+            ws_prof = wb["数据覆盖率与字段画像"]
+            prof_rows = list(ws_prof.iter_rows(values_only=True))
+            assert prof_rows[0][0] == "字段名"
+            assert prof_rows[1][0] == "姓名" and prof_rows[1][3] == 100.0
+        finally:
+            wb.close()
+    finally:
+        res.file_path.unlink(missing_ok=True)
     assert res.summary_payload["columnProfiles"][2]["inferredType"] == "number"
 
     # 验证独立 StreamingCoverageProfiler 空值与混合类型统计

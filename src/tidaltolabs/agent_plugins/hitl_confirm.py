@@ -7,6 +7,7 @@ import copy
 import inspect
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -17,6 +18,7 @@ from typing import Any, Literal, Protocol
 from tidaltolabs.agent_core import (
     AgentContext,
     BeforeToolVerdict,
+    CoreError,
     ModeSpec,
     RouteContinue,
     RouteDirectAnswer,
@@ -208,6 +210,328 @@ class InMemoryHitlDraftStore:
             return self._entries.pop(draft_id, None) is not None
 
 
+_REDIS_CONSUME_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return {'ERR', 'NOT_FOUND'}
+end
+local ok, doc = pcall(cjson.decode, raw)
+if not ok or type(doc) ~= 'table' then
+  redis.call('DEL', KEYS[1])
+  return {'ERR', 'CORRUPT'}
+end
+local exp_at = tonumber(doc['expires_at'] or 0)
+local now_wall = tonumber(ARGV[5]) or 0
+if exp_at and exp_at > 0 and now_wall >= exp_at then
+  redis.call('DEL', KEYS[1])
+  return {'ERR', 'EXPIRED'}
+end
+if tostring(doc['user_id'] or '') ~= ARGV[1] then
+  return {'ERR', 'MISMATCH'}
+end
+if tostring(doc['conversation_uid'] or '') ~= ARGV[2] then
+  return {'ERR', 'MISMATCH'}
+end
+local dmode = tostring(doc['mode'] or 'default')
+if ARGV[3] == '1' then
+  if dmode ~= ARGV[4] then
+    return {'ERR', 'MISMATCH'}
+  end
+else
+  if dmode ~= '' and dmode ~= 'default' then
+    return {'ERR', 'MISMATCH'}
+  end
+end
+redis.call('DEL', KEYS[1])
+return {'OK', raw}
+"""
+
+
+def _validate_draft_id(draft_id: str) -> str:
+    """校验 draft_id 安全性，严禁 `{`/`}`/空白/控制字符，防止 Redis Cluster hash-tag 逃逸或 key 错配。"""
+    if not isinstance(draft_id, str) or not draft_id:
+        raise ValueError("非法的 HITL draft_id：不能为空")
+    for ch in draft_id:
+        code = ord(ch)
+        if ch in "{}" or code <= 0x20 or code == 0x7F:
+            raise ValueError(f"非法的 HITL draft_id（禁止包含空白、控制字符或大括号）: {draft_id!r}")
+    return draft_id
+
+
+def _decode_redis_text(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8")
+    return str(val)
+
+
+def _serialize_draft(draft: HitlDraft) -> str:
+    return json.dumps(
+        {
+            "draft_id": draft.draft_id,
+            "task_kind": draft.task_kind,
+            "tool_name": draft.tool_name,
+            "user_id": str(draft.user_id),
+            "conversation_uid": str(draft.conversation_uid or ""),
+            "mode": str(draft.mode or "default"),
+            "round_num": max(1, int(draft.round_num)),
+            "max_revisions": max(1, int(draft.max_revisions)),
+            "title": str(draft.title or ""),
+            "public_args": draft.public_args,
+            "protected_payload": draft.protected_payload,
+            "created_at": float(draft.created_at),
+            "expires_at": float(draft.expires_at),
+            "metadata": draft.metadata,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _deserialize_draft(raw: Any) -> HitlDraft:
+    doc = json.loads(_decode_redis_text(raw))
+    if not isinstance(doc, Mapping):
+        raise ValueError("Redis HITL 草案载荷非 JSON 对象")
+    return HitlDraft(
+        draft_id=str(doc["draft_id"]),
+        task_kind=str(doc["task_kind"]),
+        tool_name=str(doc["tool_name"]),
+        user_id=str(doc["user_id"]),
+        conversation_uid=str(doc.get("conversation_uid") or ""),
+        mode=str(doc.get("mode") or "default"),
+        round_num=max(1, int(doc.get("round_num") or 1)),
+        max_revisions=max(1, int(doc.get("max_revisions") or 3)),
+        title=str(doc.get("title") or ""),
+        public_args=dict(doc.get("public_args") or {}),
+        protected_payload=dict(doc.get("protected_payload") or {}),
+        created_at=float(doc.get("created_at") or 0.0),
+        expires_at=float(doc.get("expires_at") or 0.0),
+        metadata=dict(doc.get("metadata") or {}),
+    )
+
+
+class RedisHitlDraftStore:
+    """基于 Redis Cluster hash-tag 与 5-ARGV Lua 原子脚本的多副本 HITL 草案存储（满足 C43 / D16）。"""
+
+    def __init__(
+        self,
+        redis_client: Any = None,
+        *,
+        redis_provider: Callable[[], Any] | None = None,
+        key_prefix: str = "hitl:draft:",
+        use_hash_tag: bool = True,
+        fail_open: bool = False,
+        fallback_store: HitlDraftStore | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._redis_client = redis_client
+        self._redis_provider = redis_provider
+        self._key_prefix = str(key_prefix or "hitl:draft:")
+        self._use_hash_tag = bool(use_hash_tag)
+        self._fail_open = bool(fail_open)
+        self._fallback_store: HitlDraftStore | None = (
+            fallback_store if fallback_store is not None else (InMemoryHitlDraftStore() if self._fail_open else None)
+        )
+        self._clock = clock or time.time
+
+    def _build_key(self, draft_id: str) -> str:
+        safe_id = _validate_draft_id(draft_id)
+        return f"{self._key_prefix}{{{safe_id}}}" if self._use_hash_tag else f"{self._key_prefix}{safe_id}"
+
+    async def _resolve_client(self) -> Any:
+        if self._redis_client is not None:
+            return self._redis_client
+        if self._redis_provider is not None:
+            client = self._redis_provider()
+            if inspect.isawaitable(client):
+                client = await client
+            return client
+        return None
+
+    def _handle_unavailable(self, op_name: str, exc: Exception | None = None) -> HitlDraftStore:
+        if self._fail_open and self._fallback_store is not None:
+            logger.warning("[agent_plugins.hitl] Redis 存储不可用（%s），fail_open=True 降级至本地兜底存储", op_name)
+            return self._fallback_store
+        raise CoreError(
+            "HITL_DRAFT_STORE_UNAVAILABLE",
+            f"分布式 HITL 草案存储不可用（{op_name}），已按 Fail-Closed 策略拒绝操作。",
+            status_code=503,
+        ) from exc
+
+    async def save(self, draft: HitlDraft, *, ttl_seconds: int = 1800) -> HitlDraft:
+        key = self._build_key(draft.draft_id)
+        eff_ttl = max(1, int(ttl_seconds))
+        now_wall = float(self._clock())
+        stored = HitlDraft(
+            draft_id=draft.draft_id,
+            task_kind=draft.task_kind,
+            tool_name=draft.tool_name,
+            user_id=str(draft.user_id),
+            conversation_uid=str(draft.conversation_uid or ""),
+            mode=str(draft.mode or "default"),
+            round_num=max(1, int(draft.round_num)),
+            max_revisions=max(1, int(draft.max_revisions)),
+            title=str(draft.title or ""),
+            public_args=copy.deepcopy(draft.public_args),
+            protected_payload=copy.deepcopy(draft.protected_payload),
+            created_at=draft.created_at or now_wall,
+            expires_at=now_wall + eff_ttl,
+            metadata=copy.deepcopy(draft.metadata),
+        )
+        rds = await self._resolve_client()
+        if rds is None:
+            return await self._handle_unavailable("save").save(stored, ttl_seconds=eff_ttl)
+        try:
+            await rds.set(key, _serialize_draft(stored), ex=eff_ttl)
+            return InMemoryHitlDraftStore._clone_draft(stored)
+        except ValueError:
+            raise
+        except Exception as exc:
+            return await self._handle_unavailable("save", exc).save(stored, ttl_seconds=eff_ttl)
+
+    async def get(self, draft_id: str) -> HitlDraft | None:
+        key = self._build_key(draft_id)
+        rds = await self._resolve_client()
+        if rds is None:
+            return await self._handle_unavailable("get").get(draft_id)
+        try:
+            raw = await rds.get(key)
+            if raw is None:
+                return None
+            try:
+                draft = _deserialize_draft(raw)
+            except (ValueError, KeyError, TypeError):
+                await rds.delete(key)
+                return None
+            if draft.expires_at > 0 and float(self._clock()) >= draft.expires_at:
+                await rds.delete(key)
+                return None
+            return InMemoryHitlDraftStore._clone_draft(draft)
+        except Exception as exc:
+            return await self._handle_unavailable("get", exc).get(draft_id)
+
+    async def _consume_without_lua(
+        self,
+        rds: Any,
+        key: str,
+        *,
+        user_id: str | int,
+        conversation_uid: str | None,
+        mode: str | None,
+    ) -> HitlDraft | None:
+        raw = await rds.get(key)
+        if raw is None:
+            return None
+        try:
+            draft = _deserialize_draft(raw)
+        except (ValueError, KeyError, TypeError):
+            await rds.delete(key)
+            return None
+        if draft.expires_at > 0 and float(self._clock()) >= draft.expires_at:
+            await rds.delete(key)
+            return None
+        if str(draft.user_id) != str(user_id):
+            return None
+        if draft.conversation_uid != str(conversation_uid or ""):
+            return None
+        if mode is not None:
+            if draft.mode != str(mode):
+                return None
+        elif draft.mode and draft.mode != "default":
+            return None
+        # 非 Lua 客户端降级路径依赖 DEL 返回值区分谁赢得一次性消费权，防止并发双消费
+        deleted = await rds.delete(key)
+        if int(deleted or 0) == 0:
+            return None
+        return InMemoryHitlDraftStore._clone_draft(draft)
+
+    async def consume(
+        self,
+        draft_id: str,
+        *,
+        user_id: str | int,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+    ) -> HitlDraft | None:
+        """基于 5-ARGV Lua 原子脚本一次性 CAS 消费草案：错属主不删键、过期立即删键。"""
+        key = self._build_key(draft_id)
+        rds = await self._resolve_client()
+        if rds is None:
+            return await self._handle_unavailable("consume").consume(
+                draft_id,
+                user_id=user_id,
+                conversation_uid=conversation_uid,
+                mode=mode,
+            )
+        exp_uid = str(user_id)
+        exp_conv = str(conversation_uid or "")
+        mode_specified = "1" if mode is not None else "0"
+        exp_mode = str(mode) if mode is not None else "default"
+        now_wall = str(float(self._clock()))
+
+        eval_fn = getattr(rds, "eval", None)
+        if callable(eval_fn):
+            try:
+                res = eval_fn(_REDIS_CONSUME_LUA, 1, key, exp_uid, exp_conv, mode_specified, exp_mode, now_wall)
+                if inspect.isawaitable(res):
+                    res = await res
+            except NotImplementedError:
+                pass
+            except Exception as exc:
+                return await self._handle_unavailable("consume", exc).consume(
+                    draft_id,
+                    user_id=user_id,
+                    conversation_uid=conversation_uid,
+                    mode=mode,
+                )
+            else:
+                if not isinstance(res, (list, tuple)) or len(res) < 2:
+                    return None
+                status = _decode_redis_text(res[0])
+                if status != "OK":
+                    return None
+                try:
+                    return InMemoryHitlDraftStore._clone_draft(_deserialize_draft(res[1]))
+                except (ValueError, KeyError, TypeError):
+                    await rds.delete(key)
+                    return None
+        try:
+            return await self._consume_without_lua(
+                rds,
+                key,
+                user_id=user_id,
+                conversation_uid=conversation_uid,
+                mode=mode,
+            )
+        except Exception as exc:
+            return await self._handle_unavailable("consume", exc).consume(
+                draft_id,
+                user_id=user_id,
+                conversation_uid=conversation_uid,
+                mode=mode,
+            )
+
+    async def delete(self, draft_id: str) -> bool:
+        key = self._build_key(draft_id)
+        rds = await self._resolve_client()
+        if rds is None:
+            return await self._handle_unavailable("delete").delete(draft_id)
+        try:
+            deleted = await rds.delete(key)
+            return bool(int(deleted or 0) > 0)
+        except Exception as exc:
+            return await self._handle_unavailable("delete", exc).delete(draft_id)
+
+
+@dataclass(frozen=True)
+class HitlResolutionVerification:
+    """只读 HITL 回执预校验结果（不消费、不修改底层草案）。"""
+
+    matched: bool
+    valid: bool
+    action: Literal["confirm", "revise", "cancel"] | None = None
+    reason_code: str = "OK"
+    draft: HitlDraft | None = None
+
+
 @dataclass(frozen=True)
 class DraftInspectionResult:
     """HITL 草案落库前预检结果（LT 扩展点：不通过时驱动内核以 ToolShortCircuitErr 自纠偏）。"""
@@ -231,10 +555,87 @@ DraftInspectorFn = Callable[
     [HitlDraft, ToolCallRequest, AgentContext],
     DraftInspectionResult | Awaitable[DraftInspectionResult],
 ]
+DraftEnricherFn = Callable[
+    [HitlDraft, ToolCallRequest, AgentContext],
+    HitlDraft | Mapping[str, Any] | None | Awaitable[HitlDraft | Mapping[str, Any] | None],
+]
+ReviseHandlerFn = Callable[
+    [HitlDraft, dict[str, Any], str, AgentContext],
+    RouteVerdict | None | Awaitable[RouteVerdict | None],
+]
 BeforeConfirmGuardFn = Callable[
     [HitlDraft, dict[str, Any], AgentContext],
     RouteVerdict | None | Awaitable[RouteVerdict | None],
 ]
+
+
+def _snake_to_camel(key: str) -> str:
+    parts = key.split("_")
+    if len(parts) <= 1:
+        return key
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:] if p)
+
+
+def _camel_to_snake(key: str) -> str:
+    return re.sub(r"([A-Z])", lambda m: f"_{m.group(1).lower()}", key).lstrip("_")
+
+
+def _expand_protected_keys(protected_keys: Collection[str]) -> frozenset[str]:
+    expanded: set[str] = set()
+    for raw in protected_keys:
+        k = str(raw).strip()
+        if not k:
+            continue
+        expanded.add(k)
+        expanded.add(_snake_to_camel(k))
+        expanded.add(_camel_to_snake(k))
+    return frozenset(expanded)
+
+
+def _strip_keys_recursive(obj: Any, blocked: frozenset[str]) -> Any:
+    if isinstance(obj, Mapping):
+        return {
+            str(k): _strip_keys_recursive(v, blocked)
+            for k, v in obj.items()
+            if str(k) not in blocked
+        }
+    if isinstance(obj, list):
+        return [_strip_keys_recursive(it, blocked) for it in obj]
+    if isinstance(obj, tuple):
+        return [_strip_keys_recursive(it, blocked) for it in obj]
+    return obj
+
+
+def sanitize_hitl_request_payload(
+    payload: HitlRequestPayload,
+    protected_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
+) -> HitlRequestPayload:
+    """纯函数：自动双向展开 snake/camel 保护键，递归剥离 `initial_values`、`metadata` 与 `fields` 中的敏感键。"""
+    blocked = _expand_protected_keys(protected_keys)
+    if not blocked:
+        return payload
+    cleaned_initial = _strip_keys_recursive(dict(payload.initial_values or {}), blocked)
+    cleaned_meta = _strip_keys_recursive(dict(payload.metadata or {}), blocked)
+    cleaned_fields = [f for f in payload.fields if f.name not in blocked]
+    return payload.model_copy(
+        update={
+            "initial_values": cleaned_initial,
+            "metadata": cleaned_meta,
+            "fields": cleaned_fields,
+        }
+    )
+
+
+def strip_protected_dict_keys(
+    data: Mapping[str, Any],
+    protected_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
+) -> dict[str, Any]:
+    """按双向展开的受保护键集合递归剥离摘要字典中的全部内部字段，绝不回传敏感载荷。"""
+    blocked = _expand_protected_keys(protected_keys)
+    if not blocked:
+        return dict(data)
+    res: Any = _strip_keys_recursive(dict(data), blocked)
+    return dict(res) if isinstance(res, Mapping) else {}
 
 
 def _extract_user_values(payload: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -270,6 +671,8 @@ class MultiRoundHitlConfirmHook:
         immediate_reply_builder: DraftImmediateReplyFn | None = None,
         on_confirmed_dispatch: Callable[[HitlDraft, dict[str, Any], AgentContext], None] | None = None,
         draft_inspector: DraftInspectorFn | None = None,
+        draft_enricher: DraftEnricherFn | None = None,
+        on_revise: ReviseHandlerFn | None = None,
         on_before_confirm: BeforeConfirmGuardFn | None = None,
         max_revisions: int = 3,
         ttl_seconds: int = 1800,
@@ -278,6 +681,7 @@ class MultiRoundHitlConfirmHook:
         failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed",
         default_custom_input_label: str = "其他补充或修改意见",
         default_custom_input_placeholder: str = "若预设选项不符合需求，请直接输入调整要求",
+        expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = True,
     ) -> None:
         self.order = int(order)
         self.failure_policy: Literal["fail_open", "fail_closed"] = failure_policy
@@ -287,17 +691,20 @@ class MultiRoundHitlConfirmHook:
         self._request_builder = request_builder
         self._confirm_policy = confirm_policy
         self._ambiguity_detector = ambiguity_detector
-        self._protected_keys = frozenset(str(k) for k in protected_arg_keys)
+        self._protected_keys = _expand_protected_keys(protected_arg_keys)
         self._dispatch_payload_builder = dispatch_payload_builder
         self._immediate_reply_builder = immediate_reply_builder
         self._on_confirmed_dispatch = on_confirmed_dispatch
         self._draft_inspector = draft_inspector
+        self._draft_enricher = draft_enricher
+        self._on_revise = on_revise
         self._on_before_confirm = on_before_confirm
         self._max_revisions = max(1, int(max_revisions))
         self._ttl_seconds = max(60, int(ttl_seconds))
         self._modes = frozenset(str(m) for m in modes) if modes is not None else None
         self._default_custom_label = default_custom_input_label
         self._default_custom_placeholder = default_custom_input_placeholder
+        self._expose_tool_name_in_metadata = expose_tool_name_in_metadata
         if self._confirm_policy == "when_ambiguous" and self._ambiguity_detector is None:
             logger.warning(
                 "[agent_plugins.hitl] task_kind=%s 配置了 confirm_policy='when_ambiguous' "
@@ -319,6 +726,75 @@ class MultiRoundHitlConfirmHook:
         suffix = request_id[len(prefix) :]
         return len(suffix) == 12 and all(ch in _HEX_CHARS for ch in suffix)
 
+    def _should_expose_tool_name(self, ctx: AgentContext) -> bool:
+        if callable(self._expose_tool_name_in_metadata):
+            return bool(self._expose_tool_name_in_metadata(ctx))
+        return bool(self._expose_tool_name_in_metadata)
+
+    async def verify_resolution(
+        self,
+        turn: TurnInput,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> HitlResolutionVerification:
+        """只读预校验 HITL 回执（不消费草案），用于提前检查属主/会话/过期与修订配额。"""
+        res = turn.hitl_resolution
+        if res is None or not res.request_id or not self._mode_matches(mode.name):
+            return HitlResolutionVerification(matched=False, valid=False, reason_code="NO_RESOLUTION")
+        try:
+            peek = await self._draft_store.get(res.request_id)
+        except ValueError:
+            return HitlResolutionVerification(matched=False, valid=False, reason_code="INVALID_REQUEST_ID")
+        if peek is None:
+            own = self._is_own_draft_id(res.request_id)
+            return HitlResolutionVerification(
+                matched=own,
+                valid=False,
+                reason_code="EXPIRED_OR_MISSING" if own else "NOT_OUR_DRAFT",
+            )
+        if peek.task_kind != self._task_kind:
+            return HitlResolutionVerification(matched=False, valid=False, reason_code="NOT_OUR_DRAFT")
+        if (
+            str(peek.user_id) != str(ctx.user_id)
+            or peek.conversation_uid != str(ctx.conversation_uid or "")
+            or peek.mode != str(mode.name)
+        ):
+            return HitlResolutionVerification(
+                matched=True,
+                valid=False,
+                reason_code="OWNERSHIP_MISMATCH",
+                draft=peek,
+            )
+        eff_action: Literal["confirm", "revise", "cancel"] = (
+            "cancel"
+            if (res.action == "cancel" or res.approved is False or res.selected_option_id == "cancel")
+            else ("revise" if res.action == "revise" else "confirm")
+        )
+        custom_text = (res.custom_input or "").strip()
+        is_revise = (
+            eff_action == "revise"
+            or res.selected_option_id == "revise"
+            or (eff_action == "confirm" and bool(custom_text))
+        )
+        final_action: Literal["confirm", "revise", "cancel"] = (
+            "cancel" if eff_action == "cancel" else ("revise" if is_revise else "confirm")
+        )
+        if is_revise and peek.round_num >= peek.max_revisions:
+            return HitlResolutionVerification(
+                matched=True,
+                valid=False,
+                action="revise",
+                reason_code="REVISION_LIMIT_REACHED",
+                draft=peek,
+            )
+        return HitlResolutionVerification(
+            matched=True,
+            valid=True,
+            action=final_action,
+            reason_code="OK",
+            draft=peek,
+        )
+
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
         """在 `route` 阶段拦截针对本 `task_kind` 草案的确认、修订与取消回执。"""
         res = turn.hitl_resolution
@@ -326,7 +802,10 @@ class MultiRoundHitlConfirmHook:
             return RouteContinue()
 
         # 先只读探测草案归属的 task_kind，避免多插件共存时误消费其他插件的草案
-        peek = await self._draft_store.get(res.request_id)
+        try:
+            peek = await self._draft_store.get(res.request_id)
+        except ValueError:
+            return RouteContinue()
         if peek is None:
             # 仅精确匹配本插件 draft_id 规范时才回报过期提示，避免前缀碰撞误拦截其他插件草案
             if self._is_own_draft_id(res.request_id):
@@ -380,14 +859,42 @@ class MultiRoundHitlConfirmHook:
                     )
                 )
             next_round = draft.round_num + 1
+            blocked_keys = self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS
+            sanitized_revise_values = {k: v for k, v in user_values.items() if k not in blocked_keys}
+            if self._on_revise is not None:
+                revise_verdict = self._on_revise(draft, sanitized_revise_values, custom_text, ctx)
+                if inspect.isawaitable(revise_verdict):
+                    revise_verdict = await revise_verdict
+                if revise_verdict is not None:
+                    # on_revise 直接接管裁决（如 0-LLM 原地重发卡片或直接回复），清除前序跨轮指针防串态
+                    ctx.extras.pop(self._prev_draft_extra_key(), None)
+                    if isinstance(revise_verdict, RouteHitlPause):
+                        cleaned_pause = sanitize_hitl_request_payload(revise_verdict.request, self._protected_keys)
+                        pause_meta = dict(cleaned_pause.metadata or {})
+                        if not self._should_expose_tool_name(ctx):
+                            pause_meta.pop("toolName", None)
+                        enforced_pause_req = cleaned_pause.model_copy(
+                            update={
+                                "allow_custom_input": True,
+                                "metadata": pause_meta,
+                                "custom_input_label": (
+                                    cleaned_pause.custom_input_label or self._default_custom_label
+                                ),
+                                "custom_input_placeholder": (
+                                    cleaned_pause.custom_input_placeholder or self._default_custom_placeholder
+                                ),
+                            }
+                        )
+                        return RouteHitlPause(request=enforced_pause_req)
+                    return revise_verdict
             ctx.extras[self._prev_draft_extra_key()] = draft
             directive_parts = [
                 f"[多轮 HITL 修订反馈] 当前为「{draft.title or draft.task_kind}」"
                 f"第 {draft.round_num} 轮确认后的修订请求。",
                 f"原草案公开参数：{json.dumps(draft.public_args, ensure_ascii=False)}",
             ]
-            if user_values:
-                directive_parts.append(f"用户表单修改项：{json.dumps(user_values, ensure_ascii=False)}")
+            if sanitized_revise_values:
+                directive_parts.append(f"用户表单修改项：{json.dumps(sanitized_revise_values, ensure_ascii=False)}")
             if custom_text:
                 directive_parts.append(f"用户自定义修改意见：{custom_text}")
             directive_parts.append(
@@ -427,9 +934,7 @@ class MultiRoundHitlConfirmHook:
                         if guard_verdict.summary_payload is not None
                         else guard_verdict.payload
                     )
-                    safe_summary = {
-                        k: v for k, v in base_summary.items() if k not in self._protected_keys
-                    }
+                    safe_summary = strip_protected_dict_keys(base_summary, self._protected_keys)
                     return RouteDispatchAsync(
                         task_kind=guard_verdict.task_kind,
                         payload=guard_verdict.payload,
@@ -460,8 +965,8 @@ class MultiRoundHitlConfirmHook:
             if self._immediate_reply_builder is not None
             else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
         )
-        # 遵循 C18：公开摘要必须剥离全部受保护内部字段，严禁经 SSE/账本回传浏览器
-        public_summary = {k: v for k, v in dispatch_payload.items() if k not in self._protected_keys}
+        # 遵循 C18：公开摘要必须递归剥离全部受保护内部字段，严禁经 SSE/账本回传浏览器
+        public_summary = strip_protected_dict_keys(dispatch_payload, self._protected_keys)
         return RouteDispatchAsync(
             task_kind=draft.task_kind,
             payload=dispatch_payload,
@@ -565,6 +1070,40 @@ class MultiRoundHitlConfirmHook:
                 metadata=draft_meta,
             )
 
+        if self._draft_enricher is not None:
+            enriched = self._draft_enricher(draft, call, ctx)
+            if inspect.isawaitable(enriched):
+                enriched = await enriched
+            if isinstance(enriched, HitlDraft):
+                draft = enriched
+            elif isinstance(enriched, Mapping):
+                upd_pub = dict(draft.public_args)
+                if isinstance(enriched.get("public_args"), Mapping):
+                    upd_pub.update(dict(enriched["public_args"]))
+                upd_prot = dict(draft.protected_payload)
+                if isinstance(enriched.get("protected_payload"), Mapping):
+                    upd_prot.update(dict(enriched["protected_payload"]))
+                upd_meta = dict(draft.metadata)
+                if isinstance(enriched.get("metadata"), Mapping):
+                    upd_meta.update(dict(enriched["metadata"]))
+                upd_title = str(enriched.get("title") or draft.title)
+                draft = HitlDraft(
+                    draft_id=draft.draft_id,
+                    task_kind=draft.task_kind,
+                    tool_name=draft.tool_name,
+                    user_id=draft.user_id,
+                    conversation_uid=draft.conversation_uid,
+                    mode=draft.mode,
+                    round_num=draft.round_num,
+                    max_revisions=draft.max_revisions,
+                    title=upd_title,
+                    public_args=upd_pub,
+                    protected_payload=upd_prot,
+                    created_at=draft.created_at,
+                    expires_at=draft.expires_at,
+                    metadata=upd_meta,
+                )
+
         saved = await self._draft_store.save(draft, ttl_seconds=self._ttl_seconds)
 
         try:
@@ -578,7 +1117,10 @@ class MultiRoundHitlConfirmHook:
         # 强制守卫 C17：必须开启自定义输入出口并绑定服务端 draft_id
         merged_meta = dict(req_res.metadata or {})
         merged_meta.setdefault("taskKind", saved.task_kind)
-        merged_meta.setdefault("toolName", saved.tool_name)
+        if self._should_expose_tool_name(ctx):
+            merged_meta.setdefault("toolName", saved.tool_name)
+        else:
+            merged_meta.pop("toolName", None)
         merged_meta["round"] = saved.round_num
         merged_meta["maxRevisions"] = saved.max_revisions
         revisions_exhausted = saved.round_num >= saved.max_revisions
@@ -592,15 +1134,18 @@ class MultiRoundHitlConfirmHook:
         if revisions_exhausted:
             eff_options = [opt for opt in eff_options if opt.id != "revise"]
 
-        enforced_req = req_res.model_copy(
-            update={
-                "request_id": saved.draft_id,
-                "options": eff_options,
-                "allow_custom_input": True,
-                "custom_input_label": req_res.custom_input_label or self._default_custom_label,
-                "custom_input_placeholder": req_res.custom_input_placeholder or self._default_custom_placeholder,
-                "metadata": merged_meta,
-            }
+        enforced_req = sanitize_hitl_request_payload(
+            req_res.model_copy(
+                update={
+                    "request_id": saved.draft_id,
+                    "options": eff_options,
+                    "allow_custom_input": True,
+                    "custom_input_label": req_res.custom_input_label or self._default_custom_label,
+                    "custom_input_placeholder": req_res.custom_input_placeholder or self._default_custom_placeholder,
+                    "metadata": merged_meta,
+                }
+            ),
+            self._protected_keys,
         )
         ctx.extras.pop(self._prev_draft_extra_key(), None)
         return ToolPauseHitl(request=enforced_req)
@@ -611,12 +1156,17 @@ __all__ = [
     "BeforeConfirmGuardFn",
     "DEFAULT_PROTECTED_ARG_KEYS",
     "DraftDispatchPayloadFn",
+    "DraftEnricherFn",
     "DraftImmediateReplyFn",
     "DraftInspectionResult",
     "DraftInspectorFn",
     "DraftRequestBuilderFn",
     "HitlDraft",
     "HitlDraftStore",
+    "HitlResolutionVerification",
     "InMemoryHitlDraftStore",
     "MultiRoundHitlConfirmHook",
+    "RedisHitlDraftStore",
+    "ReviseHandlerFn",
+    "sanitize_hitl_request_payload",
 ]

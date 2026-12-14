@@ -601,15 +601,17 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
         noop_prog,
     )
     assert xlsx_art.filename.endswith(".xlsx")
+    assert xlsx_art.file_path is not None and xlsx_art.delete_source_after_save is True
     # 直接检查生成 xlsx XML 中的字符串值与原始 18 位数字完全一致
-    from io import BytesIO
-
-    with zipfile.ZipFile(BytesIO(xlsx_art.content)) as zf:
-        xml_blob = "".join(
-            zf.read(name).decode("utf-8", errors="ignore")
-            for name in zf.namelist()
-            if name.startswith("xl/worksheets/sheet") or name == "xl/sharedStrings.xml"
-        )
+    try:
+        with zipfile.ZipFile(xlsx_art.file_path) as zf:
+            xml_blob = "".join(
+                zf.read(name).decode("utf-8", errors="ignore")
+                for name in zf.namelist()
+                if name.startswith("xl/worksheets/sheet") or name == "xl/sharedStrings.xml"
+            )
+    finally:
+        xlsx_art.file_path.unlink(missing_ok=True)
     assert long_id in xml_blob
 
     # 5.2 DeepReportExecutor 默认 draft_fallback_on_error=False 向上抛出异常，且取消判定通过 ctx.is_cancelled() 隔离
@@ -852,7 +854,7 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert eof_rep.passed == 1 and "done" in eof_rep.results[0].events
     await eof_runner.aclose()
 
-    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b6" + Report 文件名清洗
+    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b7" + Report 文件名清洗
     sched_store = InMemoryScheduleStore()
     sched_cap = SchedulerCapability(sched_store)
     sched_app = AgentRuntimeApp(llm=s_router)
@@ -864,11 +866,11 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
     pdf_c = PdfRenderClient(base_url="http://mock.pdf", http_client=httpx.AsyncClient())
-    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b6"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.0.0b6"
-    assert ReportCapability().version == "1.0.0b6"
-    assert SafetyCapability(s_hook).version == "1.0.0b6"
-    assert sched_cap.version == "1.0.0b6"
+    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b7"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.0.0b7"
+    assert ReportCapability().version == "1.0.0b7"
+    assert SafetyCapability(s_hook).version == "1.0.0b7"
+    assert sched_cap.version == "1.0.0b7"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()

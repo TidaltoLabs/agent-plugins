@@ -7,6 +7,7 @@ import io
 import math
 import os
 import re
+import tempfile
 import threading
 import uuid
 from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -29,6 +30,7 @@ from tidaltolabs.agent_core import (
 from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
 
 from tidaltolabs.agent_plugins._version import __version__
+from tidaltolabs.agent_plugins.excel.chunker import analyze_plain_select
 from tidaltolabs.agent_plugins.excel.policies import (
     DEFAULT_AGGREGATE_INTENT_KEYWORDS,
     DEFAULT_DETAIL_INTENT_KEYWORDS,
@@ -43,12 +45,15 @@ from tidaltolabs.agent_plugins.hitl_confirm import (
     AmbiguityDetectorFn,
     BeforeConfirmGuardFn,
     DraftDispatchPayloadFn,
+    DraftEnricherFn,
     DraftInspectionResult,
     DraftInspectorFn,
     HitlDraft,
     HitlDraftStore,
     InMemoryHitlDraftStore,
     MultiRoundHitlConfirmHook,
+    ReviseHandlerFn,
+    strip_protected_dict_keys,
 )
 
 TabularBatchFetcher = Callable[
@@ -320,6 +325,7 @@ class RichCoverageProfiler:
         limit_meta: Mapping[str, Any] | None = None,
         masked_headers: Sequence[str] = (),
         now_cst: datetime | None = None,
+        caliber_note_suffix: str = "",
     ) -> dict[str, Any]:
         """汇总覆盖摘要字典，兼容摘要 Sheet 渲染与异步任务摘要 JSON。"""
         ts = now_cst or datetime.now(_CST_TZ)
@@ -381,6 +387,9 @@ class RichCoverageProfiler:
             )
         else:
             caliber_note = f"完整导出全量结果（单次上限 {max_rows_limit:,} 行，未触发截断）"
+        suffix_clean = str(caliber_note_suffix or "").strip()
+        if suffix_clean:
+            caliber_note = f"{caliber_note}；{suffix_clean}"
 
         period_brief = "未识别独立日期周期列"
         if periods:
@@ -420,19 +429,47 @@ class RichCoverageProfiler:
         }
 
 
-def _sanitize_sheet_name(name: str, *, fallback: str = "Sheet") -> str:
-    """清洗 Excel 工作表标签名：去除非法字符、首尾单引号，限制 31 字符内并支持空回退。"""
-    cleaned = re.sub(r"[\\/?*\[\]:]+", "_", str(name or "")).strip("' ")
+@dataclass(frozen=True)
+class SummaryTableSection:
+    """附加渲染于 Excel 摘要页尾部的扩展表格区段（如分块口径说明、权限审计摘录）。"""
+
+    title: str
+    headers: tuple[str, ...]
+    rows: tuple[tuple[Any, ...], ...] = ()
+
+
+def sanitize_sheet_name(
+    name: str,
+    *,
+    fallback: str = "Sheet",
+    used_names: set[str] | None = None,
+) -> str:
+    """清洗 Excel 工作表名称（剔除非法字符与控制符 `\x00-\x1f\x7f`、限制 31 字符、支持大小写不敏感去重）。"""
+    cleaned = re.sub(r"[\x00-\x1f\x7f\\/?*\[\]:]+", "_", str(name or "")).strip("' ")
     if len(cleaned) > 31:
         cleaned = cleaned[:31].rstrip("' ")
     if not cleaned:
-        fb = re.sub(r"[\\/?*\[\]:]+", "_", str(fallback or "Sheet")).strip("' ")[:31]
-        return fb or "Sheet"
-    return cleaned
+        fb = re.sub(r"[\x00-\x1f\x7f\\/?*\[\]:]+", "_", str(fallback or "Sheet")).strip("' ")[:31]
+        cleaned = fb or "Sheet"
+    if used_names is None:
+        return cleaned
+
+    cand = cleaned
+    idx = 2
+    while cand.lower() in used_names:
+        suffix = f"_{idx}"
+        head = cleaned[: max(1, 31 - len(suffix))].rstrip("' ")
+        cand = f"{head}{suffix}"
+        idx += 1
+    used_names.add(cand.lower())
+    return cand
+
+
+_sanitize_sheet_name = sanitize_sheet_name
 
 
 class StreamingDualSheetWorkbookWriter:
-    """流式双 Sheet（数据明细 + 数据说明与覆盖摘要）`.xlsx` 写入器（`constant_memory=True`）。"""
+    """流式多 Sheet（数据明细自动分片 + 数据说明与覆盖摘要）`.xlsx` 写入器（`constant_memory=True`）。"""
 
     def __init__(
         self,
@@ -444,6 +481,7 @@ class StreamingDualSheetWorkbookWriter:
         title: str = "全量数据导出",
         space_name: str = "",
         max_rows_limit: int = 50000,
+        sheet_max_rows: int = 1_000_000,
         limit_meta: Mapping[str, Any] | None = None,
         data_sheet_name: str = "数据明细",
         summary_sheet_name: str = "数据说明与覆盖摘要",
@@ -451,6 +489,9 @@ class StreamingDualSheetWorkbookWriter:
         id_header_keywords: Sequence[str] = _DEFAULT_ID_HEADER_KEYWORDS,
         scope_name_sanitizer: Callable[[str], str] | None = None,
         summary_style: Literal["rich", "profile"] = "rich",
+        row_transformer: Callable[[Sequence[Any]], Sequence[Any]] | None = None,
+        extra_summary_sections: Sequence[SummaryTableSection] = (),
+        caliber_note_suffix: str = "",
     ) -> None:
         try:
             import xlsxwriter
@@ -464,6 +505,9 @@ class StreamingDualSheetWorkbookWriter:
         self._in_memory = isinstance(output_path, io.BytesIO)
         self.output_path: Path | None = None if self._in_memory else Path(output_path)  # type: ignore[arg-type]
         self._summary_style: Literal["rich", "profile"] = summary_style
+        self._row_transformer = row_transformer
+        self._extra_summary_sections = tuple(extra_summary_sections)
+        self._caliber_note_suffix = str(caliber_note_suffix or "")
         self._column_profiler = StreamingCoverageProfiler(display_headers) if summary_style == "profile" else None
         self.title = str(title or "全量数据导出")
         self.space_name = (
@@ -472,11 +516,21 @@ class StreamingDualSheetWorkbookWriter:
             else (str(space_name or "").strip() or "授权数据空间")
         )
         self.max_rows_limit = int(max_rows_limit)
+        self._sheet_max_rows = max(1, min(1_048_575, int(sheet_max_rows)))
         self.limit_meta = dict(limit_meta or {})
-        self._data_sheet_name = _sanitize_sheet_name(data_sheet_name, fallback="数据明细")
-        self._summary_sheet_name = _sanitize_sheet_name(summary_sheet_name, fallback="数据说明与覆盖摘要")
-        if self._summary_sheet_name == self._data_sheet_name:
-            self._summary_sheet_name = _sanitize_sheet_name(f"{self._summary_sheet_name[:28]}_摘要", fallback="摘要")
+        self._used_sheet_names_lower: set[str] = set()
+        self._data_sheet_name = sanitize_sheet_name(
+            data_sheet_name,
+            fallback="数据明细",
+            used_names=self._used_sheet_names_lower,
+        )
+        self._data_sheet_base = self._data_sheet_name
+        # 预先注册摘要 Sheet 名称防止后续懒切换生成的明细_2 / 明细_3 与摘要页撞名
+        self._summary_sheet_name = sanitize_sheet_name(
+            summary_sheet_name,
+            fallback="数据说明与覆盖摘要",
+            used_names=self._used_sheet_names_lower,
+        )
         self._escape_formulas = escape_formulas
         self.masked_set = {str(m).strip() for m in masked_headers if str(m).strip()}
         self.masked_set_lower = {m.lower() for m in self.masked_set}
@@ -552,28 +606,63 @@ class StreamingDualSheetWorkbookWriter:
         )
         self._cell_fmt = self._workbook.add_format({"font_name": "Microsoft YaHei", "font_size": 10})
 
-        self._ws_data = self._workbook.add_worksheet(self._data_sheet_name)
-        self._ws_data.freeze_panes(1, 0)
+        self._ws_data: Any = None
+        self._next_row = 1
+        self._current_sheet_rows = 0
+        self._sheet_partitions: list[dict[str, Any]] = [
+            {"sheetName": self._data_sheet_name, "startRow": 1, "endRow": 0, "rowCount": 0}
+        ]
+        self._open_data_worksheet(self._data_sheet_name)
+
+    def _open_data_worksheet(self, sheet_name: str) -> None:
+        ws = self._workbook.add_worksheet(sheet_name)
+        ws.freeze_panes(1, 0)
         for col_idx, header_text in enumerate(self.sheet_headers):
             init_width = max(14, min(42, display_width(header_text) + 6))
-            self._ws_data.set_column(col_idx, col_idx, init_width)
-            self._ws_data.write_string(0, col_idx, self._safe_summary_text(header_text), self._hdr_fmt)
+            ws.set_column(col_idx, col_idx, init_width)
+            ws.write_string(0, col_idx, self._safe_summary_text(header_text), self._hdr_fmt)
+        self._ws_data = ws
         self._next_row = 1
+        self._current_sheet_rows = 0
 
     def write_rows(self, rows: Sequence[Sequence[Any]]) -> int:
-        """流式写入一批明细行并更新覆盖率画像，返回当前累计写入总行数（线程锁串行保护）。"""
+        """流式写入一批明细行并按需懒切换数据分片，返回当前累计写入总行数（线程锁串行保护）。"""
         with self._io_lock:
             if self._closed or self._workbook_closed:
                 raise RuntimeError("StreamingDualSheetWorkbookWriter 已关闭，禁止继续写入")
-            for row in rows:
+            for raw_row in rows:
+                # 严格遵循 C45：先执行 row_transformer（如异常则中止且不提前开空分片），再检查懒分片切换
+                eff_row = self._row_transformer(raw_row) if self._row_transformer is not None else raw_row
+                if self._current_sheet_rows >= self._sheet_max_rows:
+                    part_idx = len(self._sheet_partitions) + 1
+                    next_sheet_name = sanitize_sheet_name(
+                        f"{self._data_sheet_base}_{part_idx}",
+                        fallback=f"Sheet_{part_idx}",
+                        used_names=self._used_sheet_names_lower,
+                    )
+                    self._open_data_worksheet(next_sheet_name)
+                    self._sheet_partitions.append(
+                        {
+                            "sheetName": next_sheet_name,
+                            "startRow": self._total_rows + 1,
+                            "endRow": self._total_rows,
+                            "rowCount": 0,
+                        }
+                    )
+
                 self._total_rows += 1
+                self._current_sheet_rows += 1
+                cur_part = self._sheet_partitions[-1]
+                cur_part["endRow"] = self._total_rows
+                cur_part["rowCount"] = self._current_sheet_rows
+
                 if self.profiler is not None:
-                    self.profiler.observe_row(row)
+                    self.profiler.observe_row(eff_row)
                 if self._column_profiler is not None:
-                    self._column_profiler.observe_row(row)
+                    self._column_profiler.observe_row(eff_row)
                 r_idx = self._next_row
                 for c_idx in range(self._col_count):
-                    val = row[c_idx] if c_idx < len(row) else None
+                    val = eff_row[c_idx] if c_idx < len(eff_row) else None
                     norm = normalize_excel_cell(
                         val,
                         id_like=self._id_flags[c_idx],
@@ -590,7 +679,33 @@ class StreamingDualSheetWorkbookWriter:
         raw = str(value)
         return str(sanitize_spreadsheet_cell(raw)) if self._escape_formulas else raw
 
-    def _write_summary_sheet(self, summary: dict[str, Any]) -> None:
+    def _write_extra_sections(self, ws: Any, start_row: int, sections: Sequence[SummaryTableSection]) -> None:
+        r = start_row
+        for sec in sections:
+            r += 1
+            col_span = max(2, len(sec.headers))
+            ws.write_string(r, 0, self._safe_summary_text(sec.title), self._sec_fmt)
+            for ci in range(1, col_span):
+                ws.write_blank(r, ci, None, self._sec_fmt)
+            r += 1
+            for ci, h in enumerate(sec.headers):
+                ws.write_string(r, ci, self._safe_summary_text(h), self._hdr_fmt)
+            r += 1
+            for row in sec.rows:
+                for ci, val in enumerate(row):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and not (
+                        isinstance(val, float) and (math.isnan(val) or math.isinf(val))
+                    ):
+                        ws.write_number(r, ci, val, self._cell_fmt)
+                    else:
+                        ws.write_string(r, ci, self._safe_summary_text("" if val is None else val), self._cell_fmt)
+                r += 1
+
+    def _write_summary_sheet(
+        self,
+        summary: dict[str, Any],
+        extra_sections: Sequence[SummaryTableSection] = (),
+    ) -> None:
         ws = self._workbook.add_worksheet(self._summary_sheet_name)
         ws.set_column(0, 0, 26)
         ws.set_column(1, 1, 24)
@@ -676,7 +791,15 @@ class StreamingDualSheetWorkbookWriter:
             ws.write_string(r, 3, f"{item['nonNullRate']:.1f}%", self._cell_fmt)
             r += 1
 
-    def _write_profile_sheet(self, *, truncated: bool) -> list[dict[str, Any]]:
+        if extra_sections:
+            self._write_extra_sections(ws, r, extra_sections)
+
+    def _write_profile_sheet(
+        self,
+        *,
+        truncated: bool,
+        extra_sections: Sequence[SummaryTableSection] = (),
+    ) -> list[dict[str, Any]]:
         assert self._column_profiler is not None
         profiles = self._column_profiler.finalize()
         ws_prof = self._workbook.add_worksheet(self._summary_sheet_name)
@@ -697,6 +820,8 @@ class StreamingDualSheetWorkbookWriter:
         ws_prof.write_string(meta_start, 1, self._safe_summary_text(self.title), self._cell_fmt)
         ws_prof.write_string(meta_start + 1, 0, "是否截断", self._cell_fmt)
         ws_prof.write_string(meta_start + 1, 1, "是" if truncated else "否", self._cell_fmt)
+        if extra_sections:
+            self._write_extra_sections(ws_prof, meta_start + 2, extra_sections)
         return [
             {
                 "column": p.column_name,
@@ -707,15 +832,33 @@ class StreamingDualSheetWorkbookWriter:
             for p in profiles
         ]
 
-    def close(self, *, truncated: bool = False) -> dict[str, Any]:
-        """写入第二页覆盖率摘要、关闭并落盘 `.xlsx`，返回摘要字典（线程锁串行保护）。"""
+    def close(
+        self,
+        *,
+        truncated: bool = False,
+        caliber_note_suffix: str = "",
+        extra_summary_sections: Sequence[SummaryTableSection] = (),
+    ) -> dict[str, Any]:
+        """写入覆盖率摘要（与附加区段）、关闭并落盘 `.xlsx`，返回摘要字典（线程锁串行保护）。"""
         with self._io_lock:
             if self._closed:
                 raise RuntimeError("StreamingDualSheetWorkbookWriter 已关闭，禁止重复调用")
             self._closed = True
             masked_hdrs = [h for h, flagged in zip(self.sheet_headers, self.masked_flags, strict=True) if flagged]
+            eff_suffix = str(caliber_note_suffix or self._caliber_note_suffix).strip()
+            eff_sections = [*self._extra_summary_sections, *extra_summary_sections]
+            partitions = [dict(p) for p in self._sheet_partitions]
+            sheet_names = [str(p["sheetName"]) for p in partitions]
+
             if self._summary_style == "profile" and self._column_profiler is not None:
-                column_profiles = self._write_profile_sheet(truncated=truncated)
+                column_profiles = self._write_profile_sheet(truncated=truncated, extra_sections=eff_sections)
+                base_note = (
+                    f"已达单次导出上限 {self.max_rows_limit:,} 行，结果已按上限截断"
+                    if truncated
+                    else f"完整导出全量结果（单次上限 {self.max_rows_limit:,} 行，未触发截断）"
+                )
+                if eff_suffix:
+                    base_note = f"{base_note}；{eff_suffix}"
                 summary: dict[str, Any] = {
                     "title": self.title,
                     "spaceName": self.space_name,
@@ -723,6 +866,7 @@ class StreamingDualSheetWorkbookWriter:
                     "truncated": truncated,
                     "maxRowsLimit": self.max_rows_limit,
                     "limitMeta": dict(self.limit_meta),
+                    "caliberNote": base_note,
                     "maskedColumns": masked_hdrs,
                     "columnProfiles": column_profiles,
                 }
@@ -735,8 +879,17 @@ class StreamingDualSheetWorkbookWriter:
                     max_rows_limit=self.max_rows_limit,
                     limit_meta=self.limit_meta,
                     masked_headers=masked_hdrs,
+                    caliber_note_suffix=eff_suffix,
                 )
-                self._write_summary_sheet(summary)
+                if eff_sections:
+                    self._write_summary_sheet(summary, extra_sections=eff_sections)
+                else:
+                    self._write_summary_sheet(summary)
+
+            summary["sheetCount"] = len(partitions)
+            summary["sheetNames"] = sheet_names
+            summary["sheetMaxRows"] = self._sheet_max_rows
+            summary["sheetPartitions"] = partitions
             self._workbook.close()
             self._workbook_closed = True
             return summary
@@ -851,6 +1004,7 @@ class ExcelHitlGranularityInspector:
         max_self_corrections: int = 2,
         candidate_state_key: str = "_excel_export_candidate",
         intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = None,
+        preaggregated_classifier: Callable[[str], bool] | None = None,
     ) -> None:
         self._tiny_agg_max_rows = max(1, int(tiny_aggregate_max_rows))
         self._detail_keywords = tuple(detail_keywords)
@@ -861,6 +1015,7 @@ class ExcelHitlGranularityInspector:
         self._max_self_corrections = max(0, int(max_self_corrections))
         self._candidate_state_key = str(candidate_state_key)
         self._intent_resolver = intent_resolver
+        self._preaggregated_classifier = preaggregated_classifier
 
     @staticmethod
     def _normalize_sql_ws(sql: str) -> str:
@@ -922,7 +1077,7 @@ class ExcelHitlGranularityInspector:
             est_rows = max(0, int(raw_est))
 
         cand = ctx.extras.get(self._candidate_state_key)
-        if isinstance(cand, ExportCandidate):
+        if cand is not None and isinstance(cand, ExportCandidate):
             if not sql:
                 sql = cand.sql
                 eff_rows = (
@@ -930,14 +1085,25 @@ class ExcelHitlGranularityInspector:
                     if (est_rows is not None and cand.row_count > 0)
                     else (cand.row_count if cand.row_count > 0 else est_rows)
                 )
-                return sql, eff_rows, cand.granularity
+                gran: ExportGranularity = cand.granularity
+                if self._preaggregated_classifier is not None and sql and self._preaggregated_classifier(sql):
+                    if gran in {"detail", "unknown"}:
+                        gran = "aggregate"
+                return sql, eff_rows, gran
             # 若草案 SQL 与已捕获候选一致，以实测行数校准模型自报行数，防止虚报数万行绕过预检
             if self._normalize_sql_ws(sql) == self._normalize_sql_ws(cand.sql) and cand.row_count > 0:
                 eff_rows = min(est_rows, cand.row_count) if est_rows is not None else cand.row_count
-                return sql, eff_rows, classify_sql_granularity(sql, row_count=eff_rows)
+                gran = classify_sql_granularity(sql, row_count=eff_rows)
+                if self._preaggregated_classifier is not None and self._preaggregated_classifier(sql):
+                    if gran in {"detail", "unknown"}:
+                        gran = "aggregate"
+                return sql, eff_rows, gran
 
         if sql:
             gran = classify_sql_granularity(sql, row_count=est_rows)
+            if self._preaggregated_classifier is not None and self._preaggregated_classifier(sql):
+                if gran in {"detail", "unknown"}:
+                    gran = "aggregate"
             return sql, est_rows, gran
         return "", est_rows, "unknown"
 
@@ -1033,9 +1199,25 @@ class ExcelHitlGranularityInspector:
         return DraftInspectionResult(ok=True, granularity=gran if gran != "unknown" else None)
 
 
+def build_export_count_sql(sql: str) -> str:
+    """将安全导出 SELECT SQL 包装为真实总行数探查 SQL（去除外层尾部 LIMIT/OFFSET；非纯 SELECT 返回空串）。"""
+    ctx = analyze_plain_select(sql)
+    if not ctx.is_plain_select or not ctx.sql_without_limit:
+        return ""
+    return f"SELECT COUNT(1) AS total_cnt FROM ({ctx.sql_without_limit}) AS _export_cnt_q"
+
+
+def _opt_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    return None
+
+
 @dataclass(frozen=True)
 class ExcelExportHitlSpec:
-    """Excel 导出多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口）。"""
+    """Excel 导出多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口与真实量级预估提示）。"""
 
     prompt_prefix: str = (
         "请确认以下 Excel 导出配置；如需调整时间范围、过滤条件或字段口径，"
@@ -1047,6 +1229,15 @@ class ExcelExportHitlSpec:
     available_columns: tuple[str, ...] = ()
     extra_fields: tuple[HitlFormField, ...] = field(default_factory=tuple)
     show_granularity_notice: bool = True
+    sheet_max_rows: int = 1_000_000
+    hard_max_rows: int = 1_000_000
+    warning_max_rows: int | None = None
+    show_estimate_details: bool = True
+
+    @staticmethod
+    def build_export_count_sql(sql: str) -> str:
+        """便捷代理：构建剥离外层 LIMIT 的真实总行数探查 SQL。"""
+        return build_export_count_sql(sql)
 
 
 def build_excel_confirm_request(
@@ -1054,13 +1245,28 @@ def build_excel_confirm_request(
     *,
     spec: ExcelExportHitlSpec | None = None,
 ) -> HitlRequestPayload:
-    """为 Excel 全量导出草案构造标准多轮 HITL 动态表单确认请求（含自定义输入防卡死出口）。"""
+    """为 Excel 全量导出草案构造标准多轮 HITL 动态表单确认请求（含自定义输入防卡死出口与结构化估算元数据）。"""
     eff_spec = spec or ExcelExportHitlSpec()
     pub = draft.public_args
+    meta = draft.metadata
     title = str(pub.get("title") or draft.title or "全量明细导出")
     sheet_name = str(pub.get("sheet_name") or "数据明细")
     scope_desc = str(pub.get("scope_desc") or pub.get("scope") or pub.get("space_name") or "").strip()
-    est_rows = pub.get("estimated_rows")
+
+    real_total_est = _opt_nonneg_int(meta.get("realTotalEstimated"))
+    sample_rows = _opt_nonneg_int(meta.get("sampleRows"))
+    meta_est_rows = _opt_nonneg_int(meta.get("estimatedRows"))
+    pub_est_rows = _opt_nonneg_int(pub.get("estimated_rows"))
+    est_rows = (
+        real_total_est
+        if real_total_est is not None
+        else (meta_est_rows if meta_est_rows is not None else pub_est_rows)
+    )
+    sheet_cap = max(1, int(eff_spec.sheet_max_rows))
+    hard_cap = max(1, int(eff_spec.hard_max_rows))
+    estimated_sheet_count = max(1, (est_rows + sheet_cap - 1) // sheet_cap) if est_rows and est_rows > 0 else None
+    exceeds_hard_max = bool(est_rows is not None and est_rows > hard_cap)
+
     raw_cols = pub.get("columns")
     col_list = (
         [str(c) for c in raw_cols]
@@ -1072,9 +1278,30 @@ def build_excel_confirm_request(
     if scope_desc:
         prompt_lines.append(f"- 导出范围：{scope_desc}")
     if est_rows is not None:
-        prompt_lines.append(f"- 预估量级：约 {est_rows} 行")
-    granularity = str(draft.metadata.get("granularity") or "").strip()
-    raw_warnings = draft.metadata.get("inspectionWarnings")
+        if eff_spec.show_estimate_details and real_total_est is not None:
+            sheet_note = (
+                f"（预计自动分片为 {estimated_sheet_count} 个工作表）"
+                if estimated_sheet_count and estimated_sheet_count > 1
+                else ""
+            )
+            prompt_lines.append(f"- 预估量级：真实总计约 {real_total_est:,} 行{sheet_note}")
+        else:
+            prompt_lines.append(f"- 预估量级：约 {est_rows:,} 行")
+    if eff_spec.show_estimate_details and exceeds_hard_max:
+        prompt_lines.append(
+            f"- ⚠️ 注意：预计总行数已超过单次硬上限（{hard_cap:,} 行），执行时将按上限截断或建议缩小筛选范围。"
+        )
+    elif (
+        eff_spec.show_estimate_details
+        and eff_spec.warning_max_rows is not None
+        and est_rows is not None
+        and est_rows > eff_spec.warning_max_rows
+    ):
+        prompt_lines.append(
+            f"- ⚠️ 注意：预计导出超过 {eff_spec.warning_max_rows:,} 行，耗时可能较长。"
+        )
+    granularity = str(meta.get("granularity") or "").strip()
+    raw_warnings = meta.get("inspectionWarnings")
     warnings: list[str] = (
         [str(w).strip() for w in raw_warnings if str(w).strip()]
         if isinstance(raw_warnings, (list, tuple))
@@ -1124,6 +1351,25 @@ def build_excel_confirm_request(
     if eff_spec.extra_fields:
         fields.extend(eff_spec.extra_fields)
 
+    out_meta: dict[str, Any] = {
+        "taskKind": "excel_export",
+        "scopeDesc": scope_desc,
+        "estimatedRows": est_rows,
+        "exceedsHardMaxRows": exceeds_hard_max,
+        "round": draft.round_num,
+        "maxRevisions": draft.max_revisions,
+    }
+    if real_total_est is not None:
+        out_meta["realTotalEstimated"] = real_total_est
+    if sample_rows is not None:
+        out_meta["sampleRows"] = sample_rows
+    if estimated_sheet_count is not None:
+        out_meta["estimatedSheetCount"] = estimated_sheet_count
+    if granularity:
+        out_meta["granularity"] = granularity
+    if warnings:
+        out_meta["inspectionWarnings"] = warnings
+
     return HitlRequestPayload(
         request_id=draft.draft_id,
         kind="form",
@@ -1140,31 +1386,29 @@ def build_excel_confirm_request(
         allow_custom_input=True,
         custom_input_label=eff_spec.custom_input_label,
         custom_input_placeholder=eff_spec.custom_input_placeholder,
-        metadata={
-            "taskKind": "excel_export",
-            "scopeDesc": scope_desc,
-            "estimatedRows": est_rows,
-            "round": draft.round_num,
-            "maxRevisions": draft.max_revisions,
-            **({"granularity": granularity} if granularity else {}),
-            **({"inspectionWarnings": warnings} if warnings else {}),
-        },
+        metadata=out_meta,
     )
 
 
 class ExcelExportExecutor:
-    """基于 XlsxWriter constant_memory 流式双 Sheet 的异步 Excel 导出执行器（支持异步线程写盘与取消）。"""
+    """基于 XlsxWriter constant_memory 流式多 Sheet 的异步 Excel 导出执行器（默认临时文件零内存落盘）。"""
 
     def __init__(
         self,
         fetcher: TabularBatchFetcher,
         *,
         max_rows: int = 50_000,
+        sheet_max_rows: int = 1_000_000,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+        spool_to_disk: bool = True,
+        temp_dir: str | Path | None = None,
     ) -> None:
         self._fetcher = fetcher
         self._max_rows = max(1, max_rows)
+        self._sheet_max_rows = max(1, min(1_048_575, int(sheet_max_rows)))
         self._is_cancelled = is_cancelled
+        self._spool_to_disk = bool(spool_to_disk)
+        self._temp_dir = Path(temp_dir) if temp_dir is not None else None
 
     @property
     def task_kind(self) -> str:
@@ -1176,6 +1420,17 @@ class ExcelExportExecutor:
         if self._is_cancelled is not None and await self._is_cancelled():
             raise asyncio.CancelledError("Excel 导出任务已被取消")
 
+    def _create_temp_xlsx_path(self) -> Path:
+        if self._temp_dir is not None:
+            self._temp_dir.mkdir(parents=True, exist_ok=True)
+        fd, raw_path = tempfile.mkstemp(
+            prefix="excel_export_",
+            suffix=".xlsx",
+            dir=str(self._temp_dir) if self._temp_dir is not None else None,
+        )
+        os.close(fd)
+        return Path(raw_path)
+
     async def run(
         self,
         task_uid: str,
@@ -1185,15 +1440,10 @@ class ExcelExportExecutor:
     ) -> ArtifactResult:
         _ = task_uid
         title = str(payload.get("title") or "数据导出")
-        sheet_name = _sanitize_sheet_name(str(payload.get("sheet_name") or "数据明细"), fallback="数据明细")
-        profile_sheet_raw = _sanitize_sheet_name(
+        sheet_name = sanitize_sheet_name(str(payload.get("sheet_name") or "数据明细"), fallback="数据明细")
+        profile_sheet = sanitize_sheet_name(
             str(payload.get("profile_sheet_name") or "数据覆盖率与字段画像"),
             fallback="字段画像",
-        )
-        profile_sheet = (
-            _sanitize_sheet_name(f"{profile_sheet_raw[:28]}_画像", fallback="字段画像")
-            if profile_sheet_raw == sheet_name
-            else profile_sheet_raw
         )
 
         await self._check_cancelled(ctx)
@@ -1204,24 +1454,35 @@ class ExcelExportExecutor:
 
         await self._check_cancelled(ctx)
         await progress("writing_workbook", 70, "正在以 StreamingDualSheetWorkbookWriter 流式构建 Excel 工作簿")
-        buf = io.BytesIO()
-        writer = await asyncio.to_thread(
-            StreamingDualSheetWorkbookWriter,
-            buf,
-            display_headers=columns,
-            raw_headers=columns,
-            title=title,
-            max_rows_limit=self._max_rows,
-            data_sheet_name=sheet_name,
-            summary_sheet_name=profile_sheet,
-            escape_formulas=True,
-            summary_style="profile",
-        )
 
-        exported_rows = 0
-        truncated = False
-        batch: list[Sequence[Any]] = []
+        tmp_path: Path | None = None
+        buf: io.BytesIO | None = None
+        if self._spool_to_disk:
+            tmp_path = await asyncio.to_thread(self._create_temp_xlsx_path)
+            target_dest: Path | io.BytesIO = tmp_path
+        else:
+            buf = io.BytesIO()
+            target_dest = buf
+
+        writer: StreamingDualSheetWorkbookWriter | None = None
         try:
+            writer = await asyncio.to_thread(
+                StreamingDualSheetWorkbookWriter,
+                target_dest,
+                display_headers=columns,
+                raw_headers=columns,
+                title=title,
+                max_rows_limit=self._max_rows,
+                sheet_max_rows=self._sheet_max_rows,
+                data_sheet_name=sheet_name,
+                summary_sheet_name=profile_sheet,
+                escape_formulas=True,
+                summary_style="profile",
+            )
+
+            exported_rows = 0
+            truncated = False
+            batch: list[Sequence[Any]] = []
             if isinstance(rows_iter, AsyncIterable):
                 async for row in rows_iter:
                     if exported_rows >= self._max_rows:
@@ -1252,33 +1513,52 @@ class ExcelExportExecutor:
                 await asyncio.to_thread(writer.write_rows, batch)
             summary = await asyncio.to_thread(writer.close, truncated=truncated)
         except BaseException:
-            await asyncio.shield(asyncio.to_thread(writer.abort))
+            if writer is not None:
+                await asyncio.shield(asyncio.to_thread(writer.abort))
+            if tmp_path is not None:
+                await asyncio.shield(asyncio.to_thread(tmp_path.unlink, True))
             raise
 
-        raw_bytes = buf.getvalue()
         safe_title = sanitize_export_filename(title, fallback="export")
+        sum_payload = {
+            "title": title,
+            "exportedRows": exported_rows,
+            "truncated": truncated,
+            "maxRowsLimit": self._max_rows,
+            "columnProfiles": summary.get("columnProfiles", []),
+            "sheetCount": summary.get("sheetCount", 1),
+            "sheetNames": summary.get("sheetNames", []),
+            "sheetMaxRows": summary.get("sheetMaxRows", self._sheet_max_rows),
+            "sheetPartitions": summary.get("sheetPartitions", []),
+        }
+        if tmp_path is not None:
+            return ArtifactResult(
+                filename=f"{safe_title}.xlsx",
+                mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                file_path=tmp_path,
+                delete_source_after_save=True,
+                summary_payload=sum_payload,
+            )
+        assert buf is not None
         return ArtifactResult(
             filename=f"{safe_title}.xlsx",
             mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            content=raw_bytes,
-            summary_payload={
-                "title": title,
-                "exportedRows": exported_rows,
-                "truncated": truncated,
-                "maxRowsLimit": self._max_rows,
-                "columnProfiles": summary.get("columnProfiles", []),
-            },
+            content=buf.getvalue(),
+            summary_payload=sum_payload,
         )
 
 
 class ExcelExportCapability:
-    """流式全量表格 Excel 导出积木（可选开启多轮 HITL 确认流）。"""
+    """流式全量表格 Excel 导出积木（可选开启多轮 HITL 确认流与落盘零内存模式）。"""
 
     def __init__(
         self,
         fetcher: TabularBatchFetcher,
         *,
         max_rows: int = 50_000,
+        sheet_max_rows: int = 1_000_000,
+        spool_to_disk: bool = True,
+        temp_dir: str | Path | None = None,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         modes: tuple[str, ...] = (),
         require_confirmation: bool = False,
@@ -1288,12 +1568,18 @@ class ExcelExportCapability:
         protected_arg_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
         dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
         draft_inspector: DraftInspectorFn | None = None,
+        draft_enricher: DraftEnricherFn | None = None,
+        on_revise: ReviseHandlerFn | None = None,
         on_before_confirm: BeforeConfirmGuardFn | None = None,
         max_revisions: int = 3,
         confirm_spec: ExcelExportHitlSpec | None = None,
+        expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = True,
     ) -> None:
         self._fetcher = fetcher
         self._max_rows = max_rows
+        self._sheet_max_rows = max(1, min(1_048_575, int(sheet_max_rows)))
+        self._spool_to_disk = bool(spool_to_disk)
+        self._temp_dir = temp_dir
         self._is_cancelled = is_cancelled
         self._modes = frozenset(modes)
         self._require_confirmation = bool(require_confirmation)
@@ -1303,9 +1589,12 @@ class ExcelExportCapability:
         self._protected_arg_keys = tuple(protected_arg_keys)
         self._dispatch_payload_builder = dispatch_payload_builder
         self._draft_inspector = draft_inspector
+        self._draft_enricher = draft_enricher
+        self._on_revise = on_revise
         self._on_before_confirm = on_before_confirm
         self._max_revisions = max(1, int(max_revisions))
         self._confirm_spec = confirm_spec
+        self._expose_tool_name_in_metadata = expose_tool_name_in_metadata
 
     @property
     def name(self) -> str:
@@ -1321,7 +1610,10 @@ class ExcelExportCapability:
             ExcelExportExecutor(
                 self._fetcher,
                 max_rows=self._max_rows,
+                sheet_max_rows=self._sheet_max_rows,
                 is_cancelled=self._is_cancelled,
+                spool_to_disk=self._spool_to_disk,
+                temp_dir=self._temp_dir,
             )
         )
         if self._require_confirmation:
@@ -1340,9 +1632,12 @@ class ExcelExportCapability:
                     protected_arg_keys=self._protected_arg_keys,
                     dispatch_payload_builder=self._dispatch_payload_builder,
                     draft_inspector=self._draft_inspector,
+                    draft_enricher=self._draft_enricher,
+                    on_revise=self._on_revise,
                     on_before_confirm=self._on_before_confirm,
                     max_revisions=self._max_revisions,
                     modes=self._modes or None,
+                    expose_tool_name_in_metadata=self._expose_tool_name_in_metadata,
                     immediate_reply_builder=lambda _d, payload: (
                         f"已按您确认的配置提交 Excel 导出任务「{payload.get('title', '全量明细导出')}」，"
                         "完成后下载卡片将自动呈现在会话中。"
@@ -1384,11 +1679,9 @@ class ExcelExportCapability:
             exec_payload = {**dict(args), "taskUid": task_uid, "title": title}
             if ctx.dispatch_payload_store is not None:
                 await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
-                summary_payload = {
-                    k: v for k, v in exec_payload.items() if k not in self._protected_arg_keys
-                }
+                summary_payload = strip_protected_dict_keys(exec_payload, self._protected_arg_keys)
             else:
-                summary_payload = dict(args)
+                summary_payload = strip_protected_dict_keys(args, self._protected_arg_keys)
             return ToolResult(
                 ok=True,
                 text=f"已提交 Excel 导出任务「{title}」（{task_uid}）。",

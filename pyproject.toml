@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-plugins"
-version = "1.0.0b6"
+version = "1.0.0b7"
 description = "Pluggable official capability bricks ([report], [excel], [pdf], [scheduler], [eval], [im], [gateway], [safety]) built on TidaltoLabs Agent Core & Runtime."
 readme = "README.md"
 license = "Apache-2.0"

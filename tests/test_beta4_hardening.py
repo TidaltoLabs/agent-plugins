@@ -320,7 +320,7 @@ async def test_report_locked_outline_stage_split_commonmark_fence_and_capability
     )
     assert llm_stages == ["draft"]
     assert art_locked.summary_payload["outlineLocked"] is True
-    assert "已后处理归一化" in art_locked.content.decode("utf-8")
+    assert art_locked.content is not None and "已后处理归一化" in art_locked.content.decode("utf-8")
 
     # 2b. 无 locked_outline 时 Stage A 报错自动走自定义兜底大纲，并确实传入 Stage D 请求体
     llm_stages.clear()
@@ -438,6 +438,8 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
     ctx = app.create_context(user_id="u1", username="a", mode="data")
     exec_ok = ExcelExportExecutor(_async_fetcher, max_rows=300, is_cancelled=_is_cancelled)
     art = await exec_ok.run("xls_1", {"title": "异步流测试"}, ctx, lambda _s, _p, _m: asyncio.sleep(0))
+    assert art.file_path is not None and art.delete_source_after_save is True
+    art.file_path.unlink(missing_ok=True)
     assert art.summary_payload["exportedRows"] == 300
     assert art.summary_payload["truncated"] is True
 
