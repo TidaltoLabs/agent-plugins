@@ -612,7 +612,7 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
         )
     assert long_id in xml_blob
 
-    # 5.2 DeepReportExecutor 默认 allow_fallback_on_error=False 向上抛出异常，且取消判定按 ctx 隔离
+    # 5.2 DeepReportExecutor 默认 draft_fallback_on_error=False 向上抛出异常，且取消判定通过 ctx.is_cancelled() 隔离
     async def collector(_topic: str, _payload: dict[str, Any], _ctx: Any) -> str:
         return "证据数据"
 
@@ -642,7 +642,7 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
     assert rpt_exec is not None
     ctx_ok = app.create_context(user_id="u1", username="alice")
     ctx_cancelled = app.create_context(user_id="u1", username="alice")
-    ctx_cancelled.extras["_is_cancelled"] = lambda: True
+    ctx_cancelled.is_cancelled_fn = lambda: asyncio.sleep(0, result=True)
 
     with pytest.raises(asyncio.CancelledError):
         await rpt_exec.run("r_cancel", {"topic": "Q4"}, ctx_cancelled, noop_prog)
@@ -712,6 +712,7 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     )
     from tidaltolabs.agent_plugins.pdf.client import PdfCapability
     from tidaltolabs.agent_plugins.report.pipeline import DeepReportExecutor
+    from tidaltolabs.agent_plugins.safety.guard import SafetyCapability
 
     # 1. 6000 字符含 5 处前缀诱饵窗 + 尾部真实注入：多批复核必须扫描到底并拦截（不再因单次预算耗尽截断尾部）
     matcher = AhoCorasickMatcher(["jailbreak", "evil"])
@@ -852,7 +853,7 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert eof_rep.passed == 1 and "done" in eof_rep.results[0].events
     await eof_runner.aclose()
 
-    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b5" + Report 文件名清洗
+    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b6" + Report 文件名清洗
     sched_store = InMemoryScheduleStore()
     sched_cap = SchedulerCapability(sched_store)
     sched_app = AgentRuntimeApp(llm=s_router)
@@ -864,8 +865,11 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
     pdf_c = PdfRenderClient(base_url="http://mock.pdf", http_client=httpx.AsyncClient())
-    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b5"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.0.0b5"
+    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b6"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.0.0b6"
+    assert ReportCapability().version == "1.0.0b6"
+    assert SafetyCapability(s_hook).version == "1.0.0b6"
+    assert sched_cap.version == "1.0.0b6"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()

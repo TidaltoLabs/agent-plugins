@@ -70,12 +70,7 @@ class DecisionTraceCollector:
 
     async def on_transition(self, record: TransitionRecord, state: TurnState) -> None:
         """实现 `agent_core.TransitionListener` 契约：自动采集内核阶段跃迁及子代理标识。"""
-        subagent_id = (
-            getattr(state.ctx, "subagent_id", None)
-            or getattr(state.spec, "subagent_id", None)
-            or (getattr(state.ctx, "metadata", None) or {}).get("subagent_id")
-            or None
-        )
+        subagent_id = state.ctx.subagent_id or None
         self.emit(
             state.ctx.run_id,
             "phase_transition",

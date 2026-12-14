@@ -179,3 +179,18 @@ def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
     writer2.write_rows([["val"]])
     writer2.abort()
     assert not abort_file.exists()
+
+    # summary_style="profile" 时应跳过 RichCoverageProfiler，仅运行单遍 StreamingCoverageProfiler
+    prof_buf = io.BytesIO()
+    writer_prof = StreamingDualSheetWorkbookWriter(
+        prof_buf,
+        display_headers=["姓名", "分值"],
+        raw_headers=["name", "score"],
+        summary_style="profile",
+    )
+    assert writer_prof.profiler is None
+    assert writer_prof.write_rows([["张三", 98], ["李四", None]]) == 2
+    prof_summary = writer_prof.close(truncated=False)
+    assert prof_summary["row_count"] == 2
+    assert len(prof_summary["columnProfiles"]) == 2
+    assert prof_summary["columnProfiles"][1]["coveragePct"] == 50.0

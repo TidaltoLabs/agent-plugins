@@ -6,16 +6,16 @@
 
 ## 安装
 
-当前稳定线为 `0.7.0`，`v1.0.0-beta.1` 已作为 PEP 440 预发布版（`1.0.0b1`）上线 PyPI（依赖 `agent-protocol>=1.0.0b1`、`agent-llm>=1.0.0b1`、`agent-core>=1.0.0b1`、`agent-runtime>=1.0.0b1`）：
+当前稳定线为 `0.7.0`，`v1.0.0-beta.6` 对应的 PEP 440 预发布版为 `1.0.0b6`（配套 `agent-protocol`、`agent-llm`、`agent-core`、`agent-runtime` 同系列预发布基线）：
 
 ```bash
-# 按能力模块按需安装（1.0.0b1 预发布版）
-pip install "tidaltolabs-agent-plugins[report,pdf]==1.0.0b1"
-pip install "tidaltolabs-agent-plugins[excel,scheduler,eval]==1.0.0b1"
-pip install "tidaltolabs-agent-plugins[im,gateway,safety]==1.0.0b1"
+# 按能力模块按需安装（1.0.0b6 预发布版）
+pip install "tidaltolabs-agent-plugins[report,pdf]==1.0.0b6"
+pip install "tidaltolabs-agent-plugins[excel,scheduler,eval]==1.0.0b6"
+pip install "tidaltolabs-agent-plugins[im,gateway,safety]==1.0.0b6"
 
 # 一次性安装全部 8 大官方能力积木依赖
-pip install "tidaltolabs-agent-plugins[all]==1.0.0b1"
+pip install "tidaltolabs-agent-plugins[all]==1.0.0b6"
 ```
 
 ## 八大官方能力积木清单
@@ -26,7 +26,7 @@ pip install "tidaltolabs-agent-plugins[all]==1.0.0b1"
 | `excel` | `ExcelExportCapability`、`ExcelExportExecutor`、`StreamingDualSheetWorkbookWriter`、`RichCoverageProfiler`、`StreamingCoverageProfiler`、`TabularBatchFetcher`、`normalize_excel_cell`、`sanitize_spreadsheet_cell`、`sanitize_export_filename`、`build_timestamped_export_filename` | 基于 `XlsxWriter` (`constant_memory=True`) 的双 Sheet 流式导出（明细 + 覆盖率与字段画像）与公式注入防护 |
 | `pdf` | `PdfCapability`、`PdfRenderClient`、`PdfExportExecutor`、`normalize_pdf_filename` | 底层委托 `tidaltolabs-morphdoc`，对接 `TidaltoLabs/morphdoc-server` 执行同源分页 PDF 排版渲染 |
 | `scheduler` | `SchedulerCapability`、`build_headless_schedule_trigger` | 定时任务管理与 `APPROVAL_REQUIRED` HITL 审批门禁，到期由 `ScheduleRunner` 无头触发执行 |
-| `eval` | `GoldenEvalRunner`、`RemoteSseEvalRunner`、`EvalRuleEngine`、`LlmReplyJudge`、`make_agent_llm_judge_call`、`DecisionTraceCollector`、`KernelBoundaryGuard`、`CoverageGuard`、`DecisionTelemetryProbe`、`build_eval_baseline`/`diff_eval_baselines` | 本地/远端黄金回放、18 类 SSE v1 规则断言、LLM 评审与基线 Diff、作为 `TransitionListener` 采集状态跃迁的分支追踪收集器，以及 AST 内核零业务名扫描守卫 |
+| `eval` | `GoldenEvalRunner`、`RemoteSseEvalRunner`、`EvalRuleEngine`、`LlmReplyJudge`、`make_agent_llm_judge_call`、`DecisionTraceCollector`、`KernelBoundaryGuard`、`CoverageGuard`、`DecisionTelemetryProbe`、`build_eval_baseline`/`diff_eval_baselines` | 本地/远端黄金回放、19 类 SSE v1 规则断言、LLM 评审与基线 Diff、作为 `TransitionListener` 采集状态跃迁的分支追踪收集器，以及 AST 内核零业务名扫描守卫 |
 | `im` | `ThrottledCardStreamSink`、`FeishuProcessCardRenderer`、`ProcessCardRenderer`、`build_feishu_*_card`、`deliver_final_card_reply`、`split_markdown_for_cards`、`escape_feishu_markdown`/`neutralize_card_contents`/`neutralize_mention_tags` | 通用延迟建卡 + 节流 PATCH + `×N` 目的折叠 + HITL 强制刷新流式过程卡状态机（内置飞书 Schema 2.0 渲染器） |
 | `gateway` | `SlashCommandRouterHook`（`CommandSpec`/`CommandHandler`）、`DailyTurnQuotaGuard`（`RedisQuotaStoreAdapter`/`InMemoryQuotaStore`）、`LoopAwareConcurrencyGate`、`SessionDebounceBatcher`、`InFlightRegistry`、`MonotonicWatermarkStore`、`TurnClaimHeartbeat`、`BoundedTtlCache`（`read_cgroup_memory_ratio`） | 声明式斜杠指令路由 Hook、Redis 幂等日配额与进程并发闸、去抖批处理/在途心跳收尾，以及 Linux cgroup 内存水位感知 TTL/LRU 缓存 |
 | `safety` | `SafetyCapability`、`TwoStageSafetyGuardHook`、`AhoCorasickMatcher`、`normalize_for_safety`、`SemanticSafetyRechecker`、`SafetyCheckResult` | 两阶段入站内容安全闸：Unicode NFKC/零宽混淆归一化 + 纯标准库 Aho-Corasick 扫描 + 基于 `agent_llm.run_judgment` 的 `fail_closed` 语义复核 |

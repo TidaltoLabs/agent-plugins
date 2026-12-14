@@ -20,6 +20,7 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_llm import JudgmentInput, JudgmentSpec, LlmRouter, run_judgment
 
+from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.safety.matcher import AhoCorasickMatcher, _normalize_with_mapping
 
 logger = logging.getLogger(__name__)
@@ -176,16 +177,6 @@ class SemanticSafetyRechecker:
         joined = ["\n\n...\n\n".join(b) for b in batches[: self._max_batches]]
         return joined, overflow
 
-    def _extract_hit_windows(
-        self,
-        text: str,
-        hits: tuple[str, ...],
-        spans: Sequence[tuple[int, int, str]] = (),
-    ) -> str:
-        """兼容单段摘要视图（返回第一批窗口组合片段）。"""
-        batches, _ = self._extract_window_batches(text, hits, spans)
-        return batches[0] if batches else ""
-
     async def recheck(
         self,
         text: str,
@@ -331,7 +322,7 @@ class TwoStageSafetyGuardHook:
         return await self._rechecker.recheck(text, hits, router=ctx.llm, spans=spans)
 
     async def evaluate(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> GuardVerdict:
-        """实现 `PreTurnGuardHook` 契约，支持按模式过滤并上报标准化 `guard_source`/`guard_latency_ms` 遥测。"""
+        """实现 `PreTurnGuardHook` 契约，支持按模式过滤并上报标准化 `guardSource`/`guardLatencyMs` 遥测。"""
         if self._modes is not None and mode.name not in self._modes:
             return GuardAllow()
         t0 = time.perf_counter()
@@ -347,16 +338,16 @@ class TwoStageSafetyGuardHook:
                     self._error_code,
                     self._refuse_message,
                     enriched_signals={
-                        "guard_source": "rule",
-                        "guard_latency_ms": elapsed_ms,
-                        "safety_stage": "fail_closed",
+                        "guardSource": "rule",
+                        "guardLatencyMs": elapsed_ms,
+                        "safetyStage": "fail_closed",
                     },
                 )
             return GuardAllow(
                 enriched_signals={
-                    "guard_source": "fail_open",
-                    "guard_latency_ms": elapsed_ms,
-                    "safety_stage": "fail_open",
+                    "guardSource": "fail_open",
+                    "guardLatencyMs": elapsed_ms,
+                    "safetyStage": "fail_open",
                 }
             )
         elapsed_ms = max(0, int((time.perf_counter() - t0) * 1000))
@@ -367,10 +358,10 @@ class TwoStageSafetyGuardHook:
         else:
             guard_source = "rule"
         signals: dict[str, Any] = {
-            "guard_source": guard_source,
-            "guard_latency_ms": elapsed_ms,
-            "safety_stage": result.stage,
-            "safety_hits_count": len(result.hits),
+            "guardSource": guard_source,
+            "guardLatencyMs": elapsed_ms,
+            "safetyStage": result.stage,
+            "safetyHitsCount": len(result.hits),
         }
         if result.blocked:
             logger.warning(
@@ -387,7 +378,7 @@ class SafetyCapability:
     """`agent-plugins[safety]` 标准能力积木：自动向控制平面挂载两阶段安全闸 Hook。"""
 
     name: str = "safety"
-    version: str = "1.0.0b5"
+    version: str = __version__
 
     def __init__(self, hook: TwoStageSafetyGuardHook) -> None:
         self.hook = hook

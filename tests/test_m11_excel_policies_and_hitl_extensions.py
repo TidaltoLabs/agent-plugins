@@ -670,8 +670,8 @@ async def test_inspector_uses_latest_user_text_calibrates_hallucinated_rows_and_
     ctx.extras["_excel_export_candidate"] = ExportCandidate(
         sql=agg_sql, row_count=3, granularity="aggregate"
     )
-    ctx.metadata["latest_user_text"] = "请帮我导出全体异常人员明细"
-    ctx.extras["_turn_id"] = "turn_1"
+    ctx.latest_user_text = "请帮我导出全体异常人员明细"
+    ctx.turn_id = "turn_1"
 
     draft1 = HitlDraft(
         draft_id="hitl_excel_export_111111111111",
@@ -692,14 +692,14 @@ async def test_inspector_uses_latest_user_text_calibrates_hallucinated_rows_and_
     r2 = inspector(draft1, call, ctx)
     assert r2.ok is True and r2.warnings
 
-    # 2. 切入新轮次 _turn_id="turn_2" 时，自纠偏额度独立恢复，不被上一轮耗尽
-    ctx.extras["_turn_id"] = "turn_2"
+    # 2. 切入新轮次 turn_id="turn_2" 时，自纠偏额度独立恢复，不被上一轮耗尽
+    ctx.turn_id = "turn_2"
     r3 = inspector(draft1, call, ctx)
     assert r3.ok is False and r3.error_code == "EXCEL_GRANULARITY_MISMATCH"
 
     # 3. 混合意图（“把明细表按部门汇总统计并导出”）尊重聚合诉求，不误拦截
-    ctx.extras["_turn_id"] = "turn_3"
-    ctx.metadata["latest_user_text"] = "把明细表按部门汇总统计并导出"
+    ctx.turn_id = "turn_3"
+    ctx.latest_user_text = "把明细表按部门汇总统计并导出"
     r4 = inspector(draft1, call, ctx)
     assert r4.ok is True and r4.granularity == "aggregate" and not r4.warnings
 

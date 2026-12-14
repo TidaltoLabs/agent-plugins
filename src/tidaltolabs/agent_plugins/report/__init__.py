@@ -2,10 +2,13 @@
 
 from tidaltolabs.agent_plugins.report.pipeline import (
     DeepReportExecutor,
+    DraftPromptBuilderFn,
     EvidenceCollectorFn,
     FallbackOutlineBuilderFn,
+    PlanPromptBuilderFn,
     PostProcessMarkdownFn,
     ReportCapability,
+    ReportChatOptionsBuilderFn,
     ReportFastRouteHook,
     ReportPlanHitlSpec,
     SingleReportPerTurnGateHook,
@@ -15,10 +18,13 @@ from tidaltolabs.agent_plugins.report.pipeline import (
 
 __all__ = [
     "DeepReportExecutor",
+    "DraftPromptBuilderFn",
     "EvidenceCollectorFn",
     "FallbackOutlineBuilderFn",
+    "PlanPromptBuilderFn",
     "PostProcessMarkdownFn",
     "ReportCapability",
+    "ReportChatOptionsBuilderFn",
     "ReportFastRouteHook",
     "ReportPlanHitlSpec",
     "SingleReportPerTurnGateHook",

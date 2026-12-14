@@ -1,5 +1,6 @@
 """TidaltoLabs Agent Plugins（八大官方可插拔能力积木统一导出入口）。"""
 
+from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.eval import (
     BASELINE_SCHEMA_VERSION,
     DEFAULT_CACHE_SUSPECT_SECONDS,
@@ -153,10 +154,13 @@ from tidaltolabs.agent_plugins.pdf import (
 )
 from tidaltolabs.agent_plugins.report import (
     DeepReportExecutor,
+    DraftPromptBuilderFn,
     EvidenceCollectorFn,
     FallbackOutlineBuilderFn,
+    PlanPromptBuilderFn,
     PostProcessMarkdownFn,
     ReportCapability,
+    ReportChatOptionsBuilderFn,
     ReportFastRouteHook,
     ReportPlanHitlSpec,
     SingleReportPerTurnGateHook,
@@ -175,8 +179,6 @@ from tidaltolabs.agent_plugins.scheduler import (
     SchedulerCapability,
     build_headless_schedule_trigger,
 )
-
-__version__ = "1.0.0b5"
 
 __all__ = [
     "__version__",
@@ -219,6 +221,7 @@ __all__ = [
     "DraftImmediateReplyFn",
     "DraftInspectionResult",
     "DraftInspectorFn",
+    "DraftPromptBuilderFn",
     "DraftRequestBuilderFn",
     "EvalCase",
     "EvalCaseResult",
@@ -262,6 +265,7 @@ __all__ = [
     "PdfExportExecutor",
     "PdfRenderClient",
     "PdfRenderRequest",
+    "PlanPromptBuilderFn",
     "PostProcessMarkdownFn",
     "ProcessCardRenderer",
     "ProcessCardState",
@@ -273,6 +277,7 @@ __all__ = [
     "RenderedPdf",
     "RenderedPreviewHtml",
     "ReportCapability",
+    "ReportChatOptionsBuilderFn",
     "ReportFastRouteHook",
     "ReportPlanHitlSpec",
     "ReportThemeSummary",

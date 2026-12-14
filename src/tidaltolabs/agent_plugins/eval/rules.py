@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from tidaltolabs.agent_core.egress_guards import UNFINISHED_OPENING, language_ratio
+from tidaltolabs.agent_core import UNFINISHED_OPENING, language_ratio
 
 LEXICAL_PREFIX = "措辞："
 
@@ -44,7 +44,7 @@ class EvalTraceView:
         """提取所有已记录追踪事件名称集合。"""
         out: set[str] = set()
         for ev in self.events:
-            name = ev.get("event") or ev.get("name") or ev.get("type")
+            name = ev.get("event")
             if isinstance(name, str) and name:
                 out.add(name)
         return out
@@ -55,7 +55,7 @@ class EvalTraceView:
             return self.branches[branch_name]
         hits: list[str] = []
         for ev in self.events:
-            if (ev.get("event") or ev.get("type")) == "branch" and ev.get("at") == branch_name:
+            if ev.get("event") == "branch" and ev.get("at") == branch_name:
                 took = ev.get("took")
                 if took is not None:
                     hits.append(str(took))

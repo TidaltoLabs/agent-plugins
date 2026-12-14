@@ -223,7 +223,7 @@ async def test_v03_remote_sse_eval_runner_and_telemetry_probe() -> None:
                     "finishReason": "circuit_breaker",
                     "reasonDetail": "两次失败",
                     "usage": {"promptTokens": 50, "cachedTokens": 25},
-                    "telemetry": {"guard_source": "decision_model", "system1_ready": True, "guard_latency_ms": 12},
+                    "telemetry": {"guardSource": "decision_model", "system1Ready": True, "guardLatencyMs": 12},
                 },
             ).to_sse()
             raw = f": ping\n\n{f1}{f2}{f3}{f4}{f5}"
@@ -235,7 +235,7 @@ async def test_v03_remote_sse_eval_runner_and_telemetry_probe() -> None:
                 {
                     "finishReason": "stop",
                     "usage": {"promptTokens": 50, "cachedTokens": 50},
-                    "telemetry": {"guard_source": "rule_fast_allow", "system1_ready": True, "guard_latency_ms": 2},
+                    "telemetry": {"guardSource": "rule_fast_allow", "system1Ready": True, "guardLatencyMs": 2},
                 },
             ).to_sse()
             raw = f"{f1}{f2}{f3}"

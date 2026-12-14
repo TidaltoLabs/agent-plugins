@@ -18,7 +18,6 @@ from tidaltolabs.agent_protocol import (
     DonePayload,
     ErrorPayload,
     HitlRequestEventPayload,
-    HitlRequestPayload,
     PhaseChangedPayload,
     StepEndPayload,
     StepStartPayload,
@@ -157,9 +156,9 @@ def case_result_to_rule_turn(
 ) -> RuleTurnResult:
     """将 EvalCaseResult 无损转换为 EvalRuleEngine 所需的 RuleTurnResult 载体。"""
     telem = result.telemetry or {}
-    llm_calls = result.llm_calls or int(telem.get("llmCalls") or telem.get("llm_calls") or 0)
+    llm_calls = result.llm_calls or int(telem.get("llmCalls") or 0)
     trace_list: list[dict[str, Any]] = [dict(ev) for ev in result.trace_events]
-    seen_event_names = {str(ev.get("event") or ev.get("name") or "") for ev in trace_list}
+    seen_event_names = {str(ev.get("event") or "") for ev in trace_list}
     for ev_name in result.events:
         if ev_name not in seen_event_names:
             trace_list.append({"event": ev_name})
@@ -248,7 +247,7 @@ def suite_report_to_baseline(
             f"{r.case_id}:{r.user_text}".encode()
         ).hexdigest()[:16]
         telem = r.telemetry or {}
-        llm_calls = int(r.llm_calls or telem.get("llmCalls") or telem.get("llm_calls") or 0)
+        llm_calls = int(r.llm_calls or telem.get("llmCalls") or 0)
         judge_obj = telem.get("judge")
 
         reply_sha256 = (
@@ -285,10 +284,10 @@ def suite_report_to_baseline(
     return build_eval_baseline(runs, suite=suite, note=note, harness_sha=harness_sha)
 
 
-def _extract_hitl_pending_confirm(payload: HitlRequestPayload | HitlRequestEventPayload) -> tuple[str, dict[str, Any]]:
-    """从 HITL 请求载荷（流式事件或快照）提取 `(tool_name, args_map)` 用于规则引擎 `pending_confirm` 核验。"""
+def _extract_hitl_pending_confirm(payload: HitlRequestEventPayload) -> tuple[str, dict[str, Any]]:
+    """从 HITL 请求流式事件提取 `(tool_name, args_map)` 用于规则引擎 `pending_confirm` 核验。"""
     hitl_meta = dict(payload.metadata or {})
-    tool_name = str(hitl_meta.get("toolName") or hitl_meta.get("tool_name") or payload.kind)
+    tool_name = str(hitl_meta.get("toolName") or payload.kind)
     raw_args = hitl_meta.get("args") or hitl_meta.get("arguments")
     args_map = dict(raw_args) if isinstance(raw_args, Mapping) else hitl_meta
     return tool_name, args_map
@@ -362,7 +361,7 @@ class GoldenEvalRunner:
                         transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
                         if frame.payload.to_phase == "call_llm" and not frame.payload.is_subagent:
                             llm_calls_counted += 1
-                    elif isinstance(frame.payload, (HitlRequestEventPayload, HitlRequestPayload)):
+                    elif isinstance(frame.payload, HitlRequestEventPayload):
                         pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                     elif isinstance(frame.payload, StepStartPayload):
                         if frame.payload.is_meta or frame.payload.hidden:
@@ -378,9 +377,9 @@ class GoldenEvalRunner:
                     elif isinstance(frame.payload, DonePayload):
                         finish_reason = frame.payload.finish_reason
                         usage = frame.payload.usage or {}
-                        prompt_tokens = int(usage.get("promptTokens") or usage.get("prompt_tokens") or 0)
-                        completion_tokens = int(usage.get("completionTokens") or usage.get("completion_tokens") or 0)
-                        cached_tokens = int(usage.get("cachedTokens") or usage.get("cached_tokens") or 0)
+                        prompt_tokens = int(usage.get("promptTokens") or 0)
+                        completion_tokens = int(usage.get("completionTokens") or 0)
+                        cached_tokens = int(usage.get("cachedTokens") or 0)
                         if isinstance(frame.payload.telemetry, Mapping):
                             telemetry = dict(frame.payload.telemetry)
                     elif isinstance(frame.payload, ErrorPayload):
@@ -396,7 +395,7 @@ class GoldenEvalRunner:
                     kernel.remove_transition_listener(collector)
 
             collected_events = tuple(dict(item) for item in summarize_trace_events(collector.get_events(run_id)))
-            telem_llm_calls = int(telemetry.get("llmCalls") or telemetry.get("llm_calls") or 0)
+            telem_llm_calls = int(telemetry.get("llmCalls") or 0)
             eff_llm_calls = max(llm_calls_counted, telem_llm_calls)
 
             return await _finalize_case_result(
@@ -518,20 +517,12 @@ async def _finalize_case_result(
         merged_tel["lexicalFailures"] = list(rule_ev.lexical_failures)
 
     if judge is not None and full_text.strip():
-        timeout_fn = getattr(judge, "evaluate_with_timeout", None)
-        if callable(timeout_fn):
-            j_res = await timeout_fn(
-                timeout_seconds=judge_timeout_seconds,
-                question=case.prompt,
-                reply=full_text,
-                tool_results=tool_results,
-            )
-        else:
-            j_res = await judge.evaluate(
-                question=case.prompt,
-                reply=full_text,
-                tool_results=tool_results,
-            )
+        j_res = await judge.evaluate_with_timeout(
+            timeout_seconds=judge_timeout_seconds,
+            question=case.prompt,
+            reply=full_text,
+            tool_results=tool_results,
+        )
         merged_tel["judge"] = j_res.to_dict()
 
     return EvalCaseResult(
@@ -687,7 +678,7 @@ class RemoteSseEvalRunner:
                                 transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
                                 if frame.payload.to_phase == "call_llm" and not frame.payload.is_subagent:
                                     llm_calls_counted += 1
-                            elif isinstance(frame.payload, (HitlRequestEventPayload, HitlRequestPayload)):
+                            elif isinstance(frame.payload, HitlRequestEventPayload):
                                 pending_confirm = _extract_hitl_pending_confirm(frame.payload)
                             elif isinstance(frame.payload, StepStartPayload):
                                 if frame.payload.is_meta or frame.payload.hidden:
@@ -707,15 +698,9 @@ class RemoteSseEvalRunner:
                             elif isinstance(frame.payload, DonePayload):
                                 finish_reason = frame.payload.finish_reason
                                 usage = frame.payload.usage or {}
-                                prompt_tokens = int(
-                                    usage.get("promptTokens") or usage.get("prompt_tokens") or 0
-                                )
-                                completion_tokens = int(
-                                    usage.get("completionTokens") or usage.get("completion_tokens") or 0
-                                )
-                                cached_tokens = int(
-                                    usage.get("cachedTokens") or usage.get("cached_tokens") or 0
-                                )
+                                prompt_tokens = int(usage.get("promptTokens") or 0)
+                                completion_tokens = int(usage.get("completionTokens") or 0)
+                                cached_tokens = int(usage.get("cachedTokens") or 0)
                                 if isinstance(frame.payload.telemetry, Mapping):
                                     telemetry = dict(frame.payload.telemetry)
                             elif isinstance(frame.payload, ErrorPayload):
@@ -739,7 +724,7 @@ class RemoteSseEvalRunner:
             except Exception as exc:
                 failures.append(f"远端 SSE 请求异常: {exc}")
 
-            telem_llm_calls = int(telemetry.get("llmCalls") or telemetry.get("llm_calls") or 0)
+            telem_llm_calls = int(telemetry.get("llmCalls") or 0)
             eff_llm_calls = max(llm_calls_counted, telem_llm_calls)
 
             return await _finalize_case_result(
@@ -844,13 +829,11 @@ class DecisionTelemetryProbe:
             if r.finish_reason == "circuit_breaker":
                 breaker_cnt += 1
             tel = r.telemetry or {}
-            if tel.get("system1_ready") or tel.get("system1Ready"):
+            if tel.get("system1Ready"):
                 ready_cnt += 1
-            src = str(tel.get("guard_source") or tel.get("guardSource") or "unknown")
+            src = str(tel.get("guardSource") or "unknown")
             guard_counts[src] = guard_counts.get(src, 0) + 1
-            lat = tel.get("guard_latency_ms")
-            if lat is None:
-                lat = tel.get("guardLatencyMs")
+            lat = tel.get("guardLatencyMs")
             if isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(float(lat)):
                 latencies.append(float(lat))
 

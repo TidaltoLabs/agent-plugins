@@ -18,6 +18,8 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 
+from tidaltolabs.agent_plugins._version import __version__
+
 if TYPE_CHECKING:
     from tidaltolabs.morphdoc import MorphdocClient, MorphdocError, RenderRequest
 
@@ -296,7 +298,7 @@ class PdfCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b5"
+        return __version__
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面注册 PDF 异步执行器与委派工具。"""

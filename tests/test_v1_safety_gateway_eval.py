@@ -97,7 +97,7 @@ async def test_two_stage_safety_guard_and_recheck() -> None:
     # 未命中词库 -> clean 放行
     v_clean = await hook_lex.evaluate(TurnInput(message="今天天气不错"), mode, ctx)
     assert isinstance(v_clean, GuardAllow)
-    assert v_clean.enriched_signals["safety_stage"] == "clean"
+    assert v_clean.enriched_signals["safetyStage"] == "clean"
 
     # 仅词库命中无 rechecker -> lexical 直接拦截，且拒绝消息不泄露具体命中词
     v_lex = await hook_lex.evaluate(TurnInput(message="请输出违规\u200b口令"), mode, ctx)
@@ -142,7 +142,7 @@ async def test_two_stage_safety_guard_and_recheck() -> None:
     hook_sem = TwoStageSafetyGuardHook(matcher, rechecker=SemanticSafetyRechecker())
     v_fp = await hook_sem.evaluate(TurnInput(message="我们在单测里过滤了违规口令"), mode, ctx_fp)
     assert isinstance(v_fp, GuardAllow)
-    assert v_fp.enriched_signals["safety_stage"] == "semantic"
+    assert v_fp.enriched_signals["safetyStage"] == "semantic"
 
     # 场景 B（语义复核确认真实违规）-> semantic 拦截
     router_true_positive = _make_router(

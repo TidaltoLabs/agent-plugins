@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import math
 import os
@@ -29,6 +28,7 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
 
+from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.excel.policies import (
     DEFAULT_AGGREGATE_INTENT_KEYWORDS,
     DEFAULT_DETAIL_INTENT_KEYWORDS,
@@ -483,12 +483,18 @@ class StreamingDualSheetWorkbookWriter:
                 hdr = f"{hdr}（已脱敏）"
             self.sheet_headers.append(hdr)
 
-        self.profiler = RichCoverageProfiler(
-            display_headers=self.sheet_headers,
-            raw_headers=raw_headers,
-            masked_flags=self.masked_flags,
-            id_header_keywords=id_header_keywords,
-            scope_name_sanitizer=scope_name_sanitizer,
+        self._col_count = len(self.sheet_headers)
+        self._total_rows = 0
+        self.profiler: RichCoverageProfiler | None = (
+            RichCoverageProfiler(
+                display_headers=self.sheet_headers,
+                raw_headers=raw_headers,
+                masked_flags=self.masked_flags,
+                id_header_keywords=id_header_keywords,
+                scope_name_sanitizer=scope_name_sanitizer,
+            )
+            if summary_style == "rich"
+            else None
         )
         id_kw = tuple(str(k).lower() for k in id_header_keywords)
         self._id_flags = [
@@ -547,11 +553,13 @@ class StreamingDualSheetWorkbookWriter:
             if self._closed or self._workbook_closed:
                 raise RuntimeError("StreamingDualSheetWorkbookWriter 已关闭，禁止继续写入")
             for row in rows:
-                self.profiler.observe_row(row)
+                self._total_rows += 1
+                if self.profiler is not None:
+                    self.profiler.observe_row(row)
                 if self._column_profiler is not None:
                     self._column_profiler.observe_row(row)
                 r_idx = self._next_row
-                for c_idx in range(self.profiler.col_count):
+                for c_idx in range(self._col_count):
                     val = row[c_idx] if c_idx < len(row) else None
                     norm = normalize_excel_cell(
                         val,
@@ -563,7 +571,7 @@ class StreamingDualSheetWorkbookWriter:
                     else:
                         self._ws_data.write_number(r_idx, c_idx, norm, self._cell_fmt)
                 self._next_row += 1
-            return self.profiler.total_rows
+            return self._total_rows
 
     def _safe_summary_text(self, value: Any) -> str:
         raw = str(value)
@@ -693,17 +701,28 @@ class StreamingDualSheetWorkbookWriter:
                 raise RuntimeError("StreamingDualSheetWorkbookWriter 已关闭，禁止重复调用")
             self._closed = True
             masked_hdrs = [h for h, flagged in zip(self.sheet_headers, self.masked_flags, strict=True) if flagged]
-            summary = self.profiler.build_summary(
-                title=self.title,
-                space_name=self.space_name,
-                truncated=truncated,
-                max_rows_limit=self.max_rows_limit,
-                limit_meta=self.limit_meta,
-                masked_headers=masked_hdrs,
-            )
             if self._summary_style == "profile" and self._column_profiler is not None:
-                summary["columnProfiles"] = self._write_profile_sheet(truncated=truncated)
+                column_profiles = self._write_profile_sheet(truncated=truncated)
+                summary: dict[str, Any] = {
+                    "title": self.title,
+                    "space_name": self.space_name,
+                    "row_count": self._total_rows,
+                    "truncated": truncated,
+                    "max_rows_limit": self.max_rows_limit,
+                    "limit_meta": dict(self.limit_meta),
+                    "masked_columns": masked_hdrs,
+                    "columnProfiles": column_profiles,
+                }
             else:
+                assert self.profiler is not None
+                summary = self.profiler.build_summary(
+                    title=self.title,
+                    space_name=self.space_name,
+                    truncated=truncated,
+                    max_rows_limit=self.max_rows_limit,
+                    limit_meta=self.limit_meta,
+                    masked_headers=masked_hdrs,
+                )
                 self._write_summary_sheet(summary)
             self._workbook.close()
             self._workbook_closed = True
@@ -836,15 +855,9 @@ class ExcelHitlGranularityInspector:
 
     def _resolve_user_text(self, ctx: AgentContext) -> str:
         """提取用户侧原始表达与多轮修订意见（不含模型自填草案标题，防模型误填“统计”绕过预检）。"""
-        hitl_custom = getattr(ctx.hitl_resolution, "custom_input", None)
+        hitl_custom = ctx.hitl_resolution.custom_input if ctx.hitl_resolution is not None else None
         parts: list[str] = []
-        for raw in (
-            ctx.metadata.get("latest_user_text"),
-            ctx.extras.get("_latest_user_text"),
-            hitl_custom,
-            ctx.extras.get("_last_user_message"),
-            ctx.metadata.get("user_message"),
-        ):
+        for raw in (ctx.latest_user_text, hitl_custom):
             if isinstance(raw, str) and raw.strip():
                 parts.append(raw.strip())
         return " ".join(parts)
@@ -915,18 +928,19 @@ class ExcelHitlGranularityInspector:
             return sql, est_rows, gran
         return "", est_rows, "unknown"
 
+    _REJECT_BUCKETS_KEY = "_excel_hitl_inspector_reject_buckets"
+
     @staticmethod
     def _quota_bucket_key(draft: HitlDraft, ctx: AgentContext) -> str:
-        turn_token = str(ctx.extras.get("_turn_id") or ctx.run_id or "")
-        user_text = str(ctx.metadata.get("latest_user_text") or "")[:64]
+        turn_token = ctx.turn_id or ctx.run_id or ""
+        user_text = (ctx.latest_user_text or "")[:64]
         return f"{turn_token}:{draft.round_num}:{user_text}"
 
     def _consume_correction_quota(self, draft: HitlDraft, ctx: AgentContext) -> bool:
-        buckets_key = "_excel_hitl_inspector_reject_buckets"
-        buckets = ctx.extras.get(buckets_key)
+        buckets = ctx.extras.get(self._REJECT_BUCKETS_KEY)
         if not isinstance(buckets, dict):
             buckets = {}
-            ctx.extras[buckets_key] = buckets
+            ctx.extras[self._REJECT_BUCKETS_KEY] = buckets
         bkey = self._quota_bucket_key(draft, ctx)
         used = int(buckets.get(bkey) or 0)
         if used >= self._max_self_corrections:
@@ -940,7 +954,7 @@ class ExcelHitlGranularityInspector:
         return True
 
     def _clear_correction_quota(self, draft: HitlDraft, ctx: AgentContext) -> None:
-        buckets = ctx.extras.get("_excel_hitl_inspector_reject_buckets")
+        buckets = ctx.extras.get(self._REJECT_BUCKETS_KEY)
         if isinstance(buckets, dict):
             buckets.pop(self._quota_bucket_key(draft, ctx), None)
 
@@ -1144,18 +1158,10 @@ class ExcelExportExecutor:
         return "excel_export"
 
     async def _check_cancelled(self, ctx: AgentContext | None = None) -> None:
-        probes: list[Callable[[], Any]] = []
-        cancel_probe = ctx.extras.get("_is_cancelled") if ctx is not None else None
-        if callable(cancel_probe):
-            probes.append(cancel_probe)
-        if callable(self._is_cancelled) and self._is_cancelled not in probes:
-            probes.append(self._is_cancelled)
-        for probe in probes:
-            res = probe()
-            if inspect.isawaitable(res):
-                res = await res
-            if res:
-                raise asyncio.CancelledError("Excel 导出任务已被取消")
+        if ctx is not None and await ctx.is_cancelled():
+            raise asyncio.CancelledError("Excel 导出任务已被取消")
+        if self._is_cancelled is not None and await self._is_cancelled():
+            raise asyncio.CancelledError("Excel 导出任务已被取消")
 
     async def run(
         self,
@@ -1287,7 +1293,7 @@ class ExcelExportCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b5"
+        return __version__
 
     def install(self, app: AgentRuntimeApp) -> None:
         """注册 Excel 执行器、全量导出委派工具及可选多轮 HITL 确认 Hook。"""

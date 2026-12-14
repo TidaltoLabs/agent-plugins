@@ -34,6 +34,7 @@ from tidaltolabs.agent_core import (
 from tidaltolabs.agent_llm import ChatOptions, LlmMessage
 from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
 
+from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.hitl_confirm import (
     DEFAULT_PROTECTED_ARG_KEYS,
     AmbiguityDetectorFn,
@@ -297,7 +298,6 @@ class DeepReportExecutor:
         draft_prompt_builder: DraftPromptBuilderFn | None = None,
         chat_options_builder: ReportChatOptionsBuilderFn | None = None,
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
-        allow_fallback_on_error: bool | None = None,
         plan_fallback_on_error: bool | None = None,
         draft_fallback_on_error: bool | None = None,
         fallback_outline_builder: FallbackOutlineBuilderFn | None = None,
@@ -313,17 +313,8 @@ class DeepReportExecutor:
         self._draft_prompt_builder = draft_prompt_builder
         self._chat_options_builder = chat_options_builder
         self._is_cancelled = is_cancelled
-        # 向后兼容旧参数 allow_fallback_on_error；未显式传入时默认 Stage A 容错兜底、Stage D 严格报错
-        if allow_fallback_on_error is not None:
-            self._plan_fallback = (
-                bool(plan_fallback_on_error) if plan_fallback_on_error is not None else bool(allow_fallback_on_error)
-            )
-            self._draft_fallback = (
-                bool(draft_fallback_on_error) if draft_fallback_on_error is not None else bool(allow_fallback_on_error)
-            )
-        else:
-            self._plan_fallback = True if plan_fallback_on_error is None else bool(plan_fallback_on_error)
-            self._draft_fallback = False if draft_fallback_on_error is None else bool(draft_fallback_on_error)
+        self._plan_fallback = True if plan_fallback_on_error is None else bool(plan_fallback_on_error)
+        self._draft_fallback = False if draft_fallback_on_error is None else bool(draft_fallback_on_error)
         self._fallback_outline_builder = fallback_outline_builder
         self._stage_timeouts = {str(k): max(0.1, float(v)) for k, v in (stage_timeouts or {}).items()}
         self._post_process_markdown = post_process_markdown
@@ -334,18 +325,10 @@ class DeepReportExecutor:
         return "deep_report"
 
     async def _check_cancelled(self, ctx: AgentContext | None = None) -> None:
-        probes: list[Callable[[], Any]] = []
-        cancel_probe = ctx.extras.get("_is_cancelled") if ctx is not None else None
-        if callable(cancel_probe):
-            probes.append(cancel_probe)
-        if callable(self._is_cancelled) and self._is_cancelled not in probes:
-            probes.append(self._is_cancelled)
-        for probe in probes:
-            res = probe()
-            if inspect.isawaitable(res):
-                res = await res
-            if res:
-                raise asyncio.CancelledError("深度报告任务已被取消")
+        if ctx is not None and await ctx.is_cancelled():
+            raise asyncio.CancelledError("深度报告任务已被取消")
+        if self._is_cancelled is not None and await self._is_cancelled():
+            raise asyncio.CancelledError("深度报告任务已被取消")
 
     def _stage_allow_fallback(self, stage: str) -> bool:
         return self._plan_fallback if stage == "plan" else self._draft_fallback
@@ -530,9 +513,7 @@ class ReportFastRouteHook:
         if turn.hitl_resolution is not None:
             return RouteContinue()
         if any(kw in turn.message for kw in self._keywords):
-            ctx_extras = getattr(ctx, "extras", None)
-            if isinstance(ctx_extras, dict):
-                ctx_extras[_REPORT_DISPATCHED_KEY] = True
+            ctx.extras[_REPORT_DISPATCHED_KEY] = True
             return RouteDispatchAsync(
                 task_kind="deep_report",
                 payload={
@@ -601,7 +582,6 @@ class ReportCapability:
         plan_prompt_builder: PlanPromptBuilderFn | None = None,
         draft_prompt_builder: DraftPromptBuilderFn | None = None,
         chat_options_builder: ReportChatOptionsBuilderFn | None = None,
-        allow_fallback_on_error: bool | None = None,
         plan_fallback_on_error: bool | None = None,
         draft_fallback_on_error: bool | None = None,
         fallback_outline_builder: FallbackOutlineBuilderFn | None = None,
@@ -629,7 +609,6 @@ class ReportCapability:
         self._plan_prompt_builder = plan_prompt_builder
         self._draft_prompt_builder = draft_prompt_builder
         self._chat_options_builder = chat_options_builder
-        self._allow_fallback_on_error = allow_fallback_on_error
         self._plan_fallback_on_error = plan_fallback_on_error
         self._draft_fallback_on_error = draft_fallback_on_error
         self._fallback_outline_builder = fallback_outline_builder
@@ -654,7 +633,7 @@ class ReportCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b5"
+        return __version__
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面挂载深度报告异步执行器、委派工具、去重守卫 Hook 及可选多轮 HITL 确认 Hook。"""
@@ -666,7 +645,6 @@ class ReportCapability:
             plan_prompt_builder=self._plan_prompt_builder,
             draft_prompt_builder=self._draft_prompt_builder,
             chat_options_builder=self._chat_options_builder,
-            allow_fallback_on_error=self._allow_fallback_on_error,
             plan_fallback_on_error=self._plan_fallback_on_error,
             draft_fallback_on_error=self._draft_fallback_on_error,
             fallback_outline_builder=self._fallback_outline_builder,

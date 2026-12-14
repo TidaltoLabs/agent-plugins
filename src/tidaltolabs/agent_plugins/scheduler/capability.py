@@ -28,6 +28,8 @@ from tidaltolabs.agent_runtime import (
     compute_next_cron_run,
 )
 
+from tidaltolabs.agent_plugins._version import __version__
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -130,7 +132,7 @@ class SchedulerCapability:
 
     @property
     def version(self) -> str:
-        return "1.0.0b5"
+        return __version__
 
     def install(self, app: AgentRuntimeApp) -> None:
         """向控制平面挂载定时任务只读查询与受 HITL 保护的写操作工具。"""
@@ -148,13 +150,7 @@ class SchedulerCapability:
         async def schedule_list_jobs(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
             _ = args
             owner = str(ctx.user_id)
-            list_fn = getattr(self._store, "list_jobs", None)
-            if callable(list_fn):
-                jobs = await list_fn(owner_id=owner)
-            else:
-                far_future = datetime(2099, 12, 31, tzinfo=timezone.utc)
-                all_due = await self._store.list_due_jobs(now=far_future)
-                jobs = [j for j in all_due if j.owner_id == owner]
+            jobs = await self._store.list_jobs(owner_id=owner)
             items = [j.model_dump(by_alias=True, mode="json") for j in jobs]
             return ToolResult(
                 ok=True,
@@ -274,33 +270,18 @@ class SchedulerCapability:
             job_uid = str(args.get("job_uid") or "")
             enabled = bool(args.get("enabled"))
             owner = str(ctx.user_id)
-            toggle_fn = getattr(self._store, "toggle_job", None)
-            if callable(toggle_fn):
-                try:
-                    updated = await toggle_fn(job_uid, enabled=enabled, owner_id=owner)
-                except PermissionError:
-                    return ToolResult(
-                        ok=False,
-                        error_code="JOB_ACCESS_DENIED",
-                        error_message="无权操作其他用户的定时任务。",
-                    )
-                if updated is None:
-                    return ToolResult(
-                        ok=False, error_code="JOB_NOT_FOUND", error_message=f"定时任务不存在: {job_uid}"
-                    )
-            else:
-                existing = await self._store.get_job(job_uid)
-                if existing is None:
-                    return ToolResult(
-                        ok=False, error_code="JOB_NOT_FOUND", error_message=f"定时任务不存在: {job_uid}"
-                    )
-                if existing.owner_id != owner:
-                    return ToolResult(
-                        ok=False,
-                        error_code="JOB_ACCESS_DENIED",
-                        error_message="无权操作其他用户的定时任务。",
-                    )
-                updated = await self._store.upsert_job(existing.model_copy(update={"enabled": enabled}))
+            try:
+                updated = await self._store.toggle_job(job_uid, enabled=enabled, owner_id=owner)
+            except PermissionError:
+                return ToolResult(
+                    ok=False,
+                    error_code="JOB_ACCESS_DENIED",
+                    error_message="无权操作其他用户的定时任务。",
+                )
+            if updated is None:
+                return ToolResult(
+                    ok=False, error_code="JOB_NOT_FOUND", error_message=f"定时任务不存在: {job_uid}"
+                )
 
             state_label = "启用" if updated.enabled else "暂停"
             return ToolResult(

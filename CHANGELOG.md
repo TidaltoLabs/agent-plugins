@@ -2,6 +2,23 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.6] - Unreleased
+
+> PyPI PEP 440 版本号：`1.0.0b6`。
+
+### Removed (Breaking - RC API 预冻结与旧兼容清理)
+- **移除 `AgentContext.extras` 魔法键与多层猜测**：
+  - `excel/exporter.py` 与 `report/pipeline.py` 全面切换至强类型 `ctx.turn_id`、`ctx.latest_user_text` 与 `await ctx.is_cancelled()`，删除 `_turn_id`/`_is_cancelled`/`_latest_user_text`/`_last_user_message`/`user_message` 猜测及 `getattr(ctx, "extras", None)`；
+  - `eval/trace.py` 切换至 `state.ctx.subagent_id`；`eval/rules.py` 改为顶层 `from tidaltolabs.agent_core import UNFINISHED_OPENING, language_ratio`。
+- **清除遗留过渡参数、死方法与鸭子回退**：
+  - 删除 `DeepReportExecutor` 与 `ReportCapability` 的旧 `allow_fallback_on_error` 参数（打破向后兼容，改由 `plan_fallback_on_error` / `draft_fallback_on_error` 显式控制）；
+  - 删除 `SemanticSafetyRechecker._extract_hit_windows` 死方法、`SchedulerCapability` 旧 `ScheduleStore` 鸭子回退、以及 `eval/runner.py` 的 `evaluate_with_timeout` 反射探测 / `HitlRequestPayload` 分支 / 旧 `name`/`type` 键；
+  - `TwoStageSafetyGuardHook` 与 `DecisionTelemetryProbe` 遥测统一仅使用 `camelCase`（`guardSource` / `guardLatencyMs` / `system1Ready` / `llmCalls` / `promptTokens` / `completionTokens` / `cachedTokens`）。
+
+### Changed & Added
+- `StreamingDualSheetWorkbookWriter` 在 `summary_style="profile"` 时不再实例化 `RichCoverageProfiler`，消除大表导出双份全量统计开销；
+- 新增 `_version.py` 统一五大 Capability 与包级 `__version__ = "1.0.0b6"`，并在 `report` 与顶层入口补齐导出 `PlanPromptBuilderFn`、`DraftPromptBuilderFn`、`ReportChatOptionsBuilderFn`。
+
 ## [1.0.0-beta.5] - 2026-12-14
 
 ### 新增与加固

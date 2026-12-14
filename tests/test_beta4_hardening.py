@@ -206,7 +206,7 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
     # 遵循 C18：受保护字段绝不通过 SSE summary_payload 外泄给浏览器，仅留存服务端内部通道
     assert "sql" not in task_ev.summary_payload  # type: ignore[union-attr]
     assert "export_ticket" not in task_ev.summary_payload  # type: ignore[union-attr]
-    stashed = app.pop_dispatch_payload(task_ev.task_uid)  # type: ignore[union-attr]
+    stashed = await app.dispatch_payload_store.pop(task_ev.task_uid)  # type: ignore[union-attr]
     assert stashed is not None
     assert stashed["sql"] == "SELECT id, amount FROM orders WHERE dt >= '2026-12-01'"
     assert stashed["export_ticket"] == "tk_v2"
@@ -372,7 +372,7 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
         space_name="+SUM(A1:A2)",
         escape_formulas=True,
     )
-    assert writer.profiler._id_like == [True, False, False, False]
+    assert writer.profiler is not None and writer.profiler._id_like == [True, False, False, False]
     assert writer._id_flags == [True, False, False, False]
     writer.write_rows([[123456, Decimal("88.50"), 10, "=cmd|' /C calc'!A0"]])
     summary = writer.close()
@@ -441,8 +441,8 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
     assert art.summary_payload["exportedRows"] == 300
     assert art.summary_payload["truncated"] is True
 
-    # 即使 ctx.extras["_is_cancelled"] 返回 False，构造器 is_cancelled=True 依然生效
-    ctx.extras["_is_cancelled"] = lambda: False
+    # 即使 ctx.is_cancelled_fn 返回 False，构造器 is_cancelled=True 依然生效
+    ctx.is_cancelled_fn = lambda: asyncio.sleep(0, result=False)
     cancelled = True
     with pytest.raises(asyncio.CancelledError):
         await exec_ok.run("xls_2", {"title": "取消测试"}, ctx, lambda _s, _p, _m: asyncio.sleep(0))
@@ -504,8 +504,8 @@ async def test_safety_nfd_word_boundary_dotted_i_overlap_timeout_and_modes() -> 
         TurnInput(message="含违规词", mode="data"), ModeSpec(name="data", system_prompt=""), ctx_data
     )
     assert v_data.kind == "refuse"
-    assert v_data.enriched_signals["guard_source"] == "rule"
-    assert isinstance(v_data.enriched_signals["guard_latency_ms"], int)
+    assert v_data.enriched_signals["guardSource"] == "rule"
+    assert isinstance(v_data.enriched_signals["guardLatencyMs"], int)
 
 
 async def test_gateway_and_eval_m08_fixes(tmp_path: pathlib.Path) -> None:
@@ -573,12 +573,12 @@ async def test_gateway_and_eval_m08_fixes(tmp_path: pathlib.Path) -> None:
     r_fast_1 = EvalCaseResult(
         case_id="c1", passed=True, latency_ms=50, finish_reason="stop", events=("done",),
         response_text="完全一致的缓存回复", llm_calls=1,
-        telemetry={"guard_latency_ms": True, "guard_source": "rule"},
+        telemetry={"guardLatencyMs": True, "guardSource": "rule"},
     )
     r_fast_2 = EvalCaseResult(
         case_id="c1", passed=True, latency_ms=60, finish_reason="stop", events=("done",),
         response_text="完全一致的缓存回复", llm_calls=1,
-        telemetry={"guard_latency_ms": 20, "guard_source": "rule"},
+        telemetry={"guardLatencyMs": 20, "guardSource": "rule"},
     )
     suite_rep = EvalSuiteReport(
         total=2, passed=2, failed=0, pass_rate_pct=100.0, avg_latency_ms=55.0,
@@ -776,5 +776,5 @@ async def test_hitl_security_isolation_edge_cases_and_safety_telemetry() -> None
     hook_fo = TwoStageSafetyGuardHook(_BrokenMatcher(["bad"]), failure_policy="fail_open")
     v_fo = await hook_fo.evaluate(TurnInput(message="hello", mode="data"), mode_data, ctx)
     assert v_fo.kind == "allow"
-    assert v_fo.enriched_signals["guard_source"] == "fail_open"
+    assert v_fo.enriched_signals["guardSource"] == "fail_open"
 
