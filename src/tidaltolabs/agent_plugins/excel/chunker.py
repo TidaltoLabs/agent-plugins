@@ -50,7 +50,7 @@ SimpleProbeFn = Callable[[str], Awaitable[Sequence[Mapping[str, Any]] | tuple[Se
 
 @dataclass(frozen=True)
 class PlainSelectContext:
-    """零依赖词法扫描解析后的顶层单句 SELECT 结构上下文。"""
+    """零依赖词法扫描解析后的顶层单句 SELECT 结构上下文（含原位重写所需分句切片）。"""
 
     is_plain_select: bool
     from_table: str = ""
@@ -61,6 +61,42 @@ class PlainSelectContext:
     outer_offset: int | None = None
     sql_without_limit: str = ""
     reason: str = "OK"
+    select_prefix: str = ""
+    from_clause: str = ""
+    where_body: str | None = None
+    order_suffix: str = ""
+    has_subquery_from: bool = False
+
+
+@dataclass
+class ChunkExecutionStats:
+    """自适应分块流式执行统计（记录真实截断状态、分块数与回退原因）。"""
+
+    strategy_name: str = ""
+    chunked: bool = False
+    total_chunks: int = 0
+    completed_chunks: int = 0
+    total_rows: int = 0
+    truncated: bool = False
+    fallback_reason: str | None = None
+
+
+class _TrackedChunkAsyncIterator:
+    """附带执行统计 `.stats` 与 `.truncated` 属性的异步行迭代器包装（兼容二元组解包）。"""
+
+    def __init__(self, inner: AsyncIterator[Sequence[Any]], stats: ChunkExecutionStats) -> None:
+        self._inner = inner
+        self.stats = stats
+
+    @property
+    def truncated(self) -> bool:
+        return self.stats.truncated
+
+    def __aiter__(self) -> AsyncIterator[Sequence[Any]]:
+        return self
+
+    async def __anext__(self) -> Sequence[Any]:
+        return await self._inner.__anext__()
 
 
 @dataclass(frozen=True)
@@ -225,7 +261,6 @@ def analyze_plain_select(sql: str) -> PlainSelectContext:
     outer_offset: int | None = None
     limit_cut_pos: int | None = None
 
-    idx = 0
     limit_token_idx: int | None = None
     offset_token_idx: int | None = None
     for i, t in enumerate(depth0):
@@ -282,8 +317,10 @@ def analyze_plain_select(sql: str) -> PlainSelectContext:
             if up in PLAIN_SELECT_FORBIDDEN_KEYWORDS:
                 return PlainSelectContext(is_plain_select=False, reason=f"FORBIDDEN_KEYWORD_{up}")
 
-    # 仅看 FROM 之前投影头：不允许顶层 OVER 窗口关键字或 FROM 缺失
+    # 仅看 FROM 之前投影头：不允许顶层 OVER 窗口关键字、FROM 子查询或 FROM 缺失
     from_pos: int | None = None
+    where_tok: _SqlToken | None = None
+    order_tok: _SqlToken | None = None
     has_joins = False
     has_where = False
     has_order_by = False
@@ -294,14 +331,29 @@ def analyze_plain_select(sql: str) -> PlainSelectContext:
         up = t.text.upper()
         if up == "FROM" and from_pos is None:
             from_pos = i
-            if i + 1 < len(body_tokens) and body_tokens[i + 1].kind in {"word", "string"}:
-                from_table = body_tokens[i + 1].text.strip('`"')
+            if i + 1 < len(body_tokens):
+                nxt = body_tokens[i + 1]
+                if nxt.kind == "symbol" and nxt.text == "(":
+                    return PlainSelectContext(
+                        is_plain_select=False,
+                        has_subquery_from=True,
+                        reason="SUBQUERY_IN_FROM",
+                    )
+                if nxt.kind in {"word", "string"}:
+                    from_table = nxt.text.strip('`"')
         elif up == "JOIN" and from_pos is not None:
             has_joins = True
-        elif up == "WHERE" and from_pos is not None:
+        elif up == "WHERE" and from_pos is not None and where_tok is None:
             has_where = True
-        elif up == "ORDER" and i + 1 < len(body_tokens) and body_tokens[i + 1].text.upper() == "BY":
+            where_tok = t
+        elif (
+            up == "ORDER"
+            and i + 1 < len(body_tokens)
+            and body_tokens[i + 1].text.upper() == "BY"
+            and order_tok is None
+        ):
             has_order_by = True
+            order_tok = t
         elif up == "OVER" and from_pos is None:
             return PlainSelectContext(is_plain_select=False, reason="FORBIDDEN_KEYWORD_OVER")
 
@@ -319,7 +371,17 @@ def analyze_plain_select(sql: str) -> PlainSelectContext:
             has_joins = True
 
     sql_wo_limit = cleaned[:limit_cut_pos].rstrip() if limit_cut_pos is not None else cleaned
-    _ = idx
+    from_tok = body_tokens[from_pos]
+    from_end = (
+        where_tok.start
+        if where_tok is not None
+        else (order_tok.start if order_tok is not None else len(sql_wo_limit))
+    )
+    select_prefix = sql_wo_limit[:from_end].rstrip()
+    from_clause = sql_wo_limit[from_tok.end : from_end].strip()
+    where_end = order_tok.start if order_tok is not None else len(sql_wo_limit)
+    where_body = sql_wo_limit[where_tok.end : where_end].strip() if where_tok is not None else None
+    order_suffix = sql_wo_limit[order_tok.start :].strip() if order_tok is not None else ""
     return PlainSelectContext(
         is_plain_select=True,
         from_table=from_table,
@@ -330,6 +392,11 @@ def analyze_plain_select(sql: str) -> PlainSelectContext:
         outer_offset=outer_offset,
         sql_without_limit=sql_wo_limit,
         reason="OK",
+        select_prefix=select_prefix,
+        from_clause=from_clause,
+        where_body=where_body,
+        order_suffix=order_suffix,
+        has_subquery_from=False,
     )
 
 
@@ -437,8 +504,6 @@ def _inject_where_predicate(base_sql_wo_limit: str, predicate: str, *, ctx: Plai
     if where_tok is not None:
         prefix = head[: where_tok.end]
         existing_cond = _safe_subquery_fragment(head[where_tok.end :].strip())
-        sep = "" if existing_cond.endswith("\n") else ""
-        _ = sep
         return f"{prefix} ({existing_cond}) AND ({predicate}){tail}"
     _ = ctx
     safe_head = _safe_subquery_fragment(head)
@@ -488,34 +553,253 @@ def _pack_weighted_buckets(
     return packed
 
 
-def _sql_quote_str(value: str) -> str:
-    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
+def _sql_quote_str(value: str, *, escape_backslash: bool = True) -> str:
+    body = value.replace("\\", "\\\\") if escape_backslash else value
+    return "'" + body.replace("'", "''") + "'"
+
+
+def _strip_outer_parens(text: str) -> str:
+    s = text.strip()
+    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
+        tokens, balanced = _tokenize_sql(s)
+        if not balanced or len(tokens) < 2:
+            break
+        # 仅当首尾括号互相闭合（中间未提前回到 depth=0）时才剥去最外层冗余括号
+        if tokens[0].text == "(" and tokens[-1].text == ")" and all(
+            not (t.kind == "symbol" and t.text == ")" and t.depth == 0 and idx < len(tokens) - 1)
+            for idx, t in enumerate(tokens)
+        ):
+            s = s[1:-1].strip()
+            continue
+        break
+    return s
+
+
+def _split_top_level_and_conjuncts(where_body: str) -> list[tuple[int, int, str]] | None:
+    """拆解顶层 `AND` 合取项并识别 `BETWEEN ... AND ...`；若存在顶层 `OR` 则返回 `None`。"""
+    tokens, balanced = _tokenize_sql(where_body)
+    if not balanced:
+        return None
+    depth0 = [t for t in tokens if t.depth == 0 and t.kind != "comment"]
+    if not depth0:
+        return []
+    for t in depth0:
+        if t.kind == "word" and t.text.upper() == "OR":
+            return None
+
+    conjuncts: list[tuple[int, int, str]] = []
+    cur_start = depth0[0].start
+    cur_last_end = depth0[0].end
+    between_pending = False
+    for t in depth0:
+        if t.kind == "word":
+            up = t.text.upper()
+            if up == "BETWEEN":
+                between_pending = True
+                cur_last_end = t.end
+                continue
+            if up == "AND":
+                if between_pending:
+                    between_pending = False
+                    cur_last_end = t.end
+                    continue
+                if cur_last_end > cur_start:
+                    conjuncts.append((cur_start, cur_last_end, where_body[cur_start:cur_last_end]))
+                cur_start = t.end
+                cur_last_end = t.end
+                continue
+        if cur_start == depth0[0].start or t.start >= cur_start:
+            if cur_last_end <= cur_start:
+                cur_start = t.start
+            cur_last_end = t.end
+    if cur_last_end > cur_start:
+        conjuncts.append((cur_start, cur_last_end, where_body[cur_start:cur_last_end]))
+    return conjuncts
+
+
+def _unwrap_sql_single_quoted(tok: _SqlToken) -> str | None:
+    if tok.kind != "string" or not (tok.text.startswith("'") and tok.text.endswith("'")):
+        return None
+    return tok.text[1:-1].replace("''", "'")
+
+
+def _extract_date_cond_from_conjunct(conjunct_text: str) -> tuple[str, date | None, date | None, bool] | None:
+    """从单个合取表达式解析日期范围条件，返回 `(col, ge_date, le_date, has_time)`。"""
+    inner = _strip_outer_parens(conjunct_text)
+    tokens, balanced = _tokenize_sql(inner)
+    if not balanced:
+        return None
+    d0 = [t for t in tokens if t.depth == 0 and t.kind != "comment"]
+    if not d0 or d0[0].kind != "word" or not _SAFE_QUAL_COL_RE.fullmatch(d0[0].text):
+        return None
+    col = d0[0].text
+
+    def _parse_lit(tok: _SqlToken) -> tuple[date | None, bool]:
+        raw = _unwrap_sql_single_quoted(tok)
+        if raw is None:
+            return None, False
+        parsed = _parse_strict_date_only(raw)
+        if parsed is not None:
+            return parsed, False
+        s = raw.strip()
+        if _DATETIME_WITH_TIME_RE.match(s) or ":" in s:
+            return None, True
+        return None, False
+
+    if (
+        len(d0) == 5
+        and d0[1].kind == "word"
+        and d0[1].text.upper() == "BETWEEN"
+        and d0[3].kind == "word"
+        and d0[3].text.upper() == "AND"
+    ):
+        d1, t1 = _parse_lit(d0[2])
+        d2, t2 = _parse_lit(d0[4])
+        if t1 or t2:
+            return col, None, None, True
+        if d1 is not None and d2 is not None:
+            return col, d1, d2, False
+        return None
+
+    if len(d0) == 3 and d0[1].kind == "symbol" and d0[1].text in ("=", ">", "<"):
+        d_val, has_time = _parse_lit(d0[2])
+        if has_time:
+            return col, None, None, True
+        if d_val is None:
+            return None
+        op = d0[1].text
+        if op == "=":
+            return col, d_val, d_val, False
+        if op == ">":
+            return col, d_val + timedelta(days=1), None, False
+        return col, None, d_val - timedelta(days=1), False
+
+    if (
+        len(d0) == 4
+        and d0[1].kind == "symbol"
+        and d0[1].text in (">", "<")
+        and d0[2].kind == "symbol"
+        and d0[2].text == "="
+        and d0[1].end == d0[2].start
+    ):
+        d_val, has_time = _parse_lit(d0[3])
+        if has_time:
+            return col, None, None, True
+        if d_val is None:
+            return None
+        if d0[1].text == ">":
+            return col, d_val, None, False
+        return col, None, d_val, False
+
+    return None
+
+
+def _discover_date_bounds(
+    where_body: str | None,
+    *,
+    preferred_col: str | None = None,
+) -> tuple[str | None, date | None, date | None, tuple[tuple[int, int], ...], bool]:
+    """从 `WHERE` 顶层 `AND` 链发现闭合纯日期范围及其字符偏移，支持自动探测与指定列匹配。"""
+    if not where_body:
+        return None, None, None, (), False
+    conjuncts = _split_top_level_and_conjuncts(where_body)
+    if conjuncts is None:
+        return None, None, None, (), False
+
+    per_col: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[str] = []
+    for start, end, text in conjuncts:
+        parsed = _extract_date_cond_from_conjunct(text)
+        if parsed is None:
+            continue
+        col, ge_d, le_d, has_time = parsed
+        key = col.lower()
+        entry = per_col.get(key)
+        if entry is None:
+            entry = {"col": col, "ge": None, "le": None, "spans": [], "has_time": False}
+            per_col[key] = entry
+            ordered_keys.append(key)
+        if has_time:
+            entry["has_time"] = True
+        if ge_d is not None:
+            entry["ge"] = ge_d if entry["ge"] is None else max(entry["ge"], ge_d)
+        if le_d is not None:
+            entry["le"] = le_d if entry["le"] is None else min(entry["le"], le_d)
+        entry["spans"].append((start, end))
+
+    if preferred_col is not None:
+        entry = per_col.get(preferred_col.lower())
+        if entry is None:
+            return None, None, None, (), False
+        if entry["has_time"]:
+            return str(entry["col"]), None, None, (), True
+        if entry["ge"] is not None and entry["le"] is not None and entry["le"] >= entry["ge"]:
+            return str(entry["col"]), entry["ge"], entry["le"], tuple(entry["spans"]), False
+        return None, None, None, (), False
+
+    any_has_time = False
+    for key in ordered_keys:
+        entry = per_col[key]
+        if entry["has_time"]:
+            any_has_time = True
+            continue
+        if entry["ge"] is not None and entry["le"] is not None and entry["le"] >= entry["ge"]:
+            return str(entry["col"]), entry["ge"], entry["le"], tuple(entry["spans"]), False
+    return None, None, None, (), any_has_time
+
+
+def _rewrite_where_spans(
+    ctx: PlainSelectContext,
+    *,
+    spans: Sequence[tuple[int, int]],
+    predicate: str,
+) -> str:
+    """在顶层 `PlainSelect` 的 `WHERE` 文本中对首个日期谓词原位替换并将冗余匹配折叠为 `1=1`。"""
+    assert ctx.where_body is not None and spans
+    parts: list[str] = []
+    cursor = 0
+    for idx, (start, end) in enumerate(sorted(spans)):
+        parts.append(ctx.where_body[cursor:start])
+        parts.append(f"({predicate})" if idx == 0 else "1=1")
+        cursor = end
+    parts.append(ctx.where_body[cursor:])
+    new_where = "".join(parts)
+    safe_prefix = _safe_subquery_fragment(ctx.select_prefix)
+    if ctx.order_suffix:
+        safe_where = _safe_subquery_fragment(new_where)
+        return f"{safe_prefix} WHERE {safe_where} {ctx.order_suffix}"
+    return f"{safe_prefix} WHERE {new_where}"
 
 
 class DateRangeChunkStrategy:
-    """按纯日期列闭开区间 `[start, next_end)` 分块策略（严格拒收带时分秒的 DATETIME 防止切片丢数）。"""
+    """纯日期列原位重写 + 原表 `GROUP BY` 真实分布贪心分块策略（彻底消除派生表包装）。"""
 
     name = "date_range"
 
     def __init__(
         self,
-        date_column: str,
+        date_column: str | None = None,
         *,
         bucket: Literal["day", "month"] = "day",
         target_rows_per_chunk: int = 50_000,
         max_chunks: int = 128,
         min_rows_to_chunk: int = 2_000,
         allow_joins: bool = False,
+        max_probe_groups: int = 2048,
     ) -> None:
-        col = str(date_column or "").strip()
-        if not _SAFE_QUAL_COL_RE.fullmatch(col):
-            raise ValueError(f"非法的日期分块列名: {date_column!r}")
-        self._column = col
+        if date_column is not None:
+            col = str(date_column or "").strip()
+            if not _SAFE_QUAL_COL_RE.fullmatch(col):
+                raise ValueError(f"非法的日期分块列名: {date_column!r}")
+            self._column: str | None = col
+        else:
+            self._column = None
         self._bucket = bucket
         self._target_rows = max(1, int(target_rows_per_chunk))
         self._max_chunks = max(1, int(max_chunks))
         self._min_rows = max(1, int(min_rows_to_chunk))
         self._allow_joins = bool(allow_joins)
+        self._max_probe_groups = max(1, int(max_probe_groups))
 
     @staticmethod
     def _advance_bucket(cur: date, bucket: Literal["day", "month"]) -> date:
@@ -537,82 +821,144 @@ class DateRangeChunkStrategy:
         if ctx.has_joins and not self._allow_joins:
             return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="JOIN_NOT_ALLOWED")
 
-        base = ctx.sql_without_limit
-        safe_base = _safe_subquery_fragment(base)
+        disc_col, bound_start, bound_end, matched_spans, has_time = _discover_date_bounds(
+            ctx.where_body,
+            preferred_col=self._column,
+        )
+        if has_time:
+            return ChunkProbePlan(
+                chunks=(),
+                strategy_name=self.name,
+                fallback_reason="DATETIME_WITH_TIME_NOT_SUPPORTED",
+            )
+
+        target_col = disc_col or self._column
+        if not target_col:
+            return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="NO_DATE_RANGE_DETECTED")
+
+        safe_from = _safe_subquery_fragment(ctx.from_clause) if ctx.from_clause else ctx.from_table
+        where_clause = f" WHERE {_safe_subquery_fragment(ctx.where_body)}" if ctx.where_body else ""
+        # 直接基于原表 FROM/JOIN 与 WHERE 条件按日期列 GROUP BY，避免派生表破坏多表前缀与中文别名
         probe_sql = (
-            f"SELECT MIN({self._column}) AS min_d, MAX({self._column}) AS max_d, "
-            f"COUNT(1) AS total_cnt, SUM(CASE WHEN {self._column} IS NULL THEN 1 ELSE 0 END) AS null_cnt "
-            f"FROM ({safe_base}) AS _t_probe"
+            f"SELECT {target_col} AS _chunk_dt, COUNT(1) AS _chunk_cnt "
+            f"FROM {safe_from}{where_clause} "
+            f"GROUP BY {target_col} ORDER BY {target_col} LIMIT {self._max_probe_groups + 1}"
         )
         _, rows = _extract_rows_from_probe(await probe_query(probe_sql))
-        if not rows or len(rows[0]) < 3:
+        if not rows:
             return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="EMPTY_PROBE")
-        min_raw, max_raw, cnt_raw = rows[0][0], rows[0][1], rows[0][2]
-        null_cnt = int(rows[0][3] or 0) if len(rows[0]) >= 4 else 0
-        total_cnt = int(cnt_raw or 0)
-        if total_cnt < self._min_rows:
-            return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="BELOW_MIN_ROWS")
+        if len(rows) > self._max_probe_groups:
+            return ChunkProbePlan(
+                chunks=(),
+                strategy_name=self.name,
+                probe_truncated=True,
+                fallback_reason="PROBE_TRUNCATED",
+            )
 
-        chunks: list[ExportChunkSpec] = []
-        non_null_cnt = max(0, total_cnt - max(0, null_cnt))
-        if non_null_cnt > 0 or min_raw is not None or max_raw is not None:
-            min_d = _parse_strict_date_only(min_raw)
-            max_d = _parse_strict_date_only(max_raw)
-            if min_d is None or max_d is None:
+        null_cnt = 0
+        bucket_counts: dict[date, int] = {}
+        for r in rows:
+            dt_raw = r[0] if len(r) >= 1 else None
+            cnt_val = max(0, int((r[1] if len(r) >= 2 else 0) or 0))
+            if dt_raw is None:
+                null_cnt += cnt_val
+                continue
+            parsed_d = _parse_strict_date_only(dt_raw)
+            if parsed_d is None:
                 return ChunkProbePlan(
                     chunks=(),
                     strategy_name=self.name,
                     probe_truncated=False,
                     fallback_reason="DATETIME_WITH_TIME_NOT_SUPPORTED",
                 )
-            if max_d < min_d:
-                return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="INVALID_DATE_RANGE")
+            if bound_start is not None and parsed_d < bound_start:
+                return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="DATE_OUT_OF_BOUNDS")
+            if bound_end is not None and parsed_d > bound_end:
+                return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="DATE_OUT_OF_BOUNDS")
+            b_key = parsed_d if self._bucket == "day" else date(parsed_d.year, parsed_d.month, 1)
+            bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt_val
 
-            cursor = min_d if self._bucket == "day" else date(min_d.year, min_d.month, 1)
-            spans: list[tuple[date, date]] = []
-            while cursor <= max_d:
-                nxt = self._advance_bucket(cursor, self._bucket)
-                spans.append((cursor, nxt))
-                cursor = nxt
-                if len(spans) > self._max_chunks * 16:
-                    return ChunkProbePlan(
-                        chunks=(),
-                        strategy_name=self.name,
-                        probe_truncated=True,
-                        fallback_reason="DATE_SPAN_OVERFLOW",
-                    )
+        total_cnt = null_cnt + sum(bucket_counts.values())
+        if total_cnt < self._min_rows:
+            return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="BELOW_MIN_ROWS")
 
-            # 为可选的 IS NULL 分块预留 1 个槽位
+        base = ctx.sql_without_limit
+        chunks: list[ExportChunkSpec] = []
+        if bucket_counts:
+            sorted_days = sorted(bucket_counts.keys())
             max_date_chunks = max(1, self._max_chunks - (1 if null_cnt > 0 else 0))
-            avg_per_span = max(1, non_null_cnt // max(1, len(spans)))
-            per_chunk_spans = max(1, (self._target_rows // avg_per_span))
-            if len(spans) / per_chunk_spans > max_date_chunks:
-                per_chunk_spans = max(per_chunk_spans, (len(spans) + max_date_chunks - 1) // max_date_chunks)
+            items = [(d.isoformat(), d.isoformat(), bucket_counts[d]) for d in sorted_days]
+            packed = _pack_weighted_buckets(items, target_rows_per_chunk=self._target_rows)
+            # 若真实分桶超过 max_chunks，按最小均分阈值重打包确保块数严格受控
+            if len(packed) > max_date_chunks:
+                escalated = max(
+                    self._target_rows + 1,
+                    (sum(bucket_counts.values()) + max_date_chunks - 1) // max_date_chunks,
+                )
+                packed = _pack_weighted_buckets(items, target_rows_per_chunk=escalated)
+                while len(packed) > max_date_chunks and len(packed) >= 2:
+                    # 合并行数最少的一对相邻分组，消除极端长尾超限
+                    best_i = min(
+                        range(len(packed) - 1),
+                        key=lambda i: sum(x[2] for x in packed[i]) + sum(x[2] for x in packed[i + 1]),
+                    )
+                    packed[best_i : best_i + 2] = [packed[best_i] + packed[best_i + 1]]
 
-            for idx in range(0, len(spans), per_chunk_spans):
-                group = spans[idx : idx + per_chunk_spans]
-                s_d = group[0][0].isoformat()
-                e_d = group[-1][1].isoformat()
-                pred = f"{self._column} >= '{s_d}' AND {self._column} < '{e_d}'"
-                chunk_sql = _inject_where_predicate(base, pred, ctx=ctx)
+            for grp in packed:
+                s_date = date.fromisoformat(grp[0][0])
+                e_date = date.fromisoformat(grp[-1][0])
+                est_rows = sum(it[2] for it in grp)
+                if self._bucket == "month":
+                    next_m = self._advance_bucket(e_date, "month")
+                    s_bound = max(s_date, bound_start) if bound_start is not None else s_date
+                    e_bound = next_m - timedelta(days=1)
+                    if bound_end is not None:
+                        e_bound = min(e_bound, bound_end)
+                    s_iso = s_bound.isoformat()
+                    e_iso = e_bound.isoformat()
+                    if s_bound == e_bound:
+                        pred = f"{target_col} = '{s_iso}'"
+                        lbl = s_iso
+                    else:
+                        pred = f"{target_col} BETWEEN '{s_iso}' AND '{e_iso}'"
+                        lbl = f"[{s_iso}, {e_iso}]"
+                elif s_date == e_date:
+                    s_iso = s_date.isoformat()
+                    pred = f"{target_col} = '{s_iso}'"
+                    lbl = s_iso
+                else:
+                    s_iso = s_date.isoformat()
+                    e_iso = e_date.isoformat()
+                    pred = f"{target_col} BETWEEN '{s_iso}' AND '{e_iso}'"
+                    lbl = f"[{s_iso}, {e_iso}]"
+                chunk_sql = (
+                    _rewrite_where_spans(ctx, spans=matched_spans, predicate=pred)
+                    if matched_spans
+                    else _inject_where_predicate(base, pred, ctx=ctx)
+                )
                 chunks.append(
                     ExportChunkSpec(
                         chunk_id=f"date_{len(chunks) + 1}",
-                        label=f"[{s_d}, {e_d})",
+                        label=lbl,
                         where_predicate=pred,
                         sql=chunk_sql,
-                        estimated_rows=avg_per_span * len(group),
+                        estimated_rows=est_rows,
                     )
                 )
 
         if null_cnt > 0:
-            null_pred = f"{self._column} IS NULL"
+            null_pred = f"{target_col} IS NULL"
+            null_sql = (
+                _rewrite_where_spans(ctx, spans=matched_spans, predicate=null_pred)
+                if matched_spans
+                else _inject_where_predicate(base, null_pred, ctx=ctx)
+            )
             chunks.append(
                 ExportChunkSpec(
                     chunk_id="date_null",
                     label="空值组",
                     where_predicate=null_pred,
-                    sql=_inject_where_predicate(base, null_pred, ctx=ctx),
+                    sql=null_sql,
                     estimated_rows=null_cnt,
                 )
             )
@@ -627,7 +973,7 @@ class DateRangeChunkStrategy:
 
 
 class KeyPrefixBucketChunkStrategy:
-    """参数化键前缀分桶分块策略（支持 NULL 组隔离、`probe_truncated` 安全回退与贪心打包）。"""
+    """两段式 NULL/空串隔离与 `IN (...)` 参数化键前缀分桶策略（彻底消除哨兵文本碰撞）。"""
 
     name = "key_prefix_bucket"
 
@@ -636,9 +982,11 @@ class KeyPrefixBucketChunkStrategy:
         column: str,
         *,
         prefix_length: int = 6,
-        cast_type: str = "STRING",
+        cast_type: str | None = "STRING",
         null_sentinel: str = "__NULL__",
         null_label: str = "空值组",
+        merge_empty_with_null: bool = True,
+        escape_backslash: bool = False,
         target_rows_per_chunk: int = 50_000,
         max_buckets: int = 128,
         min_rows_to_chunk: int = 2_000,
@@ -647,16 +995,21 @@ class KeyPrefixBucketChunkStrategy:
         col = str(column or "").strip()
         if not _SAFE_QUAL_COL_RE.fullmatch(col):
             raise ValueError(f"非法的分桶列名: {column!r}")
-        ct = str(cast_type or "STRING").strip()
-        if not _SAFE_CAST_TYPE_RE.fullmatch(ct):
-            raise ValueError(f"非法的 SQL CAST 目标类型: {cast_type!r}")
-        if not null_sentinel or any(c in null_sentinel for c in "'\"\\\n\r\x00"):
-            raise ValueError(f"非法的 null_sentinel: {null_sentinel!r}")
+        ct: str | None = None
+        if cast_type is not None:
+            raw_ct = str(cast_type).strip()
+            if raw_ct:
+                if not _SAFE_CAST_TYPE_RE.fullmatch(raw_ct):
+                    raise ValueError(f"非法的 SQL CAST 目标类型: {cast_type!r}")
+                ct = raw_ct
+        # 保留 null_sentinel 仅为兼容老 2 列测试 mock 解析，不再写入 SQL 哨兵字面量
+        self._null_sentinel = null_sentinel
         self._column = col
         self._prefix_length = max(1, int(prefix_length))
         self._cast_type = ct
-        self._null_sentinel = null_sentinel
         self._null_label = str(null_label or "空值组")
+        self._merge_empty_with_null = bool(merge_empty_with_null)
+        self._escape_backslash = bool(escape_backslash)
         self._target_rows = max(1, int(target_rows_per_chunk))
         self._max_buckets = max(1, int(max_buckets))
         self._min_rows = max(1, int(min_rows_to_chunk))
@@ -675,23 +1028,26 @@ class KeyPrefixBucketChunkStrategy:
             return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="JOIN_NOT_ALLOWED")
 
         base = ctx.sql_without_limit
-        safe_base = _safe_subquery_fragment(base)
-        null_q = _sql_quote_str(self._null_sentinel)
-        bucket_expr = (
-            f"CASE WHEN {self._column} IS NULL THEN {null_q} "
-            f"ELSE SUBSTR(CAST({self._column} AS {self._cast_type}), 1, {self._prefix_length}) END"
+        cast_expr = f"CAST({self._column} AS {self._cast_type})" if self._cast_type else self._column
+        empty_expr = (
+            f"({self._column} IS NULL OR {cast_expr} = '')"
+            if self._merge_empty_with_null
+            else f"{self._column} IS NULL"
         )
-        # 多探测 1 条以精确感知桶数是否被 LIMIT max_buckets 截断
+        safe_from = _safe_subquery_fragment(ctx.from_clause) if ctx.from_clause else ctx.from_table
+        where_clause = f" WHERE {_safe_subquery_fragment(ctx.where_body)}" if ctx.where_body else ""
+        # 使用独立 _is_empty 标志列替代字符串哨兵，真实前缀等于 "__NULL__" 时零碰撞；保留 GROUP BY bucket_key 顺序
         probe_sql = (
-            f"SELECT {bucket_expr} AS bucket_key, COUNT(1) AS cnt "
-            f"FROM ({safe_base}) AS _t_probe "
-            f"GROUP BY bucket_key ORDER BY bucket_key LIMIT {self._max_buckets + 1}"
+            f"SELECT CASE WHEN {empty_expr} THEN 1 ELSE 0 END AS _is_empty, "
+            f"CASE WHEN {empty_expr} THEN '' ELSE SUBSTR({cast_expr}, 1, {self._prefix_length}) END AS bucket_key, "
+            f"COUNT(1) AS cnt "
+            f"FROM {safe_from}{where_clause} "
+            f"GROUP BY bucket_key, _is_empty ORDER BY _is_empty, bucket_key LIMIT {self._max_buckets + 1}"
         )
-        _, rows = _extract_rows_from_probe(await probe_query(probe_sql))
+        cols, rows = _extract_rows_from_probe(await probe_query(probe_sql))
         if not rows:
             return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="EMPTY_PROBE")
         if len(rows) > self._max_buckets:
-            # 探测结果超出上限发生截断，严禁丢桶：强制退化为单流全量导出
             return ChunkProbePlan(
                 chunks=(),
                 strategy_name=self.name,
@@ -699,27 +1055,41 @@ class KeyPrefixBucketChunkStrategy:
                 fallback_reason="PROBE_TRUNCATED",
             )
 
-        total_rows = sum(int(r[1] or 0) for r in rows)
+        is_three_col = len(cols) >= 3 or len(rows[0]) >= 3
+        empty_rows_cnt = 0
+        items: list[tuple[str, str, int]] = []
+        total_rows = 0
+        for r in rows:
+            if is_three_col:
+                is_empty = bool(int(r[0] or 0))
+                key_val = "" if r[1] is None else str(r[1])
+                cnt = max(0, int(r[2] or 0))
+                if not is_empty and r[1] is None:
+                    is_empty = True
+            else:
+                # 兼容老 2 列 (bucket_key, cnt) mock 返回
+                key_val = "" if r[0] is None else str(r[0])
+                cnt = max(0, int(r[1] or 0))
+                is_empty = (
+                    r[0] is None
+                    or key_val == self._null_sentinel
+                    or (self._merge_empty_with_null and key_val == "")
+                )
+            total_rows += cnt
+            if is_empty:
+                empty_rows_cnt += cnt
+            else:
+                items.append((key_val, key_val, cnt))
+
         if total_rows < self._min_rows:
             return ChunkProbePlan(chunks=(), strategy_name=self.name, fallback_reason="BELOW_MIN_ROWS")
 
-        items: list[tuple[str, str, int]] = []
-        for r in rows:
-            key = str(r[0]) if r[0] is not None else self._null_sentinel
-            cnt = max(0, int(r[1] or 0))
-            if key == self._null_sentinel:
-                pred = f"{self._column} IS NULL"
-                lbl = self._null_label
-            else:
-                kq = _sql_quote_str(key)
-                pred = f"SUBSTR(CAST({self._column} AS {self._cast_type}), 1, {self._prefix_length}) = {kq}"
-                lbl = key
-            items.append((lbl, pred, cnt))
-
         packed = _pack_weighted_buckets(items, target_rows_per_chunk=self._target_rows)
         chunks: list[ExportChunkSpec] = []
+        sub_expr = f"SUBSTR({cast_expr}, 1, {self._prefix_length})"
         for idx, grp in enumerate(packed, start=1):
-            combined_pred = " OR ".join(f"({it[1]})" for it in grp) if len(grp) > 1 else grp[0][1]
+            in_vals = ", ".join(_sql_quote_str(it[1], escape_backslash=self._escape_backslash) for it in grp)
+            combined_pred = f"{sub_expr} IN ({in_vals})"
             lbl = grp[0][0] if len(grp) == 1 else f"{grp[0][0]}..{grp[-1][0]}"
             est = sum(it[2] for it in grp)
             chunks.append(
@@ -731,7 +1101,55 @@ class KeyPrefixBucketChunkStrategy:
                     estimated_rows=est,
                 )
             )
+        if empty_rows_cnt > 0:
+            chunks.append(
+                ExportChunkSpec(
+                    chunk_id="prefix_empty",
+                    label=self._null_label,
+                    where_predicate=empty_expr,
+                    sql=_inject_where_predicate(base, empty_expr, ctx=ctx),
+                    estimated_rows=empty_rows_cnt,
+                )
+            )
         return ChunkProbePlan(chunks=tuple(chunks), strategy_name=self.name)
+
+
+class ChainedChunkStrategy:
+    """多策略优先级链：按序探测候选分块策略，首个产生活跃分块即命中，空探测/类型不匹配自动顺序回退。"""
+
+    def __init__(self, strategies: Sequence[ExportChunkStrategy], *, name: str = "chained") -> None:
+        self._strategies = tuple(strategies)
+        self.name = name
+
+    async def plan_chunks(
+        self,
+        prepared: PreparedExportSql,
+        *,
+        probe_query: SimpleProbeFn,
+    ) -> ChunkProbePlan:
+        last_plan: ChunkProbePlan | None = None
+        for strat in self._strategies:
+            try:
+                plan = await strat.plan_chunks(prepared, probe_query=probe_query)
+            except Exception:
+                last_plan = ChunkProbePlan(chunks=(), strategy_name=strat.name, fallback_reason="PROBE_ERROR")
+                continue
+            last_plan = plan
+            if plan.chunks and not plan.probe_truncated:
+                return plan
+            if plan.fallback_reason == "BELOW_MIN_ROWS":
+                return plan
+        return last_plan or ChunkProbePlan(
+            chunks=(),
+            strategy_name=self.name,
+            fallback_reason="ALL_STRATEGIES_SKIPPED",
+        )
+
+
+async def _maybe_await(res: Any) -> Any:
+    if inspect.isawaitable(res):
+        return await res
+    return res
 
 
 async def stream_chunked_export_rows(
@@ -743,25 +1161,28 @@ async def stream_chunked_export_rows(
     max_chunk_retries: int = 1,
     credential_provider: CredentialProvider | None = None,
     is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+    on_stats: Callable[[ChunkExecutionStats], Awaitable[None] | None] | None = None,
+    on_chunk_complete: Callable[[int, int, ExportChunkSpec | None], Awaitable[None] | None] | None = None,
 ) -> tuple[list[str], AsyncIterator[Sequence[Any]]]:
-    """自适应分块流式执行器：探测失败安全退回单流，校验 CHUNK_SCHEMA_DRIFT 与防重行重试守卫。"""
+    """自适应分块流式执行器：探测失败安全退回单流，校验 CHUNK_SCHEMA_DRIFT、防重行重试与截断保真。"""
+
+    async def _check_cancel() -> None:
+        if is_cancelled is not None and await is_cancelled():
+            raise asyncio.CancelledError("分块导出任务已取消")
 
     async def _get_cred() -> Any:
         if credential_provider is None:
             return None
-        cred = credential_provider()
-        if inspect.isawaitable(cred):
-            cred = await cred
-        return cred
+        return await _maybe_await(credential_provider())
 
     async def _probe(probe_sql: str) -> Sequence[Mapping[str, Any]] | tuple[Sequence[str], Sequence[Sequence[Any]]]:
         cred = await _get_cred()
-        res = execute_chunk_query(probe_sql, cred)
-        if inspect.isawaitable(res):
-            res = await res
+        res = await _maybe_await(execute_chunk_query(probe_sql, cred))
         if isinstance(res, tuple):
             return (list(res[0]), list(res[1]))
         return list(res)
+
+    await _check_cancel()
 
     plan: ChunkProbePlan | None = None
     if strategy is not None and prepared.plain_context.is_plain_select:
@@ -770,53 +1191,132 @@ async def stream_chunked_export_rows(
         except Exception:
             plan = ChunkProbePlan(chunks=(), strategy_name=strategy.name, fallback_reason="PROBE_ERROR")
 
+    chunk_specs: list[ExportChunkSpec | None]
     if plan is not None and plan.chunks and not plan.probe_truncated:
+        chunk_specs = list(plan.chunks)
         exec_sqls = [c.sql for c in plan.chunks]
+        stats = ChunkExecutionStats(
+            strategy_name=plan.strategy_name or (strategy.name if strategy is not None else "chunked"),
+            chunked=True,
+            total_chunks=len(exec_sqls),
+            truncated=prepared.truncated_to_limit,
+        )
     else:
+        chunk_specs = [None]
         exec_sqls = [prepared.sql]
+        fallback_strategy_name = (
+            plan.strategy_name
+            if plan is not None
+            else (strategy.name if strategy is not None else "single_stream")
+        )
+        stats = ChunkExecutionStats(
+            strategy_name=fallback_strategy_name,
+            chunked=False,
+            total_chunks=1,
+            truncated=prepared.truncated_to_limit,
+            fallback_reason=plan.fallback_reason if plan is not None else None,
+        )
 
     async def _run_single_sql(sql_str: str) -> tuple[list[str], Sequence[Sequence[Any]] | AsyncIterator[Sequence[Any]]]:
         cred = await _get_cred()
-        res = execute_chunk_query(sql_str, cred)
-        if inspect.isawaitable(res):
-            res = await res
+        res = await _maybe_await(execute_chunk_query(sql_str, cred))
         if isinstance(res, tuple) and len(res) == 2 and not isinstance(res[0], Mapping):
             cols = [str(c) for c in res[0]]
             return cols, res[1]
         cols, rows = _extract_rows_from_probe(res)
         return cols, rows
 
-    first_attempt = 0
-    while True:
-        try:
-            first_cols, first_iter = await _run_single_sql(exec_sqls[0])
-            break
-        except CoreError:
-            raise
-        except Exception:
-            if first_attempt >= max(0, int(max_chunk_retries)):
+    async def _fetch_chunk_with_retry(
+        sql_str: str,
+    ) -> tuple[list[str], Sequence[Sequence[Any]] | AsyncIterator[Sequence[Any]]]:
+        attempt = 0
+        while True:
+            try:
+                return await _run_single_sql(sql_str)
+            except CoreError:
                 raise
-            first_attempt += 1
+            except Exception:
+                if attempt >= max(0, int(max_chunk_retries)):
+                    raise
+                attempt += 1
+
+    # 首块前检查取消；若前面分块返回 0 行且无表头，推进至首个返回有效列头的分块以免丢失表头
+    start_chunk_idx = 0
+    first_cols: list[str] = []
+    first_iter: Sequence[Sequence[Any]] | AsyncIterator[Sequence[Any]] = ()
+    buffered_first_rows: list[Sequence[Any]] = []
+    while start_chunk_idx < len(exec_sqls):
+        await _check_cancel()
+        cols_candidate, iter_candidate = await _fetch_chunk_with_retry(exec_sqls[start_chunk_idx])
+        if cols_candidate:
+            first_cols = cols_candidate
+            first_iter = iter_candidate
+            break
+        # 列头为空时检查是否真有行（避免误跳过非空数据）；若确实 0 行则记完成并继续探查下一分块
+        drained: list[Sequence[Any]] = []
+        if hasattr(iter_candidate, "__aiter__"):
+            async for row in iter_candidate:
+                drained.append(row)
+        else:
+            for row in iter_candidate:
+                drained.append(row)
+        if drained:
+            buffered_first_rows = drained
+            first_iter = ()
+            break
+        stats.completed_chunks += 1
+        if on_chunk_complete is not None:
+            await _maybe_await(on_chunk_complete(start_chunk_idx, stats.completed_chunks, chunk_specs[start_chunk_idx]))
+        start_chunk_idx += 1
 
     async def _merged_rows() -> AsyncIterator[Sequence[Any]]:
-        nonlocal first_cols
         emitted_total = 0
         limit_cap = max(1, int(max_rows))
         if prepared.effective_limit is not None:
             limit_cap = min(limit_cap, max(1, int(prepared.effective_limit)))
         expected_norm = [c.strip() for c in first_cols]
 
-        for chunk_idx, chunk_sql in enumerate(exec_sqls):
+        if buffered_first_rows:
+            for row in buffered_first_rows:
+                if emitted_total >= limit_cap:
+                    stats.truncated = True
+                    if on_stats is not None:
+                        await _maybe_await(on_stats(stats))
+                    return
+                emitted_total += 1
+                stats.total_rows = emitted_total
+                yield row
+
+        for chunk_idx in range(start_chunk_idx, len(exec_sqls)):
+            chunk_sql = exec_sqls[chunk_idx]
             if emitted_total >= limit_cap:
+                # 若上一分块恰好踩满 limit_cap，向后续分块续探至多 1 行确认是否真实存在超限数据
+                for rem_idx in range(chunk_idx, len(exec_sqls)):
+                    await _check_cancel()
+                    if rem_idx == start_chunk_idx and not buffered_first_rows:
+                        rem_src: Sequence[Sequence[Any]] | AsyncIterator[Sequence[Any]] = first_iter
+                    else:
+                        _, rem_src = await _fetch_chunk_with_retry(exec_sqls[rem_idx])
+                    peek_more = False
+                    if hasattr(rem_src, "__aiter__"):
+                        async for _ in rem_src:
+                            peek_more = True
+                            break
+                    else:
+                        for _ in rem_src:
+                            peek_more = True
+                            break
+                    if peek_more:
+                        stats.truncated = True
+                        break
                 break
-            if is_cancelled is not None and await is_cancelled():
-                raise asyncio.CancelledError("分块导出任务已取消")
+            await _check_cancel()
 
             attempt = 0
             while True:
                 chunk_wrote_any = False
                 try:
-                    if chunk_idx == 0 and attempt == 0:
+                    if chunk_idx == start_chunk_idx and attempt == 0:
                         cols, row_src = first_cols, first_iter
                     else:
                         cols, row_src = await _run_single_sql(chunk_sql)
@@ -831,17 +1331,28 @@ async def stream_chunked_export_rows(
                     if hasattr(row_src, "__aiter__"):
                         async for row in row_src:
                             if emitted_total >= limit_cap:
+                                stats.truncated = True
+                                if on_stats is not None:
+                                    await _maybe_await(on_stats(stats))
                                 return
                             chunk_wrote_any = True
                             emitted_total += 1
+                            stats.total_rows = emitted_total
                             yield row
                     else:
                         for row in row_src:
                             if emitted_total >= limit_cap:
+                                stats.truncated = True
+                                if on_stats is not None:
+                                    await _maybe_await(on_stats(stats))
                                 return
                             chunk_wrote_any = True
                             emitted_total += 1
+                            stats.total_rows = emitted_total
                             yield row
+                    stats.completed_chunks += 1
+                    if on_chunk_complete is not None:
+                        await _maybe_await(on_chunk_complete(chunk_idx, stats.completed_chunks, chunk_specs[chunk_idx]))
                     break
                 except CoreError:
                     raise
@@ -851,11 +1362,16 @@ async def stream_chunked_export_rows(
                         raise
                     attempt += 1
 
-    return first_cols, _merged_rows()
+        if on_stats is not None:
+            await _maybe_await(on_stats(stats))
+
+    return first_cols, _TrackedChunkAsyncIterator(_merged_rows(), stats)
 
 
 __all__ = [
     "PLAIN_SELECT_FORBIDDEN_KEYWORDS",
+    "ChainedChunkStrategy",
+    "ChunkExecutionStats",
     "ChunkProbePlan",
     "ChunkQueryFn",
     "CredentialProvider",

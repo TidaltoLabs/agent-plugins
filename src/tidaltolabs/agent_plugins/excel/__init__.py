@@ -2,6 +2,8 @@
 
 from tidaltolabs.agent_plugins.excel.chunker import (
     PLAIN_SELECT_FORBIDDEN_KEYWORDS,
+    ChainedChunkStrategy,
+    ChunkExecutionStats,
     ChunkProbePlan,
     ChunkQueryFn,
     CredentialProvider,
@@ -58,6 +60,8 @@ from tidaltolabs.agent_plugins.excel.policies import (
 
 __all__ = [
     "PLAIN_SELECT_FORBIDDEN_KEYWORDS",
+    "ChainedChunkStrategy",
+    "ChunkExecutionStats",
     "ChunkProbePlan",
     "ChunkQueryFn",
     "ColumnCoverageProfile",

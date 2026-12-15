@@ -382,21 +382,29 @@ def _extract_columns(data: Any) -> tuple[str, ...]:
 
 
 def _looks_like_packed_single_column(data: Mapping[str, Any], columns: Sequence[str], row_count: int) -> bool:
-    """识别单列打包 JSON/数组或有效标量 1 行窥探响应，防止单列表达式探针污染导出候选。"""
+    """识别单列打包 JSON/数组或有效标量 1 行窥探响应（最多抽检前 3 条非空行），防止单列表达式探针污染导出候选。"""
     if len(columns) != 1:
         return False
     rows = data.get("rows")
     if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)) and rows:
-        first_row = rows[0]
-        val: Any = None
-        if isinstance(first_row, Mapping):
-            val = next(iter(first_row.values()), None)
-        elif isinstance(first_row, Sequence) and not isinstance(first_row, (str, bytes)):
-            val = first_row[0] if first_row else None
-        if isinstance(val, str):
-            s = val.strip()
-            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+        checked = 0
+        for row in rows:
+            val: Any = None
+            if isinstance(row, Mapping):
+                val = next(iter(row.values()), None)
+            elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
+                val = row[0] if row else None
+            if val is None:
+                continue
+            checked += 1
+            if isinstance(val, (Mapping, Sequence)) and not isinstance(val, (str, bytes, bytearray)):
                 return True
+            if isinstance(val, str):
+                s = val.strip()
+                if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                    return True
+            if checked >= 3:
+                break
         if row_count == 1:
             return True
     return row_count == 1
@@ -483,17 +491,11 @@ class DefaultExportSqlCapturePolicy:
         row_count = _extract_row_count(data)
         columns = _extract_columns(data)
         granularity = classify_sql_granularity(sql, row_count=row_count, columns=columns)
-        if (
-            self._reject_packed_single_column
-            and granularity != "detail"
-            and _looks_like_packed_single_column(data, columns, row_count)
-        ) or (
-            self._reject_packed_single_column
-            and len(columns) == 1
-            and row_count > 0
-            and _looks_like_packed_single_column(data, columns, row_count)
-        ):
-            # 降级标记为探查口径（仍留存历史审计记录，但由 should_replace 阻断污染主导出候选）
+        is_packed_single = (
+            len(columns) == 1 and row_count > 0 and _looks_like_packed_single_column(data, columns, row_count)
+        )
+        if self._reject_packed_single_column and is_packed_single:
+            # 降级标记为探查口径（仍留存历史审计记录，并在 metadata 标记 packedSingleColumn 阻断污染主导出候选）
             granularity = "probe"
         if self._promote_multicolumn_sample_to_detail and granularity == "probe":
             cleaned_sql = _strip_sql_comments_and_literals(sql)
@@ -528,6 +530,9 @@ class DefaultExportSqlCapturePolicy:
                 ds_id = data[k]
                 break
 
+        meta: dict[str, Any] = {"callId": call.call_id}
+        if is_packed_single:
+            meta["packedSingleColumn"] = True
         return ExportCandidate(
             sql=sql,
             row_count=row_count,
@@ -537,7 +542,7 @@ class DefaultExportSqlCapturePolicy:
             space_code=space_code,
             datasource_id=ds_id,
             columns=columns,
-            metadata={"callId": call.call_id},
+            metadata=meta,
         )
 
     def should_replace(
@@ -547,7 +552,10 @@ class DefaultExportSqlCapturePolicy:
     ) -> bool:
         if candidate.granularity == "probe":
             # 仅当显式开启 allow_initial_probe_fallback 且当前尚无任何候选、且未命中单列打包拒收时才允许作为初期兜底
-            if self._reject_packed_single_column and len(candidate.columns) == 1 and candidate.row_count <= 1:
+            if self._reject_packed_single_column and (
+                bool(candidate.metadata.get("packedSingleColumn"))
+                or (len(candidate.columns) == 1 and candidate.row_count <= 1)
+            ):
                 return False
             return bool(self._allow_initial_probe_fallback and current is None and candidate.row_count > 0)
 

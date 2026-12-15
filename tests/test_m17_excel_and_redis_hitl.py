@@ -387,20 +387,23 @@ async def test_chunker_strategies_streaming_retry_guard_and_schema_drift() -> No
         base_prep,
         probe_query=lambda _sql: asyncio.sleep(
             0,
-            result=(("min_d", "max_d", "total_cnt"), [("2026-01-01 08:30:00", "2026-01-03 12:00:00", 5000)]),
+            result=(("_chunk_dt", "_chunk_cnt"), [("2026-01-01 08:30:00", 5000)]),
         ),
     )
     assert dt_plan.chunks == () and dt_plan.fallback_reason == "DATETIME_WITH_TIME_NOT_SUPPORTED"
 
-    # 纯日期正常按天分块 + 贪心打包
+    # 纯日期正常按天原表 GROUP BY 分布探测 + 贪心打包（无派生表 _t_probe）
     date_plan = await ds.plan_chunks(
         base_prep,
         probe_query=lambda _sql: asyncio.sleep(
             0,
-            result=(("min_d", "max_d", "total_cnt"), [(date(2026, 1, 1), date(2026, 1, 4), 4000)]),
+            result=(
+                ("_chunk_dt", "_chunk_cnt"),
+                [(date(2026, 1, 1), 1500), (date(2026, 1, 2), 1500), (date(2026, 1, 4), 1000)],
+            ),
         ),
     )
-    assert len(date_plan.chunks) >= 1 and date_plan.chunks[0].where_predicate.startswith("dt >= '2026-01-01'")
+    assert len(date_plan.chunks) >= 1 and date_plan.chunks[0].where_predicate.startswith("dt BETWEEN '2026-01-01'")
     assert "2026-01-04 00:00" not in date_plan.chunks[0].sql
 
     # datetime 对象也应被拒绝
@@ -408,7 +411,7 @@ async def test_chunker_strategies_streaming_retry_guard_and_schema_drift() -> No
         base_prep,
         probe_query=lambda _sql: asyncio.sleep(
             0,
-            result=(("min_d", "max_d", "total_cnt"), [(datetime(2026, 1, 1, 0, 0), datetime(2026, 1, 2, 0, 0), 500)]),
+            result=(("_chunk_dt", "_chunk_cnt"), [(datetime(2026, 1, 1, 0, 0), 500)]),
         ),
     )
     assert dt_obj_plan.chunks == ()
@@ -652,7 +655,7 @@ async def test_excel_multisheet_sanitization_policies_hitl_and_async_spool(tmp_p
     assert final_rec is not None and final_rec.status == "succeeded"
     assert list(spool_dir.glob("*")) == []  # delete_source_after_save=True 已原子删除临时文件
     await app.aclose()
-    assert ExcelExportCapability(_fetcher).version == "1.0.0b7"
+    assert ExcelExportCapability(_fetcher).version == "1.0.0b8"
 
 
 async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> None:
@@ -739,7 +742,7 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
     )
     assert prep_stripped.limit_stripped is True and prep_stripped.plain_context.outer_limit is None
 
-    # 带无换行 -- 注释的 SQL 经 DateRange 注入 WHERE 与子查询包装后仍保持括号合法
+    # 带无换行 -- 注释的 SQL 经 DateRange 原表探测与 WHERE 注入后仍保持语法合法（不使用派生表 _t_probe）
     prep_comment = prepare_export_sql("SELECT id, dt FROM emp WHERE active = 1 -- trailing comment", max_rows=50)
     ds_null = DateRangeChunkStrategy("dt", min_rows_to_chunk=10)
     null_plan = await ds_null.plan_chunks(
@@ -750,19 +753,20 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
         ),
         probe_query=lambda _sql: asyncio.sleep(
             0,
-            result=(("min_d", "max_d", "total_cnt", "null_cnt"), [(date(2026, 2, 1), date(2026, 2, 2), 5000, 120)]),
+            result=(("_chunk_dt", "_chunk_cnt"), [(date(2026, 2, 1), 3000), (date(2026, 2, 2), 2000), (None, 120)]),
         ),
     )
     assert any(c.chunk_id == "date_null" and "IS NULL" in c.where_predicate for c in null_plan.chunks)
-    # 仅含尾随注释测试 sub_plan 不把 ) AS _t_probe 注释掉
+    # 仅含尾随 -- 注释测试：GROUP BY 探测 SQL 与 WHERE AND 注入均不被注释吞掉
     seen_probe: list[str] = []
 
     async def _capture_probe(sql: str) -> tuple[tuple[str, ...], list[tuple[Any, ...]]]:
         seen_probe.append(sql)
-        return ("min_d", "max_d", "total_cnt", "null_cnt"), [(None, None, 3000, 3000)]
+        return ("_chunk_dt", "_chunk_cnt"), [(None, 3000)]
 
     only_null_plan = await ds_null.plan_chunks(prep_comment, probe_query=_capture_probe)
-    assert "-- trailing comment\n) AS _t_probe" in seen_probe[0]
+    assert "_t_probe" not in seen_probe[0]
+    assert "-- trailing comment\n GROUP BY dt" in seen_probe[0]
     assert len(only_null_plan.chunks) == 1 and only_null_plan.chunks[0].chunk_id == "date_null"
     assert "-- trailing comment\n) AND (dt IS NULL)" in only_null_plan.chunks[0].sql
 

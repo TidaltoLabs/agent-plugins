@@ -672,21 +672,21 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
     await cap_app.aclose()
 
     # 4. Legacy MorphdocClient（无 strip_loopback_assets 参数）兼容降级
-    class LegacyMorphdoc:
-        def __init__(
-            self,
-            base_url: str,
-            *,
-            api_key: str | None = None,
-            http_client: Any = None,
-            timeout_seconds: float = 60.0,
-            max_concurrency: int = 2,
-        ) -> None:
-            self.base_url = base_url
+    # 4. C53 无反射直传 strip_loopback_assets=True/False 至 MorphdocClient
+    captured_morphdoc_kwargs: list[dict[str, Any]] = []
 
-    monkeypatch.setattr(morphdoc_pkg, "MorphdocClient", LegacyMorphdoc)
-    legacy_pdf = PdfRenderClient("http://legacy.local", strip_loopback_assets=True)
-    assert isinstance(legacy_pdf._morphdoc, LegacyMorphdoc)
+    class CapturingMorphdoc:
+        def __init__(self, base_url: str, **kwargs: Any) -> None:
+            self.base_url = base_url
+            captured_morphdoc_kwargs.append(dict(kwargs))
+
+    monkeypatch.setattr(morphdoc_pkg, "MorphdocClient", CapturingMorphdoc)
+    pdf_true = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=True)
+    pdf_false = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=False)
+    assert isinstance(pdf_true._morphdoc, CapturingMorphdoc)
+    assert isinstance(pdf_false._morphdoc, CapturingMorphdoc)
+    assert captured_morphdoc_kwargs[0]["strip_loopback_assets"] is True
+    assert captured_morphdoc_kwargs[1]["strip_loopback_assets"] is False
 
     # 5. Artifact Validators 边界检测（Markdown / PreviewHtml / Xlsx）
     md_bad = MarkdownReportValidator().validate("# 标题\n<!-- [已过滤不安全代码块] -->\n")

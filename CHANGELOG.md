@@ -2,6 +2,24 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.8] - 2026-12-15
+
+> PyPI PEP 440 版本号：`1.0.0b8`（全 8 仓锁步统一版本）。
+
+### Added & Fixed
+- **Excel 原位自适应分块引擎与执行统计（`excel/chunker.py`）**：
+  - 彻底移除破坏中文 `AS` 别名与多表 `JOIN` 的派生表包装 `_t_probe`，改用顶层 `PlainSelect` 结构解析（禁止 `FROM (...)` 子查询 `SUBQUERY_IN_FROM`）+ 原表空间 `GROUP BY` 真实行数分布贪心合并；
+  - `DateRangeChunkStrategy(date_column: str | None = None)` 支持自动发现 `WHERE` 闭合纯 `YYYY-MM-DD` 日期范围、原位重写与折叠多余边界为 `1=1`，严拒带时间分量与越界日期；
+  - `KeyPrefixBucketChunkStrategy` 使用独立 `_is_empty` 标志列彻底消除 `"__NULL__"` 哨兵与真实数据碰撞，支持 `merge_empty_with_null`、`escape_backslash`、`cast_type=None` 与 `IN (...)` 谓词；新增 `ChainedChunkStrategy` 与 `ChunkExecutionStats`；
+  - 修复 `stream_chunked_export_rows` 截断信号丢失、首块 0 行且无表头时丢表头，以及首块执行前漏检取消 3 处缺陷。
+- **Excel 多 Sheet 自动摘要与全开放执行器（`excel/exporter.py`）**：
+  - `StreamingDualSheetWorkbookWriter` 新增 `auto_render_sheet_partitions=True`（多表时自动写入口径说明与「多工作表分片明细」表）、支持 `extra_summary_sections`/`caliber_note_suffix` 接收 `Callable[[Mapping[str, Any]], ...]` 延迟构建，并修复 `_write_profile_sheet` 漏写 `caliberNote` 缺陷；
+  - `ExcelExportExecutor` 与 `ExcelExportCapability` 全面开放 `summary_style`、`header_resolver`、`masked_headers`、`row_transformer`、`space_name`、`scope_name_sanitizer`、`limit_meta`、`escape_formulas`、`filename_builder`、增量进度汇报、完整 `summary_payload` 透传与上游 `ChunkExecutionStats` 截断感知。
+- **导出候选防污染加固（`excel/policies.py`）**：
+  - 在 `ExportCandidate.metadata["packedSingleColumn"]` 标记单列打包拒收状态（并扩展至最多抽检前 3 条非空行），闭合 `b7` `allow_initial_probe_fallback=True` 下 `len=1, row>=2` 的穿透漏洞。
+- **PDF 公共契约去反射（`pdf/client.py`）**：
+  - 移除 `inspect.signature(_MorphdocClient.__init__)` 反射直传 `strip_loopback_assets`，新增公开 `PdfRenderClient.build_render_payload()` 替代私有 `_to_render_request` 调用。
+
 ## [1.0.0-beta.7] - 2026-12-14
 
 > PyPI PEP 440 版本号：`1.0.0b7`。

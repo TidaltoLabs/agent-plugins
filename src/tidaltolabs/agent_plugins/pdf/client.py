@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -176,19 +175,29 @@ class PdfRenderClient:
         self._default_mermaid_auto_fallback = default_mermaid_auto_fallback
         self._strip_loopback_assets = bool(strip_loopback_assets)
 
-        client_kwargs: dict[str, Any] = {
-            "api_key": api_key,
-            "http_client": http_client,
-            "timeout_seconds": timeout_seconds,
-            "max_concurrency": max_concurrency,
-        }
-        try:
-            sig = inspect.signature(_MorphdocClient.__init__)
-            if "strip_loopback_assets" in sig.parameters:
-                client_kwargs["strip_loopback_assets"] = self._strip_loopback_assets
-        except (TypeError, ValueError):
-            pass
-        self._morphdoc: MorphdocClient = _MorphdocClient(base_url, **client_kwargs)
+        self._morphdoc: MorphdocClient = _MorphdocClient(
+            base_url,
+            api_key=api_key,
+            http_client=http_client,
+            timeout_seconds=timeout_seconds,
+            max_concurrency=max_concurrency,
+            strip_loopback_assets=self._strip_loopback_assets,
+        )
+
+    def build_render_payload(
+        self,
+        request: PdfRenderRequest,
+        *,
+        omit_empty_theme: bool = False,
+        default_ext: str = "pdf",
+    ) -> dict[str, Any]:
+        """构建可直接提交至 morphdoc `/api/v1/render` 的规范 JSON 载荷（供宿主代理直接复用，替代私有方法调用）。"""
+        return dict(
+            self._to_render_request(request).to_payload(
+                omit_empty_theme=omit_empty_theme,
+                default_ext=default_ext,
+            )
+        )
 
     @staticmethod
     def _to_core_error(exc: MorphdocError) -> CoreError:
