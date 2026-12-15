@@ -196,7 +196,7 @@ async def test_stream_chunked_three_bug_fixes_and_stats() -> None:
 
     async def _exec_empty_first_then_trunc(sql: str, _c: Any) -> tuple[list[str], list[list[Any]]]:
         if "GROUP BY bucket_key" in sql:
-            return ["_is_empty", "bucket_key", "cnt"], [(0, "A", 1), (0, "B", 3)]
+            return ["_is_empty", "bucket_key", "cnt"], [[0, "A", 1], [0, "B", 3]]
         if "'A'" in sql:
             return [], []  # 首块无数据且驱动未返回列头
         return ["id", "name"], [[1, "alice"], [2, "bob"], [3, "carol"]]
@@ -219,7 +219,7 @@ async def test_stream_chunked_three_bug_fixes_and_stats() -> None:
     # 3. 多分块恰好在第 1 块末尾踩满 limit_cap=2 时，必须续探第 2 块并感知 truncated=True
     async def _exact_boundary_exec(sql: str, _c: Any) -> tuple[list[str], list[list[Any]]]:
         if "GROUP BY bucket_key" in sql:
-            return ["_is_empty", "bucket_key", "cnt"], [(0, "A", 2), (0, "B", 2)]
+            return ["_is_empty", "bucket_key", "cnt"], [[0, "A", 2], [0, "B", 2]]
         if "'A'" in sql:
             return ["id", "name"], [[1, "a1"], [2, "a2"]]
         return ["id", "name"], [[3, "b1"]]
@@ -279,7 +279,7 @@ async def test_exporter_multisheet_auto_partitions_callables_profile_caliber_and
 
         async def _q(sql: str, _c: Any) -> tuple[list[str], list[list[Any]]]:
             if "GROUP BY bucket_key" in sql:
-                return ["_is_empty", "bucket_key", "cnt"], [(0, "1", 5)]
+                return ["_is_empty", "bucket_key", "cnt"], [[0, "1", 5]]
             return ["id", "dept"], [[1, "研发"], [2, "产品"], [3, "测试"], [4, "财务"]]
 
         return await stream_chunked_export_rows(
