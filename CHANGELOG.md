@@ -2,6 +2,17 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.10] - 2026-12-17
+
+> PyPI PEP 440 版本号：`1.0.0b10`（全仓锁步统一版本）。
+
+### 新增与内收（`agent-plugins` + `agent-eval`）
+- **IM 过程卡公开契约（`im`）**：`ThrottledCardStreamSink` 新增 `include_content_preview`、公开只读方法 `snapshot()` 与只读属性 `steps`/`paused_for_hitl`/`failed`/`closed`/`error_text`；`FeishuProcessCardRenderer` / `build_feishu_process_card` 新增 `show_step_summary` 与 `show_preview_text` 开关。
+- **语义安全复核窗口工具导出（`safety`）**：公开独立纯函数及方法 `extract_window_batches()`。
+- **网关观测与重放幂等控制（`gateway`）**：`InFlightRegistry` 与 `MonotonicWatermarkStore` 新增 `configure()`/`clear()`/`snapshot()` 并放宽 `Hashable` 键；`DailyTurnQuotaGuard` 新增 `preserve_first_over_on_replay` 开关。
+- **PDF 薄桥接瘦身与 Excel SQL 下沉（`pdf` / `excel`）**：`pdf` 改为按需懒加载委托 `tidaltolabs-morphdoc>=0.7.1,<1.0` 并消除重复 DTO；`prepare_export_sql` 统一接入 `safe-sql` `limit_strip` 处理 CTE/GROUP BY 采样 `LIMIT` 剥离与 Top-N 保留。
+- **评测指标汇总与占位校验（`agent-eval`）**：新增 `ChartPlaceholderValidator`、`EvalMetricsSummary`、`summarize_eval_metrics()` 与 `render_eval_metrics_markdown()`，并对齐全生态跨包依赖下界（`tidaltolabs-agent-*>=1.0.0b10`、`tidaltolabs-safe-sql>=1.0.0b10`、`tidaltolabs-markdown-*>=0.7.1,<1.0`）。
+
 ## [1.0.0-beta.9] - 2026-12-17
 
 > PyPI PEP 440 版本号：`1.0.0b9`（全仓锁步统一版本）。

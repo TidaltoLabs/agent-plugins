@@ -3,6 +3,7 @@
 from tidaltolabs.agent_eval.artifacts import (
     ArtifactValidationIssue,
     ArtifactValidationReport,
+    ChartPlaceholderValidator,
     MarkdownReportValidator,
     PdfArtifactValidator,
     PreviewHtmlValidator,
@@ -56,6 +57,12 @@ from tidaltolabs.agent_eval.judge import (
     make_agent_llm_judge_call,
     parse_judge_scores,
 )
+from tidaltolabs.agent_eval.metrics import (
+    EvalMetricsSummary,
+    percentile_value,
+    render_eval_metrics_markdown,
+    summarize_eval_metrics,
+)
 from tidaltolabs.agent_eval.rules import (
     DEFAULT_META_TOOLS,
     LEXICAL_PREFIX,
@@ -85,7 +92,7 @@ from tidaltolabs.agent_eval.trace import (
     summarize_trace_events,
 )
 
-__version__ = "1.0.0b9"
+__version__ = "1.0.0b10"
 
 __all__ = [
     "__version__",
@@ -100,6 +107,7 @@ __all__ = [
     "BASELINE_SCHEMA_VERSION",
     "BoundaryAuditReport",
     "BoundaryViolation",
+    "ChartPlaceholderValidator",
     "CleanupCallbackFn",
     "CoverageExemption",
     "CoverageGuard",
@@ -114,6 +122,7 @@ __all__ = [
     "DecisionTraceCollector",
     "EvalCase",
     "EvalCaseResult",
+    "EvalMetricsSummary",
     "EvalRuleEngine",
     "EvalSuiteReport",
     "EvalTraceView",
@@ -151,8 +160,11 @@ __all__ = [
     "load_cases_from_yaml_dir",
     "make_agent_llm_judge_call",
     "parse_judge_scores",
+    "percentile_value",
     "render_baseline_diff_markdown",
+    "render_eval_metrics_markdown",
     "scan_branch_calls_ast",
     "suite_report_to_baseline",
+    "summarize_eval_metrics",
     "summarize_trace_events",
 ]

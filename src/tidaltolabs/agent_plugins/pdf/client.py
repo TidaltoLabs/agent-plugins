@@ -1,12 +1,12 @@
-"""同源分页 PDF 渲染服务客户端与异步导出积木（对齐 morphdoc HTTP 契约）。"""
+"""同源分页 PDF 渲染服务薄桥接客户端与异步导出积木（核心 DTO 与客户端能力已收敛至 `tidaltolabs-morphdoc`）。"""
 
 from __future__ import annotations
 
 import asyncio
-import copy
+import importlib
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -23,14 +23,74 @@ from tidaltolabs.agent_core import (
 from tidaltolabs.agent_plugins._version import __version__
 
 if TYPE_CHECKING:
-    from tidaltolabs.morphdoc import MorphdocClient, MorphdocError, RenderRequest
+    from tidaltolabs.morphdoc import (
+        DEFAULT_MARGINS as DEFAULT_MARGINS,
+    )
+    from tidaltolabs.morphdoc import (
+        MorphdocClient as MorphdocClient,
+    )
+    from tidaltolabs.morphdoc import (
+        MorphdocError as MorphdocError,
+    )
+    from tidaltolabs.morphdoc import (
+        PdfRenderRequest as PdfRenderRequest,
+    )
+    from tidaltolabs.morphdoc import (
+        RenderedPdf as RenderedPdf,
+    )
+    from tidaltolabs.morphdoc import (
+        RenderedPreviewHtml as RenderedPreviewHtml,
+    )
+    from tidaltolabs.morphdoc import (
+        ReportThemeSummary as ReportThemeSummary,
+    )
+    from tidaltolabs.morphdoc import (
+        build_render_payload as build_render_payload,
+    )
+    from tidaltolabs.morphdoc import (
+        deep_merge_config as deep_merge_config,
+    )
+    from tidaltolabs.morphdoc import (
+        normalize_pdf_filename as normalize_pdf_filename,
+    )
 
-DEFAULT_MARGINS: dict[str, str] = {
-    "top": "16mm",
-    "right": "16mm",
-    "bottom": "16mm",
-    "left": "16mm",
-}
+_MORPHDOC_REEXPORTS: frozenset[str] = frozenset(
+    {
+        "DEFAULT_MARGINS",
+        "MorphdocClient",
+        "MorphdocError",
+        "PdfRenderRequest",
+        "RenderedPdf",
+        "RenderedPreviewHtml",
+        "ReportThemeSummary",
+        "build_render_payload",
+        "deep_merge_config",
+        "normalize_pdf_filename",
+    }
+)
+
+
+def _load_morphdoc_attr(name: str) -> Any:
+    """按需从可选依赖 `tidaltolabs.morphdoc` 懒加载符号。"""
+    try:
+        mod = importlib.import_module("tidaltolabs.morphdoc")
+    except ImportError as exc:
+        raise CoreError(
+            "PDF_DEPENDENCY_MISSING",
+            "缺少 tidaltolabs-morphdoc 依赖，请执行 `pip install tidaltolabs-agent-plugins[pdf]`。",
+            status_code=500,
+        ) from exc
+    return getattr(mod, name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MORPHDOC_REEXPORTS:
+        return _load_morphdoc_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
 
 
 def _parse_optional_bool(raw: Any) -> bool | None:
@@ -50,94 +110,8 @@ def _parse_optional_bool(raw: Any) -> bool | None:
     return None
 
 
-def normalize_pdf_filename(source_file_name: str | None, fallback_title: str | None = None) -> str:
-    """将源 `.md` 文件名或标题清洗为安全的 `.pdf` 下载文件名。"""
-    raw = (source_file_name or fallback_title or "专项报告").strip()
-    if raw.lower().endswith(".md"):
-        raw = raw[:-3]
-    elif raw.lower().endswith(".pdf"):
-        raw = raw[:-4]
-    cleaned = "".join("_" if ch in '\\/:*?"<>|\r\n' else ch for ch in raw).strip()
-    return f"{cleaned or '专项报告'}.pdf"
-
-
-@dataclass(frozen=True)
-class PdfRenderRequest:
-    """同源分页 PDF / 预览 HTML 渲染请求参数（对齐 morphdoc HTTP 契约，D15 theme 允许为 None）。"""
-
-    markdown: str
-    title: str = "专项报告"
-    theme: str | None = None
-    page_size: str = "A4"
-    header_text: str = ""
-    footer_text: str = ""
-    paper_size: str | None = None
-    orientation: str | None = None
-    margins: Mapping[str, str] | None = None
-    include_cover: bool | None = None
-    scale: float | None = None
-    file_name: str | None = None
-    export_config: Mapping[str, Any] | None = None
-    echarts_auto_polish: bool | None = None
-    mermaid_auto_fallback: bool | None = None
-    extra_css: str | None = None
-
-
-@dataclass(frozen=True)
-class ReportThemeSummary:
-    """报告排版主题摘要元数据。"""
-
-    id: str
-    name: str
-    description: str = ""
-    compatible_profiles: tuple[str, ...] = ()
-    default_margins: Mapping[str, str] | None = None
-    default_cover: bool = False
-
-
-@dataclass(frozen=True)
-class RenderedPreviewHtml:
-    """同源分页预览 HTML 渲染产物。"""
-
-    html: str
-    page_count: int
-    body_page_count: int
-    theme_id: str
-    render_ms: int
-    blocked_requests: int
-    diagnostics: tuple[dict[str, Any], ...]
-
-
-@dataclass(frozen=True)
-class RenderedPdf:
-    """可搜索同源分页 PDF 二进制渲染产物。"""
-
-    pdf_bytes: bytes
-    file_name: str
-    page_count: int
-    body_page_count: int
-    theme_id: str
-    render_ms: int
-
-
-def _deep_merge_dicts(
-    base: Mapping[str, Any] | None,
-    override: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
-    if base is None and override is None:
-        return None
-    merged: dict[str, Any] = copy.deepcopy(dict(base)) if base is not None else {}
-    if override is not None:
-        for k, v in override.items():
-            if isinstance(v, Mapping) and isinstance(merged.get(k), Mapping):
-                merged[k] = _deep_merge_dicts(merged[k], v)
-            else:
-                merged[k] = copy.deepcopy(v)
-    return merged
-
-
 class PdfRenderClient:
-    """对接 TidaltoLabs morphdoc 渲染服务的异步客户端（支持主题锁定、深合并预设与环回清洗透传）。"""
+    """面向 Agent 编排的 MorphDoc 异步客户端薄桥接（将 `MorphdocError` 统一转为 `CoreError`）。"""
 
     def __init__(
         self,
@@ -154,35 +128,53 @@ class PdfRenderClient:
         default_echarts_auto_polish: bool | None = None,
         default_mermaid_auto_fallback: bool | None = None,
         strip_loopback_assets: bool = True,
+        loop_isolated_client: bool = False,
     ) -> None:
         try:
-            from tidaltolabs.morphdoc import MorphdocClient as _MorphdocClient
-        except ImportError as exc:
+            morphdoc_mod = importlib.import_module("tidaltolabs.morphdoc")
+            morphdoc_cls = morphdoc_mod.MorphdocClient
+        except (ImportError, AttributeError) as exc:
             raise CoreError(
                 "PDF_DEPENDENCY_MISSING",
                 "缺少 tidaltolabs-morphdoc 依赖，请执行 `pip install tidaltolabs-agent-plugins[pdf]`。",
                 status_code=500,
             ) from exc
+        self._morphdoc_error_cls: type[Exception] | None = getattr(morphdoc_mod, "MorphdocError", None)
         self._default_theme = str(default_theme or "").strip() or "formal-report"
         self._locked_theme = str(locked_theme).strip() if locked_theme and str(locked_theme).strip() else None
         self._default_margins: dict[str, str] | None = (
-            copy.deepcopy(dict(default_margins)) if default_margins is not None else None
+            {str(k): str(v) for k, v in default_margins.items()} if default_margins is not None else None
         )
-        self._default_export_config: dict[str, Any] | None = (
-            copy.deepcopy(dict(default_export_config)) if default_export_config is not None else None
-        )
-        self._default_echarts_auto_polish = default_echarts_auto_polish
-        self._default_mermaid_auto_fallback = default_mermaid_auto_fallback
-        self._strip_loopback_assets = bool(strip_loopback_assets)
-
-        self._morphdoc: MorphdocClient = _MorphdocClient(
+        self._morphdoc: MorphdocClient = morphdoc_cls(
             base_url,
             api_key=api_key,
             http_client=http_client,
             timeout_seconds=timeout_seconds,
             max_concurrency=max_concurrency,
-            strip_loopback_assets=self._strip_loopback_assets,
+            strip_loopback_assets=bool(strip_loopback_assets),
+            default_theme=self._default_theme,
+            locked_theme=self._locked_theme,
+            default_margins=self._default_margins,
+            default_export_config=default_export_config,
+            default_echarts_auto_polish=default_echarts_auto_polish,
+            default_mermaid_auto_fallback=default_mermaid_auto_fallback,
+            loop_isolated_client=bool(loop_isolated_client),
         )
+
+    def _prepare_request(self, request: PdfRenderRequest) -> PdfRenderRequest:
+        """若同时存在默认边距与请求边距，按向后兼容语义深合并保留未覆写边栏。"""
+        if self._default_margins is not None and request.margins is not None:
+            merge_fn = _load_morphdoc_attr("deep_merge_config")
+            merged_margins = {
+                str(k): str(v) for k, v in merge_fn(self._default_margins, request.margins).items()
+            }
+            return replace(request, margins=merged_margins)
+        return request
+
+    @property
+    def morphdoc(self) -> MorphdocClient:
+        """返回底层托管的 `MorphdocClient` 实例。"""
+        return self._morphdoc
 
     def build_render_payload(
         self,
@@ -191,63 +183,64 @@ class PdfRenderClient:
         omit_empty_theme: bool = False,
         default_ext: str = "pdf",
     ) -> dict[str, Any]:
-        """构建可直接提交至 morphdoc `/api/v1/render` 的规范 JSON 载荷（供宿主代理直接复用，替代私有方法调用）。"""
+        """构建可直接提交至 morphdoc `/api/v1/render` 的规范 JSON 载荷。"""
         return dict(
-            self._to_render_request(request).to_payload(
+            self._morphdoc.build_render_payload(
+                self._prepare_request(request),
                 omit_empty_theme=omit_empty_theme,
                 default_ext=default_ext,
             )
         )
 
     @staticmethod
-    def _to_core_error(exc: MorphdocError) -> CoreError:
-        code = exc.error_code.replace("MORPHDOC_", "PDF_")
-        return CoreError(code, exc.message, status_code=exc.status_code)
+    def _to_core_error(exc: Any) -> CoreError:
+        code = str(getattr(exc, "error_code", "MORPHDOC_ERROR")).replace("MORPHDOC_", "PDF_")
+        msg = str(getattr(exc, "message", str(exc)))
+        status_code = int(getattr(exc, "status_code", 502))
+        return CoreError(code, msg, status_code=status_code)
+
+    def _maybe_convert_error(self, exc: Exception) -> CoreError | None:
+        if self._morphdoc_error_cls is not None and isinstance(exc, self._morphdoc_error_cls):
+            return self._to_core_error(exc)
+        return None
 
     def resolve_effective_theme(self, request_theme: str | None = None) -> str:
         """按 `D15` 严格优先级解析最终排版主题：`locked_theme > request_theme > default_theme > formal-report`。"""
         req_theme = str(request_theme).strip() if request_theme is not None else ""
         return self._locked_theme or req_theme or self._default_theme or "formal-report"
 
-    def _to_render_request(self, request: PdfRenderRequest) -> RenderRequest:
-        from tidaltolabs.morphdoc import RenderRequest as _RenderRequest
-
-        eff_theme = self.resolve_effective_theme(request.theme)
-        eff_margins = _deep_merge_dicts(self._default_margins, request.margins)
-        eff_export_cfg = _deep_merge_dicts(self._default_export_config, request.export_config)
-        eff_echarts = (
-            request.echarts_auto_polish
-            if request.echarts_auto_polish is not None
-            else self._default_echarts_auto_polish
-        )
-        eff_mermaid = (
-            request.mermaid_auto_fallback
-            if request.mermaid_auto_fallback is not None
-            else self._default_mermaid_auto_fallback
-        )
-
-        return _RenderRequest(
-            markdown=request.markdown,
-            title=request.title,
-            theme=eff_theme,
-            page_size=request.page_size,
-            header_text=request.header_text,
-            footer_text=request.footer_text,
-            paper_size=request.paper_size,
-            orientation=request.orientation,
-            margins=eff_margins,
-            include_cover=request.include_cover,
-            scale=request.scale,
-            file_name=request.file_name,
-            export_config=eff_export_cfg,
-            echarts_auto_polish=eff_echarts,
-            mermaid_auto_fallback=eff_mermaid,
-            extra_css=request.extra_css,
-        )
-
     async def health_check(self) -> bool:
         """检查分页 PDF 渲染服务是否健康就绪（GET /health/ready）。"""
         return bool(await self._morphdoc.health_check())
+
+    async def get_capabilities(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        fallback_on_404: bool = False,
+    ) -> dict[str, Any]:
+        """透传查询 morphdoc 服务端版本与能力协商结果（将 `MorphdocError` 转为 `CoreError`）。"""
+        try:
+            raw = await self._morphdoc.get_capabilities(
+                timeout_seconds=timeout_seconds,
+                fallback_on_404=fallback_on_404,
+            )
+            return dict(raw)
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
+
+    async def supports_async_jobs(self, *, timeout_seconds: float = 5.0) -> bool:
+        """探测 morphdoc 服务端是否支持异步渲染作业端点。"""
+        try:
+            return bool(await self._morphdoc.supports_async_jobs(timeout_seconds=timeout_seconds))
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
 
     async def list_themes(
         self,
@@ -256,40 +249,13 @@ class PdfRenderClient:
         fallback_themes: Sequence[Mapping[str, Any]] | None = None,
         timeout_seconds: float = 5.0,
     ) -> list[ReportThemeSummary]:
-        """获取可用排版主题列表并返回强类型 `ReportThemeSummary`（支持白名单、边距归一化与静态兜底）。"""
-        themes: list[dict[str, Any]] = await self._morphdoc.list_themes(
+        """获取可用排版主题摘要列表（委托 `MorphdocClient.list_theme_summaries`）。"""
+        res = await self._morphdoc.list_theme_summaries(
             allowed_theme_ids=allowed_theme_ids,
             fallback_themes=fallback_themes,
             timeout_seconds=timeout_seconds,
         )
-        summaries: list[ReportThemeSummary] = []
-        for item in themes:
-            raw_profiles = item.get("compatibleProfiles")
-            if raw_profiles is None:
-                raw_profiles = item.get("compatible_profiles")
-            profiles = (
-                tuple(str(p) for p in raw_profiles)
-                if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, (str, bytes))
-                else ()
-            )
-            raw_margins = item.get("defaultMargins")
-            if raw_margins is None:
-                raw_margins = item.get("default_margins")
-            margins = dict(raw_margins) if isinstance(raw_margins, Mapping) else None
-            default_cover = bool(
-                item["defaultCover"] if "defaultCover" in item else item.get("default_cover", False)
-            )
-            summaries.append(
-                ReportThemeSummary(
-                    id=str(item.get("id") or ""),
-                    name=str(item.get("name") or item.get("id") or ""),
-                    description=str(item.get("description") or ""),
-                    compatible_profiles=profiles,
-                    default_margins=margins,
-                    default_cover=default_cover,
-                )
-            )
-        return summaries
+        return list(res)
 
     async def render_preview_html(
         self,
@@ -298,24 +264,17 @@ class PdfRenderClient:
         timeout_seconds: float | None = None,
     ) -> RenderedPreviewHtml:
         """调用 morphdoc-server 生成同源独立分页预览 HTML。"""
-        from tidaltolabs.morphdoc import MorphdocError as _MorphdocError
-
         try:
-            art = await self._morphdoc.render_preview_html(
-                self._to_render_request(request),
+            res = await self._morphdoc.render_preview_html(
+                self._prepare_request(request),
                 timeout_seconds=timeout_seconds,
             )
-        except _MorphdocError as exc:
-            raise self._to_core_error(exc) from exc
-        return RenderedPreviewHtml(
-            html=art.html,
-            page_count=art.page_count,
-            body_page_count=art.body_page_count,
-            theme_id=art.theme_id,
-            render_ms=art.render_ms,
-            blocked_requests=art.blocked_requests,
-            diagnostics=art.diagnostics,
-        )
+            return res
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
 
     async def render_pdf_artifact(
         self,
@@ -324,28 +283,22 @@ class PdfRenderClient:
         timeout_seconds: float | None = None,
     ) -> RenderedPdf:
         """调用 morphdoc-server 生成可搜索矢量 PDF 并强校验 `%PDF-` 魔数与响应头。"""
-        from tidaltolabs.morphdoc import MorphdocError as _MorphdocError
-
         try:
-            art = await self._morphdoc.render_pdf_artifact(
-                self._to_render_request(request),
+            res = await self._morphdoc.render_pdf_artifact(
+                self._prepare_request(request),
                 timeout_seconds=timeout_seconds,
             )
-        except _MorphdocError as exc:
-            raise self._to_core_error(exc) from exc
-        return RenderedPdf(
-            pdf_bytes=art.pdf_bytes,
-            file_name=art.file_name,
-            page_count=art.page_count,
-            body_page_count=art.body_page_count,
-            theme_id=art.theme_id,
-            render_ms=art.render_ms,
-        )
+            return res
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
 
     async def render_pdf(self, request: PdfRenderRequest, *, timeout_seconds: float | None = None) -> bytes:
         """将 Markdown 正文渲染为同源分页 PDF 二进制字节流。"""
         artifact = await self.render_pdf_artifact(request, timeout_seconds=timeout_seconds)
-        return artifact.pdf_bytes
+        return bytes(artifact.pdf_bytes)
 
     async def __aenter__(self) -> PdfRenderClient:
         await self._morphdoc.__aenter__()
@@ -415,7 +368,8 @@ class PdfExportExecutor:
         )
         extra_css = payload.get("extraCss") if "extraCss" in payload else payload.get("extra_css")
         await progress("rendering_pdf", 60, "正在通过同源分页引擎排版生成 PDF")
-        request = PdfRenderRequest(
+        req_cls = _load_morphdoc_attr("PdfRenderRequest")
+        request = req_cls(
             markdown=markdown,
             title=title,
             theme=req_theme,
@@ -450,8 +404,9 @@ class PdfExportExecutor:
             pdf_bytes = await self._client.render_pdf(request)
         if await ctx.is_cancelled():
             raise asyncio.CancelledError("PDF 导出任务已取消")
+        norm_filename_fn = _load_morphdoc_attr("normalize_pdf_filename")
         return ArtifactResult(
-            filename=normalize_pdf_filename(resolved_file_name, fallback_title=title),
+            filename=str(norm_filename_fn(resolved_file_name, fallback_title=title)),
             mime_type="application/pdf",
             content=pdf_bytes,
             summary_payload={"title": title, "theme": resolved_theme, "sizeBytes": len(pdf_bytes)},
@@ -554,3 +509,20 @@ class PdfCapability:
             )
 
         app.register_tool(delegate_pdf_export)
+
+
+__all__ = [
+    "DEFAULT_MARGINS",
+    "MorphdocClient",
+    "MorphdocError",
+    "PdfCapability",
+    "PdfExportExecutor",
+    "PdfRenderClient",
+    "PdfRenderRequest",
+    "RenderedPdf",
+    "RenderedPreviewHtml",
+    "ReportThemeSummary",
+    "build_render_payload",
+    "deep_merge_config",
+    "normalize_pdf_filename",
+]

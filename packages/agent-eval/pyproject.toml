@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-eval"
-version = "1.0.0b9"
+version = "1.0.0b10"
 description = "Golden evaluation runner, rule engine, LLM judge, baseline diffing and AST coverage gate for TidaltoLabs Agent."
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,9 +27,9 @@ classifiers = [
 dependencies = [
   "httpx>=0.27",
   "pyyaml>=6.0",
-  "tidaltolabs-agent-protocol>=1.0.0b9",
-  "tidaltolabs-agent-llm>=1.0.0b9",
-  "tidaltolabs-agent-core>=1.0.0b9",
+  "tidaltolabs-agent-protocol>=1.0.0b10",
+  "tidaltolabs-agent-llm>=1.0.0b10",
+  "tidaltolabs-agent-core>=1.0.0b10",
 ]
 
 [project.optional-dependencies]

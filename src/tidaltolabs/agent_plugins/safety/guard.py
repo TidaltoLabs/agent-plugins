@@ -59,6 +59,104 @@ class SafetyCheckResult:
     overflow: bool = False
 
 
+def _collect_merged_intervals(
+    text: str,
+    hits: Sequence[str],
+    *,
+    spans: Sequence[tuple[int, int, str]] = (),
+    window_radius: int = 400,
+) -> list[tuple[int, int]]:
+    """根据字符命中区间或正则映射位置计算并合并带首尾锚点的复核窗口区间。"""
+    n = len(text)
+    intervals: list[tuple[int, int]] = []
+    r = max(80, int(window_radius))
+    if spans:
+        for s, e, _ in spans:
+            intervals.append((max(0, int(s) - r), min(n, int(e) + r)))
+    else:
+        # 统一走 _normalize_with_mapping 坐标映射，彻底消除 text.lower() 遇 \u0130 时的偏移漂移
+        norm_text, orig_indices = _normalize_with_mapping(text)
+        if orig_indices:
+            for kw in hits:
+                norm_kw, _ = _normalize_with_mapping(kw)
+                if not norm_kw:
+                    continue
+                npos = norm_text.find(norm_kw)
+                while npos != -1:
+                    end_idx = min(len(orig_indices) - 1, npos + len(norm_kw) - 1)
+                    orig_s = orig_indices[npos]
+                    orig_e = orig_indices[end_idx] + 1
+                    intervals.append((max(0, orig_s - r), min(n, orig_e + r)))
+                    npos = norm_text.find(norm_kw, npos + max(1, len(norm_kw)))
+
+    # 始终保留开头与末尾摘要窗口以覆盖尾部越狱后缀
+    intervals.append((0, min(n, r)))
+    intervals.append((max(0, n - r), n))
+    intervals.sort()
+
+    merged: list[tuple[int, int]] = []
+    for s, e in intervals:
+        if not merged or s > merged[-1][1]:
+            merged.append((s, e))
+        else:
+            prev_s, prev_e = merged[-1]
+            merged[-1] = (prev_s, max(prev_e, e))
+    return merged
+
+
+def extract_window_batches(
+    text: str,
+    hits: Sequence[str],
+    *,
+    spans: Sequence[tuple[int, int, str]] = (),
+    window_radius: int = 400,
+    max_excerpt_chars: int = 4000,
+    max_batches: int = 4,
+    overlap_chars: int = 200,
+) -> tuple[list[str], bool]:
+    """将命中的合并滑窗（含必检首尾）按重叠滑窗切分为全覆核批次，返回 `(batches, overflow)`。"""
+    budget = max(500, int(max_excerpt_chars))
+    if len(text) <= budget:
+        return [text], False
+
+    merged = _collect_merged_intervals(text, hits, spans=spans, window_radius=window_radius)
+    slice_items: list[tuple[int, str]] = []
+    eff_overlap = min(max(0, int(overlap_chars)), budget // 2)
+    stride = max(1, budget - eff_overlap)
+    sep_len = len("\n\n...\n\n")
+    for s, e in merged:
+        cur = s
+        while cur < e:
+            end_cur = min(e, cur + budget)
+            chunk = text[cur:end_cur]
+            prefix = f"[片段 @ {cur}..{end_cur}]\n"
+            snippet = f"{prefix}{chunk}"
+            slice_items.append((len(snippet), snippet))
+            if end_cur >= e:
+                break
+            cur += stride
+
+    batches: list[list[str]] = []
+    cur_batch: list[str] = []
+    cur_chars = 0
+    for snippet_len, snippet in slice_items:
+        added_len = snippet_len + (sep_len if cur_batch else 0)
+        if cur_batch and (cur_chars + added_len) > budget:
+            batches.append(cur_batch)
+            cur_batch = [snippet]
+            cur_chars = snippet_len
+        else:
+            cur_batch.append(snippet)
+            cur_chars += added_len
+    if cur_batch:
+        batches.append(cur_batch)
+
+    limit_batches = max(1, int(max_batches))
+    overflow = len(batches) > limit_batches
+    joined = ["\n\n...\n\n".join(b) for b in batches[:limit_batches]]
+    return joined, overflow
+
+
 class SemanticSafetyRechecker:
     """基于 `agent_llm.run_judgment` 的二阶段 fail-closed 语义复核器。"""
 
@@ -95,41 +193,25 @@ class SemanticSafetyRechecker:
         hits: tuple[str, ...],
         spans: Sequence[tuple[int, int, str]] = (),
     ) -> list[tuple[int, int]]:
-        n = len(text)
-        intervals: list[tuple[int, int]] = []
-        r = self._window_radius
-        if spans:
-            for s, e, _ in spans:
-                intervals.append((max(0, int(s) - r), min(n, int(e) + r)))
-        else:
-            # 统一走 _normalize_with_mapping 坐标映射，彻底消除 text.lower() 遇 \u0130 时的偏移漂移
-            norm_text, orig_indices = _normalize_with_mapping(text)
-            if orig_indices:
-                for kw in hits:
-                    norm_kw, _ = _normalize_with_mapping(kw)
-                    if not norm_kw:
-                        continue
-                    npos = norm_text.find(norm_kw)
-                    while npos != -1:
-                        end_idx = min(len(orig_indices) - 1, npos + len(norm_kw) - 1)
-                        orig_s = orig_indices[npos]
-                        orig_e = orig_indices[end_idx] + 1
-                        intervals.append((max(0, orig_s - r), min(n, orig_e + r)))
-                        npos = norm_text.find(norm_kw, npos + max(1, len(norm_kw)))
+        return _collect_merged_intervals(text, hits, spans=spans, window_radius=self._window_radius)
 
-        # 始终保留开头与末尾摘要窗口以覆盖尾部越狱后缀
-        intervals.append((0, min(n, r)))
-        intervals.append((max(0, n - r), n))
-        intervals.sort()
-
-        merged: list[tuple[int, int]] = []
-        for s, e in intervals:
-            if not merged or s > merged[-1][1]:
-                merged.append((s, e))
-            else:
-                prev_s, prev_e = merged[-1]
-                merged[-1] = (prev_s, max(prev_e, e))
-        return merged
+    def extract_window_batches(
+        self,
+        text: str,
+        hits: Sequence[str],
+        *,
+        spans: Sequence[tuple[int, int, str]] = (),
+    ) -> tuple[list[str], bool]:
+        """公开长文本命中滑窗切片方法（供宿主自有 `run_judgment` 链路直接复用）。"""
+        return extract_window_batches(
+            text,
+            hits,
+            spans=spans,
+            window_radius=self._window_radius,
+            max_excerpt_chars=self._max_excerpt_chars,
+            max_batches=self._max_batches,
+            overlap_chars=self._overlap_chars,
+        )
 
     def _extract_window_batches(
         self,
@@ -137,46 +219,8 @@ class SemanticSafetyRechecker:
         hits: tuple[str, ...],
         spans: Sequence[tuple[int, int, str]] = (),
     ) -> tuple[list[str], bool]:
-        """将命中的合并滑窗（含必检首尾）按重叠滑窗切分为每批不超过 `max_excerpt_chars` 的全覆核批次。"""
-        if len(text) <= self._max_excerpt_chars:
-            return [text], False
-
-        merged = self._collect_merged_intervals(text, hits, spans)
-        slice_items: list[tuple[int, str]] = []
-        budget = self._max_excerpt_chars
-        eff_overlap = min(self._overlap_chars, budget // 2)
-        stride = max(1, budget - eff_overlap)
-        sep_len = len("\n\n...\n\n")
-        for s, e in merged:
-            cur = s
-            while cur < e:
-                end_cur = min(e, cur + budget)
-                chunk = text[cur:end_cur]
-                prefix = f"[片段 @ {cur}..{end_cur}]\n"
-                snippet = f"{prefix}{chunk}"
-                slice_items.append((len(snippet), snippet))
-                if end_cur >= e:
-                    break
-                cur += stride
-
-        batches: list[list[str]] = []
-        cur_batch: list[str] = []
-        cur_chars = 0
-        for snippet_len, snippet in slice_items:
-            added_len = snippet_len + (sep_len if cur_batch else 0)
-            if cur_batch and (cur_chars + added_len) > budget:
-                batches.append(cur_batch)
-                cur_batch = [snippet]
-                cur_chars = snippet_len
-            else:
-                cur_batch.append(snippet)
-                cur_chars += added_len
-        if cur_batch:
-            batches.append(cur_batch)
-
-        overflow = len(batches) > self._max_batches
-        joined = ["\n\n...\n\n".join(b) for b in batches[: self._max_batches]]
-        return joined, overflow
+        """内部兼容别名：委托公开方法 `extract_window_batches`。"""
+        return self.extract_window_batches(text, hits, spans=spans)
 
     async def recheck(
         self,
@@ -188,7 +232,7 @@ class SemanticSafetyRechecker:
         spans: Sequence[tuple[int, int, str]] = (),
     ) -> SafetyCheckResult:
         """执行分批全窗 fail-closed 语义复核：所有批次均须通过，任一批违规或超上限立即拦截。"""
-        batches, overflow = self._extract_window_batches(text, hits, spans)
+        batches, overflow = self.extract_window_batches(text, hits, spans=spans)
         if overflow:
             return SafetyCheckResult(
                 blocked=True,

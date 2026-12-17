@@ -79,6 +79,7 @@ class ThrottledCardStreamSink:
         min_patch_interval_seconds: float = 0.6,
         max_visible_steps: int = 6,
         max_preview_chars: int = _DEFAULT_PREVIEW_BUFFER_MAX_CHARS,
+        include_content_preview: bool = True,
         step_visibility_resolver: StepVisibilityResolver | None = None,
         step_title_resolver: StepTitleResolver | None = None,
         clock: Callable[[], float] | None = None,
@@ -90,6 +91,7 @@ class ThrottledCardStreamSink:
         self._min_patch_interval = max(0.0, float(min_patch_interval_seconds))
         self._max_visible_steps = max(1, int(max_visible_steps))
         self._max_preview_chars = max(1, int(max_preview_chars))
+        self._include_content_preview = bool(include_content_preview)
         self._step_visibility_resolver = step_visibility_resolver
         self._step_title_resolver = step_title_resolver
         self._clock = clock or time.monotonic
@@ -123,7 +125,43 @@ class ThrottledCardStreamSink:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.shield(task)
 
-    def _snapshot_state(self) -> ProcessCardState:
+    @property
+    def steps(self) -> tuple[ProcessStepView, ...]:
+        """返回当前已记录步骤视图的只读拷贝元组。"""
+        return tuple(
+            ProcessStepView(
+                step_id=s.step_id,
+                tool_name=s.tool_name,
+                title=s.title,
+                status=s.status,
+                count=s.count,
+                summary=s.summary,
+            )
+            for s in self._steps
+        )
+
+    @property
+    def paused_for_hitl(self) -> bool:
+        """返回当前过程卡片是否处于等待人工审批状态。"""
+        return self._paused_for_hitl
+
+    @property
+    def failed(self) -> bool:
+        """返回卡片建卡链路是否已触发 Fail-Open 熔断失败标志。"""
+        return self._failed
+
+    @property
+    def closed(self) -> bool:
+        """返回状态机是否已收口关闭。"""
+        return self._closed
+
+    @property
+    def error_text(self) -> str | None:
+        """返回当前记录的异常提示文案；未异常时返回 `None`。"""
+        return self._error_text
+
+    def snapshot(self) -> ProcessCardState:
+        """构建当前过程卡片的不可变状态快照。"""
         visible = tuple(
             ProcessStepView(
                 step_id=s.step_id,
@@ -164,7 +202,7 @@ class ThrottledCardStreamSink:
         else:
             status_line = "正在理解你的请求…"
             phase = "completed" if self._closed else "running"
-        preview = "".join(self._preview_parts).strip() or None
+        preview = ("".join(self._preview_parts).strip() or None) if self._include_content_preview else None
         return ProcessCardState(
             phase=phase,
             steps=visible,
@@ -172,13 +210,16 @@ class ThrottledCardStreamSink:
             preview_text=preview,
         )
 
+    def _snapshot_state(self) -> ProcessCardState:
+        return self.snapshot()
+
     async def _ensure_card_created(self) -> bool:
         """加锁惰性建卡；返回本次调用是否真实发出新卡片。"""
         async with self._lock:
             if self._closed or self._failed or self.card_message_id is not None:
                 return False
             try:
-                card = self._renderer.render(self._snapshot_state())
+                card = self._renderer.render(self.snapshot())
                 msg_id = await self._send_card_fn(card)
             except Exception:
                 logger.warning("[im_sink] 过程卡片渲染/创建失败（Fail-Open 熔断过程展示）", exc_info=True)
@@ -202,7 +243,7 @@ class ThrottledCardStreamSink:
             if not force and (now - self._last_patch_at) < self._min_patch_interval:
                 return False
             try:
-                card = self._renderer.render(self._snapshot_state())
+                card = self._renderer.render(self.snapshot())
                 ok = await self._patch_card_fn(self.card_message_id, card)
             except Exception:
                 logger.warning(
@@ -333,6 +374,8 @@ class ThrottledCardStreamSink:
             return
 
         if isinstance(payload, ContentDeltaPayload):
+            if not self._include_content_preview:
+                return
             delta = payload.delta
             if delta and self._preview_len < self._max_preview_chars:
                 remain = self._max_preview_chars - self._preview_len
@@ -344,6 +387,8 @@ class ThrottledCardStreamSink:
             return
 
         if ev == "content_reset":
+            if not self._include_content_preview:
+                return
             self._preview_parts.clear()
             self._preview_len = 0
             if self.card_message_id is not None:

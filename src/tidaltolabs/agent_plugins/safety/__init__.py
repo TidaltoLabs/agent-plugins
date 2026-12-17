@@ -5,6 +5,7 @@ from tidaltolabs.agent_plugins.safety.guard import (
     SafetyCheckResult,
     SemanticSafetyRechecker,
     TwoStageSafetyGuardHook,
+    extract_window_batches,
 )
 from tidaltolabs.agent_plugins.safety.matcher import AhoCorasickMatcher, normalize_for_safety
 
@@ -14,5 +15,6 @@ __all__ = [
     "SafetyCheckResult",
     "SemanticSafetyRechecker",
     "TwoStageSafetyGuardHook",
+    "extract_window_batches",
     "normalize_for_safety",
 ]

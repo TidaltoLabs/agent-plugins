@@ -11,6 +11,21 @@ from datetime import date, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 from tidaltolabs.agent_core import CoreError
+from tidaltolabs.safe_sql import (
+    ExportLimitResult as ExportLimitResult,
+)
+from tidaltolabs.safe_sql import (
+    TopLevelLimitScan as TopLevelLimitScan,
+)
+from tidaltolabs.safe_sql import (
+    scan_top_level_order_and_limit as scan_top_level_order_and_limit,
+)
+from tidaltolabs.safe_sql import (
+    strip_or_preserve_export_limit as strip_or_preserve_export_limit,
+)
+from tidaltolabs.safe_sql import (
+    strip_trailing_sql_comments as strip_trailing_sql_comments,
+)
 
 # 严格 15 关键字白名单/禁止集合：凡外层 PlainSelect 出现下列关键词均判定不宜自动包层分页/分块
 PLAIN_SELECT_FORBIDDEN_KEYWORDS: frozenset[str] = frozenset(
@@ -407,8 +422,10 @@ def prepare_export_sql(
     strip_sample_limit: bool = False,
     sample_limit_threshold: int = 1000,
     preserve_dynamic_column: PreserveDynamicColumnFn | None = None,
+    user_goal: str = "",
+    preserve_top_n: bool = False,
 ) -> PreparedExportSql:
-    """准备全量导出 SQL：可选安全剥离探查型小 LIMIT、收紧超限 LIMIT 并执行宿主动态隐藏列保护。"""
+    """准备全量导出 SQL：可选剥离探查型小 LIMIT、识别并保留用户 Top-N 意图、收紧上限并保护隐藏列。"""
     cleaned = _strip_trailing_semicolons(sql)
     eff_sql = cleaned
     if preserve_dynamic_column is not None and eff_sql:
@@ -416,15 +433,65 @@ def prepare_export_sql(
 
     ctx = analyze_plain_select(eff_sql)
     hard_limit = max(1, int(max_rows))
-    if not ctx.is_plain_select:
-        return PreparedExportSql(
-            sql=eff_sql,
-            raw_sql=sql,
-            plain_context=ctx,
-            effective_limit=None,
-            truncated_to_limit=False,
-            limit_stripped=False,
-        )
+
+    # 启用 Top-N 保护或非 PlainSelect（CTE / GROUP BY / UNION 等）走 safe-sql 通用外层 LIMIT 解析
+    if preserve_top_n or not ctx.is_plain_select:
+        scan = scan_top_level_order_and_limit(eff_sql)
+        if preserve_top_n:
+            lim_res = strip_or_preserve_export_limit(eff_sql, user_goal=user_goal)
+            if (
+                lim_res.limit_mode == "preserved_top_n"
+                and lim_res.top_n_limit is not None
+                and lim_res.top_n_limit <= hard_limit
+            ):
+                preserved_sql = _strip_trailing_semicolons(lim_res.sql)
+                return PreparedExportSql(
+                    sql=preserved_sql,
+                    raw_sql=sql,
+                    plain_context=ctx,
+                    effective_limit=lim_res.top_n_limit,
+                    truncated_to_limit=False,
+                    limit_stripped=False,
+                )
+
+        if not ctx.is_plain_select:
+            if (
+                strip_sample_limit
+                and scan.limit_start is not None
+                and scan.offset in (None, 0)
+                and scan.limit_count is not None
+                and scan.limit_count <= sample_limit_threshold
+            ):
+                lim_res = strip_or_preserve_export_limit(eff_sql, user_goal="")
+                base_sql = strip_trailing_sql_comments(_strip_trailing_semicolons(lim_res.sql)).rstrip()
+                return PreparedExportSql(
+                    sql=f"{base_sql} LIMIT {hard_limit}",
+                    raw_sql=sql,
+                    plain_context=ctx,
+                    effective_limit=hard_limit,
+                    truncated_to_limit=False,
+                    limit_stripped=True,
+                )
+            if scan.limit_start is not None and scan.limit_count is not None and scan.limit_count > hard_limit:
+                lim_res = strip_or_preserve_export_limit(eff_sql, user_goal="")
+                base_sql = strip_trailing_sql_comments(_strip_trailing_semicolons(lim_res.sql)).rstrip()
+                offset_clause = f" OFFSET {scan.offset}" if scan.offset else ""
+                return PreparedExportSql(
+                    sql=f"{base_sql} LIMIT {hard_limit}{offset_clause}",
+                    raw_sql=sql,
+                    plain_context=ctx,
+                    effective_limit=hard_limit,
+                    truncated_to_limit=True,
+                    limit_stripped=False,
+                )
+            return PreparedExportSql(
+                sql=eff_sql,
+                raw_sql=sql,
+                plain_context=ctx,
+                effective_limit=scan.limit_count if scan.limit_start is not None else None,
+                truncated_to_limit=False,
+                limit_stripped=False,
+            )
 
     final_sql = eff_sql
     eff_limit = ctx.outer_limit
@@ -1378,12 +1445,17 @@ __all__ = [
     "DateRangeChunkStrategy",
     "ExportChunkSpec",
     "ExportChunkStrategy",
+    "ExportLimitResult",
     "KeyPrefixBucketChunkStrategy",
     "PlainSelectContext",
     "PreparedExportSql",
     "PreserveDynamicColumnFn",
     "SimpleProbeFn",
+    "TopLevelLimitScan",
     "analyze_plain_select",
     "prepare_export_sql",
+    "scan_top_level_order_and_limit",
     "stream_chunked_export_rows",
+    "strip_or_preserve_export_limit",
+    "strip_trailing_sql_comments",
 ]

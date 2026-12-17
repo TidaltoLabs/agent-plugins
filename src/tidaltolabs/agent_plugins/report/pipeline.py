@@ -9,7 +9,10 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient
 
 from tidaltolabs.agent_core import (
     AfterToolOutcome,
@@ -48,7 +51,6 @@ from tidaltolabs.agent_plugins.hitl_confirm import (
     MultiRoundHitlConfirmHook,
     ReviseHandlerFn,
 )
-from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient, PdfRenderRequest
 from tidaltolabs.agent_plugins.report.postprocess import (
     audit_and_filter_echarts_fences,
     post_process_report_markdown,
@@ -548,6 +550,8 @@ class DeepReportExecutor:
 
         safe_name = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", title).replace("..", "_").strip(" ._") or "report"
         if effective_format == "pdf" and self._pdf_client is not None:
+            from tidaltolabs.agent_plugins.pdf.client import PdfRenderRequest
+
             render_timeout = self._stage_timeouts.get("render")
             render_coro = self._pdf_client.render_pdf(
                 PdfRenderRequest(markdown=cleaned_md, title=title, theme=req_theme)

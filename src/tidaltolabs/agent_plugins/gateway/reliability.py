@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar
 
@@ -34,6 +34,24 @@ class InFlightRegistry:
         self._stale_after = max(0.0, float(stale_after_seconds))
         self._clock = clock or time.monotonic
         self._entries: dict[str, float] = {}
+
+    @property
+    def stale_after_seconds(self) -> float:
+        """返回当前配置的在途条目标记陈旧过期秒数。"""
+        return self._stale_after
+
+    def configure(self, *, stale_after_seconds: float | None = None) -> None:
+        """运行期动态调整 `InFlightRegistry` 配置参数。"""
+        if stale_after_seconds is not None:
+            self._stale_after = max(0.0, float(stale_after_seconds))
+
+    def clear(self) -> None:
+        """清空全部在途条目标记。"""
+        self._entries.clear()
+
+    def snapshot(self) -> dict[str, float]:
+        """返回当前在途条目登记时间戳的只读浅拷贝快照。"""
+        return dict(self._entries)
 
     def mark(self, *entry_ids: str) -> None:
         """登记一个或多个条目的处理开始时间戳。"""
@@ -74,11 +92,27 @@ class MonotonicWatermarkStore(Generic[WatermarkT]):
 
     def __init__(self, *, max_entries: int = 2000) -> None:
         self._max_entries = max(1, int(max_entries))
-        self._watermarks: dict[str, WatermarkT] = {}
+        self._watermarks: dict[Hashable, WatermarkT] = {}
+
+    @property
+    def max_entries(self) -> int:
+        """返回当前有界 LRU 水位线存储的最大保留条目数。"""
+        return self._max_entries
+
+    def configure(self, *, max_entries: int | None = None) -> None:
+        """运行期动态调整容量上限；若缩容则会即时淘汰最早的条目。"""
+        if max_entries is not None:
+            self._max_entries = max(1, int(max_entries))
+            while len(self._watermarks) > self._max_entries:
+                self._watermarks.pop(next(iter(self._watermarks)))
+
+    def snapshot(self) -> dict[Hashable, WatermarkT]:
+        """返回当前全部会话键与水位线的只读浅拷贝快照。"""
+        return dict(self._watermarks)
 
     def record(
         self,
-        key: str,
+        key: Hashable,
         watermark: WatermarkT | None,
         *,
         reset_if_unknown: bool = False,
@@ -96,11 +130,11 @@ class MonotonicWatermarkStore(Generic[WatermarkT]):
         while len(self._watermarks) > self._max_entries:
             self._watermarks.pop(next(iter(self._watermarks)))
 
-    def get(self, key: str) -> WatermarkT | None:
+    def get(self, key: Hashable) -> WatermarkT | None:
         """查询会话最近一次有效水位线。"""
         return self._watermarks.get(key)
 
-    def clear(self, key: str | None = None) -> None:
+    def clear(self, key: Hashable | None = None) -> None:
         """清除指定会话或全部会话水位线。"""
         if key is None:
             self._watermarks.clear()

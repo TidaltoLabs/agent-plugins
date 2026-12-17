@@ -205,6 +205,8 @@ def build_feishu_process_card(
     header_title: str = "正在处理",
     header_template: str = "blue",
     preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS,
+    show_step_summary: bool = True,
+    show_preview_text: bool = True,
 ) -> dict[str, Any]:
     """构造支持原地 PATCH 的飞书 Schema 2.0 过程状态卡片。"""
     elements: list[dict[str, Any]] = [
@@ -221,12 +223,13 @@ def build_feishu_process_card(
             count = int(s.get("count") or 1)
             if count > 1:
                 line += f" ×{count}"
-            summary = " ".join(str(s.get("summary") or "").splitlines()).strip()
-            if summary:
-                line += f" — {escape_feishu_markdown(summary[:60])}"
+            if show_step_summary:
+                summary = " ".join(str(s.get("summary") or "").splitlines()).strip()
+                if summary:
+                    line += f" — {escape_feishu_markdown(summary[:60])}"
             lines.append(line)
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
-    preview = (preview_text or "").strip()
+    preview = (preview_text or "").strip() if show_preview_text else ""
     if preview:
         if len(preview) > preview_max_chars:
             preview = preview[:preview_max_chars] + "\n…"
@@ -248,8 +251,16 @@ def build_feishu_process_card(
 class FeishuProcessCardRenderer:
     """`ProcessCardRenderer` 的飞书 Schema 2.0 默认实现。"""
 
-    def __init__(self, *, preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS) -> None:
+    def __init__(
+        self,
+        *,
+        preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS,
+        show_step_summary: bool = True,
+        show_preview_text: bool = True,
+    ) -> None:
         self._preview_max_chars = max(100, int(preview_max_chars))
+        self._show_step_summary = bool(show_step_summary)
+        self._show_preview_text = bool(show_preview_text)
 
     def render(self, state: ProcessCardState) -> dict[str, Any]:
         """将通用过程状态快照渲染为飞书 Schema 2.0 卡片。"""
@@ -260,6 +271,8 @@ class FeishuProcessCardRenderer:
             header_title=state.header_title,
             header_template=state.header_template,
             preview_max_chars=self._preview_max_chars,
+            show_step_summary=self._show_step_summary,
+            show_preview_text=self._show_preview_text,
         )
 
 

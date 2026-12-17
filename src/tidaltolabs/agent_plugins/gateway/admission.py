@@ -197,12 +197,14 @@ class DailyTurnQuotaGuard:
         timezone_name: str = "Asia/Shanghai",
         key_prefix: str = "agent",
         ttl_seconds: int = _DEFAULT_COUNTER_TTL_SECONDS,
+        preserve_first_over_on_replay: bool = False,
     ) -> None:
         self._store = store
         self._daily_limit = int(daily_limit)
         self._tz = ZoneInfo(timezone_name)
         self._key_prefix = key_prefix.strip(":") or "agent"
         self._ttl_seconds = max(60, int(ttl_seconds))
+        self._preserve_first_over_on_replay = bool(preserve_first_over_on_replay)
 
     def counter_key(self, user_id: str, now: datetime | None = None) -> str:
         """生成自然日计数键（含 Redis Cluster `{user_id}` hash tag）。"""
@@ -237,7 +239,7 @@ class DailyTurnQuotaGuard:
                     over=count > limit,
                     count=count,
                     limit=limit,
-                    first_over=bool(is_new and count == limit + 1),
+                    first_over=bool((is_new or self._preserve_first_over_on_replay) and count == limit + 1),
                 )
             count = await self._store.incr_with_ttl(c_key, ttl_seconds=self._ttl_seconds)
         except Exception:
