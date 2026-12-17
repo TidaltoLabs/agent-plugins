@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.9] - 2026-12-17
+
+> PyPI PEP 440 版本号：`1.0.0b9`（全仓锁步统一版本）。
+
+### 架构拆分与依赖解耦
+- **单仓双包拆分**：将原评测模块拆分为独立发行包 `tidaltolabs-agent-eval`（零 `agent-runtime` 硬依赖，`tidaltolabs.agent_eval` 命名空间）；原 `tidaltolabs.agent_plugins.eval` 保留薄懒转发垫片，并将 `[eval]` extra 委托至 `tidaltolabs-agent-eval>=1.0.0b9`。
+- **移除顶层 `agent-runtime` 硬依赖**：将 `tidaltolabs-agent-runtime` 移至 `[scheduler]` / `[report]` / `[excel]` / `[all]` / `[dev]` 可选 extras，根包 `__init__.py` 改用 PEP 562 `__getattr__` 懒加载，保障只安装核心安全/IM/网关模块时零额外重依赖。
+- **HITL 草案存储收敛**：`hitl_confirm` 中的 `HitlDraft`、`HitlDraftStore`、`InMemoryHitlDraftStore`、`RedisHitlDraftStore` 统一委托至 `tidaltolabs.agent_runtime.hitl_store` 并保留向后兼容重导出。
+
 ## [1.0.0-beta.8] - 2026-12-15
 
 > PyPI PEP 440 版本号：`1.0.0b8`（全 8 仓锁步统一版本）。

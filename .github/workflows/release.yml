@@ -19,30 +19,57 @@ permissions:
 
 jobs:
   verify-and-build:
-    name: Verify & Build Dist
+    name: Verify & Build 2 Packages
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.12'
-      - name: Check release version and extract notes
+      - name: Check release version lockstep and extract notes
         if: startsWith(github.ref, 'refs/tags/v')
         run: python .github/scripts/release_check.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/release-notes.md"
-      - run: uv run --extra dev ruff check .
-      - run: uv run --extra dev mypy src tests
-      - run: uv run --extra dev pytest --cov=tidaltolabs.agent_plugins --cov-fail-under=85 -q
-      - run: uv build
-      - run: uv run --with twine twine check dist/*
-      - name: Smoke test wheel
+      - name: Sync workspace
+        run: uv sync --all-packages --all-extras
+      - name: Verify tidaltolabs-agent-plugins
         run: |
-          WHEEL_PATH=$(ls dist/*.whl | head -n 1)
-          uv run --isolated --no-project --refresh --with "$WHEEL_PATH" python -c "import tidaltolabs.agent_plugins as pkg; print(pkg.ReportCapability, pkg.__version__)"
+          uv run --extra dev ruff check src tests
+          uv run --extra dev mypy src tests
+          uv run --extra dev pytest --cov=tidaltolabs.agent_plugins --cov-fail-under=85 -q
+      - name: Verify tidaltolabs-agent-eval
+        working-directory: packages/agent-eval
+        run: |
+          uv run --extra dev ruff check .
+          uv run --extra dev mypy src tests
+          uv run --extra dev pytest --cov=tidaltolabs.agent_eval --cov-fail-under=85 -q
+      - name: Build 2 packages
+        run: |
+          uv build --out-dir dist/plugins
+          uv build --package tidaltolabs-agent-eval --out-dir dist/eval
+          mkdir -p dist/all
+          cp dist/plugins/* dist/eval/* dist/all/
+      - run: uv run --with twine twine check dist/all/*
+      - name: Minimal isolation smoke
+        run: |
+          PLG_WHL=$(ls dist/plugins/*.whl | head -n 1)
+          EVL_WHL=$(ls dist/eval/*.whl | head -n 1)
+          uv run --isolated --no-project --refresh --with "$PLG_WHL" python -c "import sys, tidaltolabs.agent_plugins as p; from tidaltolabs.agent_plugins.im import FeishuProcessCardRenderer; assert 'tidaltolabs.agent_runtime' not in sys.modules; print('plugins-min ok:', p.__version__)"
+          uv run --isolated --no-project --refresh --with "$EVL_WHL" python -c "import sys, tidaltolabs.agent_eval as e; assert 'tidaltolabs.agent_runtime' not in sys.modules; print('eval-min ok:', e.GoldenEvalRunner)"
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
-          path: dist/
+          name: dist-plugins
+          path: dist/plugins/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-eval
+          path: dist/eval/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-all
+          path: dist/all/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
@@ -51,9 +78,29 @@ jobs:
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
 
-  publish-pypi:
-    name: Publish to PyPI (OIDC)
+  publish-pypi-eval:
+    name: Publish agent-eval to PyPI (OIDC)
     needs: verify-and-build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tidaltolabs-agent-eval
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-eval
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true
+          skip-existing: true
+
+  publish-pypi-plugins:
+    name: Publish agent-plugins to PyPI (OIDC)
+    needs: [verify-and-build, publish-pypi-eval]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
     runs-on: ubuntu-latest
     environment:
@@ -64,37 +111,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          name: dist-plugins
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: true
           skip-existing: true
-
-  publish-testpypi:
-    name: Publish to TestPyPI (OIDC)
-    needs: verify-and-build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
-    runs-on: ubuntu-latest
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/tidaltolabs-agent-plugins
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          attestations: true
-          skip-existing: true
-          repository-url: https://test.pypi.org/legacy/
 
   github-release:
     name: Create GitHub Release
-    needs: [verify-and-build, publish-pypi]
+    needs: [verify-and-build, publish-pypi-eval, publish-pypi-plugins]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -102,7 +128,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          name: dist-all
           path: dist/
       - uses: actions/download-artifact@v4
         with:

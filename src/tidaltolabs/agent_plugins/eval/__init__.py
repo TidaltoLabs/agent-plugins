@@ -1,155 +1,37 @@
-"""黄金评测积木导出入口（批量运行器、规则判定引擎、LLM 评审员、基线对比与覆盖率门禁）。"""
+"""黄金评测积木兼容转发垫片（实际实现已拆分至独立包 `tidaltolabs-agent-eval`）。"""
 
-from tidaltolabs.agent_plugins.eval.artifacts import (
-    ArtifactValidationIssue,
-    ArtifactValidationReport,
-    MarkdownReportValidator,
-    PdfArtifactValidator,
-    PreviewHtmlValidator,
-    XlsxArtifactValidator,
-)
-from tidaltolabs.agent_plugins.eval.async_runner import (
-    ArtifactValidatorProtocol,
-    AsyncEvalCase,
-    AsyncEvalResult,
-    AsyncEvalSuiteReport,
-    AsyncEvalTransport,
-    AsyncMultiTurnEvalRunner,
-    CleanupCallbackFn,
-    InProcessRuntimeEvalTransport,
-    LeakDetectorFn,
-    RemoteHttpSseEvalTransport,
-    load_async_eval_cases,
-)
-from tidaltolabs.agent_plugins.eval.boundary import (
-    BoundaryAuditReport,
-    BoundaryViolation,
-    KernelBoundaryGuard,
-)
-from tidaltolabs.agent_plugins.eval.compare import (
-    BASELINE_SCHEMA_VERSION,
-    DEFAULT_CACHE_SUSPECT_SECONDS,
-    build_eval_baseline,
-    diff_eval_baselines,
-    render_baseline_diff_markdown,
-)
-from tidaltolabs.agent_plugins.eval.coverage import (
-    POSITIVE_TOOL_LIST_KEYS,
-    WEAK_TOOL_LIST_KEYS,
-    CoverageExemption,
-    CoverageGuard,
-    CoverageReport,
-    extract_case_references,
-    load_cases_from_yaml_dir,
-    scan_branch_calls_ast,
-)
-from tidaltolabs.agent_plugins.eval.judge import (
-    DEFAULT_JUDGE_DIMENSIONS,
-    DEFAULT_JUDGE_SYSTEM_PROMPT,
-    DEFAULT_MAX_TOOL_RESULTS,
-    DEFAULT_TOOL_RESULT_CHARS,
-    JUDGE_PROMPT_VERSION,
-    JudgeCallFn,
-    JudgeResult,
-    LlmReplyJudge,
-    judge_prompt_sha,
-    make_agent_llm_judge_call,
-    parse_judge_scores,
-)
-from tidaltolabs.agent_plugins.eval.rules import (
-    DEFAULT_META_TOOLS,
-    LEXICAL_PREFIX,
-    EvalRuleEngine,
-    EvalTraceView,
-    EvalUsageSummary,
-    RefResolverFn,
-    RuleEvaluation,
-    RuleFn,
-    RuleTurnResult,
-    apply_repeat_cache_buster,
-)
-from tidaltolabs.agent_plugins.eval.runner import (
-    DecisionTelemetryProbe,
-    EvalCase,
-    EvalCaseResult,
-    EvalSuiteReport,
-    GoldenEvalRunner,
-    RemoteSseEvalRunner,
-    TelemetrySummary,
-    case_result_to_rule_turn,
-    suite_report_to_baseline,
-)
-from tidaltolabs.agent_plugins.eval.trace import (
-    DecisionTraceCollector,
-    TraceEvent,
-    summarize_trace_events,
-)
+from __future__ import annotations
 
-__all__ = [
-    "ArtifactValidationIssue",
-    "ArtifactValidationReport",
-    "ArtifactValidatorProtocol",
-    "AsyncEvalCase",
-    "AsyncEvalResult",
-    "AsyncEvalSuiteReport",
-    "AsyncEvalTransport",
-    "AsyncMultiTurnEvalRunner",
-    "BASELINE_SCHEMA_VERSION",
-    "BoundaryAuditReport",
-    "BoundaryViolation",
-    "CleanupCallbackFn",
-    "CoverageExemption",
-    "CoverageGuard",
-    "CoverageReport",
-    "DEFAULT_CACHE_SUSPECT_SECONDS",
-    "DEFAULT_JUDGE_DIMENSIONS",
-    "DEFAULT_JUDGE_SYSTEM_PROMPT",
-    "DEFAULT_MAX_TOOL_RESULTS",
-    "DEFAULT_META_TOOLS",
-    "DEFAULT_TOOL_RESULT_CHARS",
-    "DecisionTelemetryProbe",
-    "DecisionTraceCollector",
-    "EvalCase",
-    "EvalCaseResult",
-    "EvalRuleEngine",
-    "EvalSuiteReport",
-    "EvalTraceView",
-    "EvalUsageSummary",
-    "GoldenEvalRunner",
-    "InProcessRuntimeEvalTransport",
-    "JUDGE_PROMPT_VERSION",
-    "JudgeCallFn",
-    "JudgeResult",
-    "KernelBoundaryGuard",
-    "LEXICAL_PREFIX",
-    "LeakDetectorFn",
-    "LlmReplyJudge",
-    "MarkdownReportValidator",
-    "POSITIVE_TOOL_LIST_KEYS",
-    "PdfArtifactValidator",
-    "PreviewHtmlValidator",
-    "RefResolverFn",
-    "RemoteHttpSseEvalTransport",
-    "RemoteSseEvalRunner",
-    "RuleEvaluation",
-    "RuleFn",
-    "RuleTurnResult",
-    "TelemetrySummary",
-    "TraceEvent",
-    "WEAK_TOOL_LIST_KEYS",
-    "XlsxArtifactValidator",
-    "apply_repeat_cache_buster",
-    "build_eval_baseline",
-    "case_result_to_rule_turn",
-    "diff_eval_baselines",
-    "extract_case_references",
-    "judge_prompt_sha",
-    "load_async_eval_cases",
-    "load_cases_from_yaml_dir",
-    "make_agent_llm_judge_call",
-    "parse_judge_scores",
-    "render_baseline_diff_markdown",
-    "scan_branch_calls_ast",
-    "suite_report_to_baseline",
-    "summarize_trace_events",
-]
+import importlib
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_eval import *  # noqa: F403
+
+
+def _load_eval_pkg() -> ModuleType:
+    """按需加载独立的 `tidaltolabs.agent_eval` 包，缺失时给出清晰安装提示。"""
+    try:
+        return importlib.import_module("tidaltolabs.agent_eval")
+    except ImportError as exc:
+        raise ImportError(
+            "tidaltolabs.agent_plugins.eval 已拆分至独立发行包 `tidaltolabs-agent-eval>=1.0.0b9`；"
+            "请执行 `pip install tidaltolabs-agent-eval` 或 `pip install 'tidaltolabs-agent-plugins[eval]'`。"
+        ) from exc
+
+
+def __getattr__(name: str) -> Any:
+    pkg = _load_eval_pkg()
+    try:
+        return getattr(pkg, name)
+    except AttributeError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+
+
+def __dir__() -> list[str]:
+    try:
+        pkg = _load_eval_pkg()
+        return sorted(set(getattr(pkg, "__all__", dir(pkg))))
+    except ImportError:
+        return []

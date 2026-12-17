@@ -24,6 +24,7 @@ from tidaltolabs.agent_core import (
     TurnInput,
     local_tool,
 )
+from tidaltolabs.agent_eval.judge import JudgeResult
 from tidaltolabs.agent_llm import LlmError, LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
@@ -47,7 +48,6 @@ from tidaltolabs.agent_plugins.eval import (
     case_result_to_rule_turn,
     summarize_trace_events,
 )
-from tidaltolabs.agent_plugins.eval.judge import JudgeResult
 from tidaltolabs.agent_plugins.excel import ExcelExportCapability
 from tidaltolabs.agent_plugins.gateway import (
     BoundedTtlCache,
@@ -706,11 +706,12 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
 @pytest.mark.asyncio
 async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path: Any) -> None:
     """复审回归：安全分批多窗防 5 诱饵绕过、0-TTL 缓存不驱逐活跃键、并发 drain、eval EOF flush、scheduler 与版本。"""
-    from tidaltolabs.agent_plugins.eval.runner import (
+    from tidaltolabs.agent_eval.runner import (
         EvalCaseResult,
         EvalSuiteReport,
         suite_report_to_baseline,
     )
+
     from tidaltolabs.agent_plugins.pdf.client import PdfCapability
     from tidaltolabs.agent_plugins.report.pipeline import DeepReportExecutor
     from tidaltolabs.agent_plugins.safety.guard import SafetyCapability
@@ -854,7 +855,7 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert eof_rep.passed == 1 and "done" in eof_rep.results[0].events
     await eof_runner.aclose()
 
-    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b8" + Report 文件名清洗
+    # 5. Scheduler INVALID_SCHEDULE 拦截非整数 + 版本统一 "1.0.0b9" + Report 文件名清洗
     sched_store = InMemoryScheduleStore()
     sched_cap = SchedulerCapability(sched_store)
     sched_app = AgentRuntimeApp(llm=s_router)
@@ -866,11 +867,11 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
     pdf_c = PdfRenderClient(base_url="http://mock.pdf", http_client=httpx.AsyncClient())
-    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b8"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.0.0b8"
-    assert ReportCapability().version == "1.0.0b8"
-    assert SafetyCapability(s_hook).version == "1.0.0b8"
-    assert sched_cap.version == "1.0.0b8"
+    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0b9"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.0.0b9"
+    assert ReportCapability().version == "1.0.0b9"
+    assert SafetyCapability(s_hook).version == "1.0.0b9"
+    assert sched_cap.version == "1.0.0b9"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()
@@ -925,6 +926,13 @@ async def test_b6_plugins_rc_fixes() -> None:
         ToolCallRequest,
         ToolResult,
     )
+    from tidaltolabs.agent_eval.runner import (
+        EvalCaseResult,
+        EvalSuiteReport,
+        RemoteSseEvalRunner,
+        _extract_hitl_pending_confirm,
+        case_result_to_rule_turn,
+    )
     from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
     from tidaltolabs.agent_protocol import (
         DonePayload,
@@ -935,13 +943,6 @@ async def test_b6_plugins_rc_fixes() -> None:
         StepStartPayload,
     )
 
-    from tidaltolabs.agent_plugins.eval.runner import (
-        EvalCaseResult,
-        EvalSuiteReport,
-        RemoteSseEvalRunner,
-        _extract_hitl_pending_confirm,
-        case_result_to_rule_turn,
-    )
     from tidaltolabs.agent_plugins.excel import ExcelExportCapability
     from tidaltolabs.agent_plugins.gateway import DailyTurnQuotaGuard, GatewayQuotaReconciler, InMemoryQuotaStore
     from tidaltolabs.agent_plugins.im import ThrottledCardStreamSink

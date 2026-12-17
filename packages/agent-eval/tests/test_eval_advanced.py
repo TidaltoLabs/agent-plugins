@@ -11,7 +11,7 @@ import pytest
 from tidaltolabs.agent_core import AgentContext, ToolRegistry, ToolResult, local_tool
 from tidaltolabs.agent_llm import LlmRouter
 
-from tidaltolabs.agent_plugins.eval import (
+from tidaltolabs.agent_eval import (
     LEXICAL_PREFIX,
     CoverageExemption,
     CoverageGuard,

@@ -11,7 +11,7 @@ from typing import Any
 from tidaltolabs.agent_core import TurnState
 from tidaltolabs.agent_protocol import TransitionRecord
 
-from tidaltolabs.agent_plugins.eval.rules import EvalTraceView
+from tidaltolabs.agent_eval.rules import EvalTraceView
 
 
 @dataclass

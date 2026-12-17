@@ -14,6 +14,7 @@ import httpx
 from tidaltolabs.agent_core import AgentRuntimeApp, CoreError, HitlResolution, TurnInput
 from tidaltolabs.agent_protocol import (
     AsyncTaskCreatedPayload,
+    AsyncTaskRecord,
     AsyncTaskUpdatedPayload,
     ContentDeltaPayload,
     DonePayload,
@@ -24,10 +25,46 @@ from tidaltolabs.agent_protocol import (
     StepStartPayload,
     parse_sse_frame,
 )
-from tidaltolabs.agent_runtime import ArtifactStore, AsyncJobManager, TaskLedgerStore
 
-from tidaltolabs.agent_plugins.eval.artifacts import ArtifactValidationReport
-from tidaltolabs.agent_plugins.eval.runner import EvalCaseResult, EvalSuiteReport
+from tidaltolabs.agent_eval.artifacts import ArtifactValidationReport
+from tidaltolabs.agent_eval.runner import EvalCaseResult, EvalSuiteReport
+
+
+@runtime_checkable
+class EvalJobManagerPort(Protocol):
+    """评测传输器所需的异步任务管理器最小端口（零 agent-runtime 硬依赖）。"""
+
+    async def submit(
+        self,
+        *,
+        handler: Any,
+        task_type: str,
+        title: str,
+        payload: dict[str, Any],
+        ctx: Any,
+        task_uid: str | None = None,
+        emit_created_event: bool = True,
+    ) -> Any: ...
+
+    async def wait_for(self, task_uid: str) -> AsyncTaskRecord | None: ...
+
+
+@runtime_checkable
+class EvalArtifactStorePort(Protocol):
+    """评测传输器所需的产物存储最小端口。"""
+
+    async def read_bytes(
+        self, storage_key: str, *, expected_owner_id: str | None = None
+    ) -> tuple[Any, bytes]: ...
+
+    async def delete(self, storage_key: str) -> Any: ...
+
+
+@runtime_checkable
+class EvalTaskLedgerPort(Protocol):
+    """评测传输器所需的任务账本最小端口。"""
+
+    async def get_task(self, task_uid: str) -> AsyncTaskRecord | None: ...
 
 
 @runtime_checkable
@@ -248,9 +285,9 @@ class InProcessRuntimeEvalTransport:
         self,
         app: AgentRuntimeApp,
         *,
-        job_manager: AsyncJobManager | None = None,
-        artifact_store: ArtifactStore | None = None,
-        task_ledger: TaskLedgerStore | None = None,
+        job_manager: EvalJobManagerPort | None = None,
+        artifact_store: EvalArtifactStorePort | None = None,
+        task_ledger: EvalTaskLedgerPort | None = None,
         cleanup_callback: CleanupCallbackFn | None = None,
         leak_detector: LeakDetectorFn | None = None,
     ) -> None:

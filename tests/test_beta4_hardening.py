@@ -20,6 +20,7 @@ from tidaltolabs.agent_core import (
     ModeSpec,
     TurnInput,
 )
+from tidaltolabs.agent_eval.compare import diff_eval_baselines
 from tidaltolabs.agent_llm import (
     LlmError,
     LlmKitConfig,
@@ -51,7 +52,6 @@ from tidaltolabs.agent_plugins import (
     sanitize_report_markdown,
     suite_report_to_baseline,
 )
-from tidaltolabs.agent_plugins.eval.compare import diff_eval_baselines
 
 
 def _sse_response(chunks: list[dict[str, Any]]) -> httpx.Response:
@@ -793,12 +793,12 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
         ModeAccessError,
         RouteContinue,
     )
+    from tidaltolabs.agent_eval.boundary import KernelBoundaryGuard
+    from tidaltolabs.agent_eval.coverage import scan_branch_calls_ast
+    from tidaltolabs.agent_eval.rules import EvalRuleEngine, EvalTraceView, RuleTurnResult
     from tidaltolabs.agent_protocol import HitlRequestPayload, SseEventFrame, StepEndPayload, StepStartPayload
     from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
 
-    from tidaltolabs.agent_plugins.eval.boundary import KernelBoundaryGuard
-    from tidaltolabs.agent_plugins.eval.coverage import scan_branch_calls_ast
-    from tidaltolabs.agent_plugins.eval.rules import EvalRuleEngine, EvalTraceView, RuleTurnResult
     from tidaltolabs.agent_plugins.excel.exporter import _sanitize_sheet_name
     from tidaltolabs.agent_plugins.excel.policies import _strip_sql_comments_and_literals
     from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard, InMemoryQuotaStore

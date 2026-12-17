@@ -24,16 +24,16 @@ from tidaltolabs.agent_protocol import (
     parse_sse_frame,
 )
 
-from tidaltolabs.agent_plugins.eval.compare import build_eval_baseline
-from tidaltolabs.agent_plugins.eval.judge import LlmReplyJudge
-from tidaltolabs.agent_plugins.eval.rules import (
+from tidaltolabs.agent_eval.compare import build_eval_baseline
+from tidaltolabs.agent_eval.judge import LlmReplyJudge
+from tidaltolabs.agent_eval.rules import (
     LEXICAL_PREFIX,
     EvalRuleEngine,
     EvalTraceView,
     EvalUsageSummary,
     RuleTurnResult,
 )
-from tidaltolabs.agent_plugins.eval.trace import DecisionTraceCollector, summarize_trace_events
+from tidaltolabs.agent_eval.trace import DecisionTraceCollector, summarize_trace_events
 
 
 @dataclass(frozen=True)
