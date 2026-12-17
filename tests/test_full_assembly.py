@@ -95,7 +95,7 @@ def _build_scripted_llm(script: list[list[dict[str, object]]]) -> LlmRouter:
 
 
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
-    assert __version__ == "1.0.0b10"
+    assert __version__ == "1.0.0b11"
     from tidaltolabs.agent_plugins.eval import EvalCase as ShimEvalCase
     from tidaltolabs.agent_plugins.eval import GoldenEvalRunner as ShimGoldenEvalRunner
 

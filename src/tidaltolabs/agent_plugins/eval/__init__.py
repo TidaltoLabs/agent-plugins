@@ -16,7 +16,7 @@ def _load_eval_pkg() -> ModuleType:
         return importlib.import_module("tidaltolabs.agent_eval")
     except ImportError as exc:
         raise ImportError(
-            "tidaltolabs.agent_plugins.eval 已拆分至独立发行包 `tidaltolabs-agent-eval>=1.0.0b10`；"
+            "tidaltolabs.agent_plugins.eval 已拆分至独立发行包 `tidaltolabs-agent-eval>=1.0.0b11`；"
             "请执行 `pip install tidaltolabs-agent-eval` 或 `pip install 'tidaltolabs-agent-plugins[eval]'`。"
         ) from exc
 

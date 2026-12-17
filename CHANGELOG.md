@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.11] - 2026-12-17
+
+### 变更
+- **全生态 `v1.0.0-beta.11` 锁步对齐与 `markdown-kit@0.7.2` 依赖升级**：
+  - 将 `tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval` 版本同步升至 `1.0.0b11`；
+  - 对齐内部与跨生态依赖下界（`tidaltolabs-agent-{protocol,llm,core,runtime,eval}>=1.0.0b11`、`tidaltolabs-safe-sql>=1.0.0b11`、`tidaltolabs-markdown-{echarts,mermaid}>=0.7.2,<1.0`、`tidaltolabs-morphdoc>=0.7.2,<1.0`）；
+  - `eval` 兼容转发垫片、`hitl_confirm` 错误指引与组装测试同步对齐 `1.0.0b11`。
+
 ## [1.0.0-beta.10] - 2026-12-17
 
 > PyPI PEP 440 版本号：`1.0.0b10`（全仓锁步统一版本）。

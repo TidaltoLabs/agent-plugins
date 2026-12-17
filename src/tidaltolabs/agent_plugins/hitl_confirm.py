@@ -51,7 +51,7 @@ try:
     )
 except ImportError as exc:  # pragma: no cover - 仅当未安装 agent-runtime 时触发指引
     raise ImportError(
-        "tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>=1.0.0b10；"
+        "tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>=1.0.0b11；"
         "请安装 tidaltolabs-agent-runtime 或带 runtime 的 extra（如 [report]/[excel]/[scheduler]）。"
     ) from exc
 
