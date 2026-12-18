@@ -53,9 +53,9 @@ class InFlightRegistry:
         """返回当前在途条目登记时间戳的只读浅拷贝快照。"""
         return dict(self._entries)
 
-    def mark(self, *entry_ids: str) -> None:
-        """登记一个或多个条目的处理开始时间戳。"""
-        now = self._clock()
+    def mark(self, *entry_ids: str, at: float | None = None) -> None:
+        """登记一个或多个条目的处理开始时间戳（支持传入确定性时间 `at` 用于测试）。"""
+        now = float(at) if at is not None else self._clock()
         for entry_id in entry_ids:
             self._entries[entry_id] = now
 
@@ -140,6 +140,17 @@ class MonotonicWatermarkStore(Generic[WatermarkT]):
             self._watermarks.clear()
         else:
             self._watermarks.pop(key, None)
+
+    def keys(self) -> list[Hashable]:
+        """返回当前存储的全部水位线键列表。"""
+        return list(self._watermarks.keys())
+
+    def items(self) -> list[tuple[Hashable, WatermarkT]]:
+        """返回当前全部 `(键, 水位线)` 二元组列表。"""
+        return list(self._watermarks.items())
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self._watermarks
 
     def __len__(self) -> int:
         return len(self._watermarks)

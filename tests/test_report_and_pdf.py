@@ -310,3 +310,20 @@ async def test_report_capability_four_stages_fast_route_and_gate() -> None:
 
     await pdf_client.aclose()
     await app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pdf_render_client_http_limits_and_verify_passthrough() -> None:
+    """校验 PdfRenderClient 将 http_limits 与 verify 透传给 MorphdocClient。"""
+    import httpx
+
+    limits = httpx.Limits(max_connections=12, max_keepalive_connections=6)
+    client = PdfRenderClient(
+        "https://pdf.local",
+        loop_isolated_client=True,
+        http_limits=limits,
+        verify=False,
+    )
+    assert client._morphdoc._http_limits == limits
+    assert client._morphdoc._verify is False
+    await client.aclose()

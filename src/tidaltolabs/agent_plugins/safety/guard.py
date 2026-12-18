@@ -18,7 +18,7 @@ from tidaltolabs.agent_core import (
     ModeSpec,
     TurnInput,
 )
-from tidaltolabs.agent_llm import JudgmentInput, JudgmentSpec, LlmRouter, run_judgment
+from tidaltolabs.agent_llm import JudgmentInput, JudgmentSpec, LlmRouter, SupportsJudgmentRouter, run_judgment
 
 from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.safety.matcher import AhoCorasickMatcher, _normalize_with_mapping
@@ -227,7 +227,7 @@ class SemanticSafetyRechecker:
         text: str,
         hits: tuple[str, ...],
         *,
-        router: LlmRouter,
+        router: SupportsJudgmentRouter | LlmRouter,
         slot: str | None = None,
         spans: Sequence[tuple[int, int, str]] = (),
     ) -> SafetyCheckResult:

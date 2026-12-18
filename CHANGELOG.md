@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.12] - 2026-12-18
+
+### 新增与依赖升级
+- **Gateway 可观测性与测试支持（`gateway`）**：`InFlightRegistry.mark(*entry_ids, at=...)` 支持确定性注入陈旧时间戳；`MonotonicWatermarkStore` 维持单类型参数泛型（兼容 Python 3.10+）并补齐 `keys()` / `items()` / `__contains__()`；
+- **PDF 客户端与安全复核接口完善（`pdf` / `safety`）**：`PdfRenderClient` 无反射直接透传 `http_limits` 与 `verify` 至 `MorphdocClient`；`SemanticSafetyRechecker.recheck()` 放宽兼容 `SupportsJudgmentRouter | LlmRouter`；
+- **`RemoteHttpSseEvalTransport` 企业集群增强（`agent-eval`）**：新增自签 TLS `verify` 透传、同步/异步 `headers_provider`（覆盖全链路请求并在首遇 `401` 时自动刷新重试单次）与两段式解耦流端点支持（`start_run_path` + `stream_run_path` + `run_id_extractor`）；
+- **Python 3.10/3.11 AST 修复与锁步升级**：修复 `test_m04b_plugins_closure.py` f-string 引号嵌套兼容性；将内部依赖下界升至 `>=1.0.0b12`、跨 Kit 协同依赖 `tidaltolabs-morphdoc` / `markdown-echarts` / `markdown-mermaid` 上调至 `>=0.7.3,<1.0`，两包同步升版至 `1.0.0b12`。
+
 ## [1.0.0-beta.11] - 2026-12-17
 
 ### 变更

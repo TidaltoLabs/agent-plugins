@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -284,3 +285,21 @@ async def test_turn_claim_heartbeat() -> None:
     hb._held.add("conv2")
     assert await hb.release_all() == 1
     assert "conv2" not in claimed_keys
+
+
+def test_in_flight_registry_mark_at_and_watermark_helpers() -> None:
+    """校验 InFlightRegistry.mark(at=...) 确定性陈旧检测与 MonotonicWatermarkStore 键视图助手。"""
+    reg = InFlightRegistry(stale_after_seconds=10.0, clock=lambda: 100.0)
+    reg.mark("e_old", at=80.0)
+    reg.mark("e_fresh", at=95.0)
+    assert reg.is_in_flight("e_old") is False
+    assert reg.is_in_flight("e_fresh") is True
+    assert reg.prune_stale() == 1
+    assert reg.snapshot() == {"e_fresh": 95.0}
+
+    uid1 = uuid.uuid4()
+    wm: MonotonicWatermarkStore[int] = MonotonicWatermarkStore()
+    wm.record(uid1, 10)
+    assert uid1 in wm
+    assert wm.keys() == [uid1]
+    assert wm.items() == [(uid1, 10)]

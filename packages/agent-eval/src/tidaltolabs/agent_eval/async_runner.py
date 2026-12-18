@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ssl
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -559,6 +560,11 @@ class RemoteHttpSseEvalTransport:
         artifact_download_path: str = "/artifacts/{storage_key}",
         headers: Mapping[str, str] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        verify: bool | str | ssl.SSLContext = True,
+        headers_provider: Callable[[], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None = None,
+        start_run_path: str | None = None,
+        stream_run_path: str | None = None,
+        run_id_extractor: Callable[[Mapping[str, Any]], str] | None = None,
         poll_interval_seconds: float = 0.05,
         cleanup_callback: CleanupCallbackFn | None = None,
         leak_detector: LeakDetectorFn | None = None,
@@ -568,11 +574,50 @@ class RemoteHttpSseEvalTransport:
         self._task_status_path = task_status_path
         self._artifact_download_path = artifact_download_path
         self._headers = dict(headers or {})
+        self._headers_provider = headers_provider
+        self._verify = verify
+        self._start_run_path = (
+            (start_run_path if start_run_path.startswith("/") else f"/{start_run_path}")
+            if start_run_path
+            else None
+        )
+        self._stream_run_path = (
+            (stream_run_path if stream_run_path.startswith("/") else f"/{stream_run_path}")
+            if stream_run_path
+            else None
+        )
+        self._run_id_extractor = run_id_extractor
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=60.0)
+        self._client = http_client or httpx.AsyncClient(timeout=60.0, verify=verify)
         self._poll_interval = max(0.01, float(poll_interval_seconds))
         self._cleanup_callback = cleanup_callback
         self._leak_detector = leak_detector
+
+    async def _build_headers(self) -> dict[str, str]:
+        """合并静态请求头与动态 `headers_provider` 提供的实时鉴权头。"""
+        merged = dict(self._headers)
+        if self._headers_provider is not None:
+            provided = self._headers_provider()
+            if inspect.isawaitable(provided):
+                provided = await provided
+            if provided:
+                merged.update({str(k): str(v) for k, v in provided.items()})
+        return merged
+
+    async def _request_with_auth_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        """发送非流式请求；若遇 401 且配置了 `headers_provider`，刷新鉴权头后自动重试一次。"""
+        headers = await self._build_headers()
+        resp = await self._client.request(method, url, json=json_body, headers=headers)
+        if resp.status_code == 401 and self._headers_provider is not None:
+            headers = await self._build_headers()
+            resp = await self._client.request(method, url, json=json_body, headers=headers)
+        return resp
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -609,69 +654,105 @@ class RemoteHttpSseEvalTransport:
             pending_id: str | None = None
             step_names: dict[str, str] = {}
             ignored: set[str] = set()
-            url = f"{self._base_url}{self._stream_path}"
-            async with self._client.stream("POST", url, json=body, headers=self._headers) as resp:
-                if resp.status_code >= 400:
-                    failures.append(f"HTTP 状态异常: {resp.status_code}")
+
+            stream_method = "POST"
+            stream_url = f"{self._base_url}{self._stream_path}"
+            stream_json: Mapping[str, Any] | None = body
+
+            if self._start_run_path is not None and self._stream_run_path is not None:
+                start_url = f"{self._base_url}{self._start_run_path}"
+                start_resp = await self._request_with_auth_retry("POST", start_url, json_body=body)
+                if start_resp.status_code >= 400:
+                    failures.append(f"HTTP 状态异常: {start_resp.status_code}")
                     return None
-                block_lines: list[str] = []
+                start_doc = start_resp.json()
+                extracted_id = (
+                    str(self._run_id_extractor(start_doc))
+                    if self._run_id_extractor is not None
+                    else str(start_doc.get("runId") or start_doc.get("run_id") or "")
+                )
+                if not extracted_id:
+                    failures.append("两段式启动端点未返回有效的 run_id")
+                    return None
+                suffix = (
+                    self._stream_run_path.format(run_id=extracted_id)
+                    if "{run_id}" in self._stream_run_path
+                    else self._stream_run_path
+                )
+                stream_method = "GET"
+                stream_url = f"{self._base_url}{suffix}"
+                stream_json = None
 
-                def _consume(raw_block: str) -> None:
-                    nonlocal pending_id, task_uid, task_type, finish_reason, telemetry
-                    nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
-                    if raw_block.startswith(":"):
-                        return
-                    frame = parse_sse_frame(raw_block)
-                    events.append(frame.event)
-                    p = frame.payload
-                    if isinstance(p, ContentDeltaPayload):
-                        chunks.append(p.delta)
-                    elif frame.event == "content_reset":
-                        chunks.clear()
-                    elif isinstance(p, PhaseChangedPayload):
-                        transitions.append(p.model_dump(by_alias=True, exclude_none=True))
-                        if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
-                            llm_calls_counted += 1
-                    elif isinstance(p, HitlRequestEventPayload):
-                        pending_id = p.request_id
-                    elif isinstance(p, StepStartPayload):
-                        if p.hidden:
-                            ignored.add(p.step_id)
-                        else:
-                            step_names[p.step_id] = p.tool_name
-                            tool_calls.append((p.tool_name, dict(p.args_summary or {})))
-                    elif isinstance(p, StepEndPayload):
-                        if p.step_id not in ignored:
-                            tool_results.append(
-                                (step_names.get(p.step_id, p.step_id), str(p.summary or p.error_code or "ok"))
-                            )
-                    elif isinstance(p, AsyncTaskCreatedPayload):
-                        task_uid = p.task_uid
-                        task_type = p.task_type
-                    elif isinstance(p, AsyncTaskUpdatedPayload):
-                        if p.task_uid == task_uid and p.status in {"succeeded", "failed", "cancelled"}:
-                            pass
-                    elif isinstance(p, ErrorPayload):
-                        failures.append(f"[{p.error_code}] {p.message}")
-                    elif isinstance(p, DonePayload):
-                        finish_reason = p.finish_reason
-                        telemetry = dict(p.telemetry or {})
-                        usage = p.usage if isinstance(p.usage, Mapping) else {}
-                        prompt_tokens += int(usage.get("promptTokens") or 0)
-                        completion_tokens += int(usage.get("completionTokens") or 0)
-                        cached_tokens += int(usage.get("cachedTokens") or 0)
-
-                async for ln in resp.aiter_lines():
-                    if ln.startswith(":"):
-                        continue
-                    if ln == "":
-                        if block_lines:
-                            _consume("\n".join(block_lines))
-                            block_lines.clear()
+            def _consume(raw_block: str) -> None:
+                nonlocal pending_id, task_uid, task_type, finish_reason, telemetry
+                nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
+                if raw_block.startswith(":"):
+                    return
+                frame = parse_sse_frame(raw_block)
+                events.append(frame.event)
+                p = frame.payload
+                if isinstance(p, ContentDeltaPayload):
+                    chunks.append(p.delta)
+                elif frame.event == "content_reset":
+                    chunks.clear()
+                elif isinstance(p, PhaseChangedPayload):
+                    transitions.append(p.model_dump(by_alias=True, exclude_none=True))
+                    if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
+                        llm_calls_counted += 1
+                elif isinstance(p, HitlRequestEventPayload):
+                    pending_id = p.request_id
+                elif isinstance(p, StepStartPayload):
+                    if p.hidden:
+                        ignored.add(p.step_id)
                     else:
-                        block_lines.append(ln)
-                if block_lines:
-                    _consume("\n".join(block_lines))
+                        step_names[p.step_id] = p.tool_name
+                        tool_calls.append((p.tool_name, dict(p.args_summary or {})))
+                elif isinstance(p, StepEndPayload):
+                    if p.step_id not in ignored:
+                        tool_results.append(
+                            (step_names.get(p.step_id, p.step_id), str(p.summary or p.error_code or "ok"))
+                        )
+                elif isinstance(p, AsyncTaskCreatedPayload):
+                    task_uid = p.task_uid
+                    task_type = p.task_type
+                elif isinstance(p, AsyncTaskUpdatedPayload):
+                    if p.task_uid == task_uid and p.status in {"succeeded", "failed", "cancelled"}:
+                        pass
+                elif isinstance(p, ErrorPayload):
+                    failures.append(f"[{p.error_code}] {p.message}")
+                elif isinstance(p, DonePayload):
+                    finish_reason = p.finish_reason
+                    telemetry = dict(p.telemetry or {})
+                    usage = p.usage if isinstance(p.usage, Mapping) else {}
+                    prompt_tokens += int(usage.get("promptTokens") or 0)
+                    completion_tokens += int(usage.get("completionTokens") or 0)
+                    cached_tokens += int(usage.get("cachedTokens") or 0)
+
+            max_attempts = 2 if self._headers_provider is not None else 1
+            for attempt in range(max_attempts):
+                req_headers = await self._build_headers()
+                stream_kwargs: dict[str, Any] = {"headers": req_headers}
+                if stream_json is not None:
+                    stream_kwargs["json"] = stream_json
+                async with self._client.stream(stream_method, stream_url, **stream_kwargs) as resp:
+                    if resp.status_code == 401 and self._headers_provider is not None and attempt == 0:
+                        continue
+                    if resp.status_code >= 400:
+                        failures.append(f"HTTP 状态异常: {resp.status_code}")
+                        return None
+                    block_lines: list[str] = []
+                    async for ln in resp.aiter_lines():
+                        if ln.startswith(":"):
+                            continue
+                        if ln == "":
+                            if block_lines:
+                                _consume("\n".join(block_lines))
+                                block_lines.clear()
+                        else:
+                            block_lines.append(ln)
+                    if block_lines:
+                        _consume("\n".join(block_lines))
+                    break
             return pending_id
 
         try:
@@ -710,7 +791,7 @@ class RemoteHttpSseEvalTransport:
                 deadline = time.monotonic() + max(0.05, float(case.timeout_seconds))
                 status_url = f"{self._base_url}{self._task_status_path.format(task_uid=task_uid)}"
                 while True:
-                    st_resp = await self._client.get(status_url, headers=self._headers)
+                    st_resp = await self._request_with_auth_retry("GET", status_url)
                     if st_resp.status_code >= 400:
                         failures.append(f"查询任务状态失败: HTTP {st_resp.status_code}")
                         break
@@ -731,7 +812,7 @@ class RemoteHttpSseEvalTransport:
 
                 if storage_key:
                     dl_url = f"{self._base_url}{self._artifact_download_path.format(storage_key=storage_key)}"
-                    dl_resp = await self._client.get(dl_url, headers=self._headers)
+                    dl_resp = await self._request_with_auth_retry("GET", dl_url)
                     if dl_resp.status_code >= 400:
                         failures.append(f"下载产物失败: HTTP {dl_resp.status_code}")
                     else:

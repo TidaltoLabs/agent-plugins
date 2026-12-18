@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,14 @@ from tidaltolabs.agent_llm import LlmRouter
 
 from tidaltolabs.agent_eval import (
     LEXICAL_PREFIX,
+    AsyncEvalCase,
     CoverageExemption,
     CoverageGuard,
     EvalRuleEngine,
     EvalTraceView,
     EvalUsageSummary,
     LlmReplyJudge,
+    RemoteHttpSseEvalTransport,
     RuleTurnResult,
     apply_repeat_cache_buster,
     build_eval_baseline,
@@ -494,3 +497,58 @@ cases:
     assert any("layer_a 豁免依据不足" in e for e in bad_ex_report.errors)
     assert any("无效 pending 豁免" in e for e in bad_ex_report.errors)
     assert any("弱引用覆盖" in e for e in bad_ex_report.errors)
+
+
+@pytest.mark.asyncio
+async def test_remote_http_sse_transport_two_stage_and_auth_refresh() -> None:
+    """校验 RemoteHttpSseEvalTransport 的 verify 构造透传、两段式 SSE 端点及 401 自动刷新重试。"""
+    default_transport = RemoteHttpSseEvalTransport("https://eval.local", verify=False)
+    assert default_transport._verify is False
+    await default_transport.aclose()
+
+    tokens = iter(["tok_expired", "tok_fresh_1", "tok_fresh_2"])
+    seen_reqs: list[tuple[str, str, str]] = []
+
+    async def _provider() -> dict[str, str]:
+        return {"Authorization": f"Bearer {next(tokens)}"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        auth = req.headers.get("Authorization", "")
+        seen_reqs.append((req.method, req.url.path, auth))
+        # 首轮 POST /chat/runs 遇旧 token 返回 401，验证刷新后重试成功
+        if req.method == "POST" and req.url.path == "/chat/runs":
+            if auth == "Bearer tok_expired":
+                return httpx.Response(401, json={"error": "expired"})
+            body = json.loads(req.content.decode("utf-8"))
+            assert body["message"] == "生成报告"
+            return httpx.Response(200, json={"runId": "run_two_stage_1"})
+        if req.method == "GET" and req.url.path == "/chat/runs/run_two_stage_1/stream":
+            sse = (
+                'event: content_delta\ndata: {"seq": 1, "delta": "两段式结果"}\n\n'
+                'event: done\ndata: {"seq": 2, "finishReason": "stop"}\n\n'
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    transport = RemoteHttpSseEvalTransport(
+        "https://eval.local",
+        http_client=hc,
+        headers_provider=_provider,
+        start_run_path="/chat/runs",
+        stream_run_path="/chat/runs/{run_id}/stream",
+    )
+    res = await transport.execute_case(
+        AsyncEvalCase(
+            case_id="two_stage_case",
+            mode="data",
+            turns=("生成报告",),
+            expected_substrings=("两段式结果",),
+        )
+    )
+    assert res.passed is True, res.failure_reasons
+    assert res.response_text == "两段式结果"
+    assert ("POST", "/chat/runs", "Bearer tok_expired") in seen_reqs
+    assert ("POST", "/chat/runs", "Bearer tok_fresh_1") in seen_reqs
+    assert ("GET", "/chat/runs/run_two_stage_1/stream", "Bearer tok_fresh_2") in seen_reqs
+    await hc.aclose()

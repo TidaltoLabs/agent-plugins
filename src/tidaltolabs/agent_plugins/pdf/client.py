@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -129,6 +130,8 @@ class PdfRenderClient:
         default_mermaid_auto_fallback: bool | None = None,
         strip_loopback_assets: bool = True,
         loop_isolated_client: bool = False,
+        http_limits: httpx.Limits | None = None,
+        verify: bool | str | ssl.SSLContext = True,
     ) -> None:
         try:
             morphdoc_mod = importlib.import_module("tidaltolabs.morphdoc")
@@ -159,6 +162,8 @@ class PdfRenderClient:
             default_echarts_auto_polish=default_echarts_auto_polish,
             default_mermaid_auto_fallback=default_mermaid_auto_fallback,
             loop_isolated_client=bool(loop_isolated_client),
+            http_limits=http_limits,
+            verify=verify,
         )
 
     def _prepare_request(self, request: PdfRenderRequest) -> PdfRenderRequest:
