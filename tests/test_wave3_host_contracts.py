@@ -329,3 +329,36 @@ async def test_pdf_thin_bridge_over_morphdoc_and_excel_safe_sql(monkeypatch: pyt
     assert prep_keep.effective_limit == 2000
     assert prep_keep.limit_stripped is False
     assert prep_keep.truncated_to_limit is False
+
+
+def test_agent_plugins_pep562_friendly_extra_errors(monkeypatch: Any) -> None:
+    """验证顶层懒加载缺失可选 extra 依赖时统一转换抛出带安装指引的 ImportError。"""
+    import importlib
+
+    import pytest
+
+    import tidaltolabs.agent_plugins as ap
+
+    cases = [
+        ("ChainedChunkStrategy", "tidaltolabs.agent_plugins.excel", "tidaltolabs.safe_sql", "[excel]"),
+        ("DeepReportExecutor", "tidaltolabs.agent_plugins.report", "tidaltolabs.agent_runtime", "[report]"),
+        ("SchedulerCapability", "tidaltolabs.agent_plugins.scheduler", "tidaltolabs.agent_runtime", "[scheduler]"),
+        ("PdfRenderClient", "tidaltolabs.agent_plugins.pdf", "tidaltolabs.morphdoc", "[pdf]"),
+    ]
+    real_import = importlib.import_module
+    for attr_name, target_mod, missing_dep, expected_extra in cases:
+        ap.__dict__.pop(attr_name, None)
+
+        def _fake_import(name: str, package: str | None = None, *, _t: str = target_mod, _m: str = missing_dep) -> Any:
+            if name == _t:
+                raise ModuleNotFoundError(f"No module named {_m!r}", name=_m)
+            return real_import(name, package)
+
+        monkeypatch.setattr(importlib, "import_module", _fake_import)
+        with pytest.raises(ImportError) as exc_info:
+            getattr(ap, attr_name)
+        assert expected_extra in str(exc_info.value)
+
+    # 非导出属性仍抛 AttributeError
+    with pytest.raises(AttributeError):
+        _ = ap.NotAnExportedSymbolXYZ

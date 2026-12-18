@@ -2,6 +2,13 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-rc.1] - 2026-12-18
+
+### RC1 API 冻结与契约收口
+- **PEP 562 延迟导入友好错误提示（`agent_plugins`）**：顶层 `__getattr__` 捕获缺失可选 extra 依赖导致的 `ModuleNotFoundError`，统一转换为包含精确 extra 名称与 `pip install "tidaltolabs-agent-plugins[...]"` 指引的 `ImportError`（覆盖 `[report]` / `[excel]` / `[pdf]` / `[scheduler]` / `[eval]`）；
+- **1.x 兼容垫片生命周期明文定稿**：在 `tidaltolabs.agent_plugins.eval` 与 `tidaltolabs.agent_plugins.hitl_confirm` 模块 docstring 明确 `1.x` 周期向后兼容保留策略（零报错兼容，推荐主路径迁移至 `tidaltolabs.agent_eval` 与 `tidaltolabs.agent_runtime.hitl_store`）；
+- **依赖边界与全仓锁步对齐**：将 `tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval` 版本同步升至 `1.0.0rc1`，将内部 `agent-kit` 依赖统一收紧为 `>=1.0.0rc1,<2.0`，保持协同 `markdown-kit` 依赖为 `>=0.7.3,<1.0`。
+
 ## [1.0.0-beta.12] - 2026-12-18
 
 ### 新增与依赖升级

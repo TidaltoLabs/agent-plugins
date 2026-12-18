@@ -30,6 +30,8 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
+from tidaltolabs.agent_plugins._version import __version__
+
 logger = logging.getLogger(__name__)
 
 _SYSTEM_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
@@ -42,6 +44,9 @@ DEFAULT_PROTECTED_ARG_KEYS: frozenset[str] = frozenset(
 )
 
 
+# 兼容性冻结策略：HITL 草案存储原语（HitlDraft / HitlDraftStore / InMemoryHitlDraftStore / RedisHitlDraftStore）
+# 已下沉至 `tidaltolabs.agent_runtime.hitl_store`，此处的重导出将在 `1.x` 主版本周期内保持零报错静默兼容，
+# 推荐新代码直接从 `tidaltolabs.agent_runtime.hitl_store` 导入，本转发最早于 `2.0.0` 移除。
 try:
     from tidaltolabs.agent_runtime.hitl_store import (
         HitlDraft,
@@ -51,7 +56,7 @@ try:
     )
 except ImportError as exc:  # pragma: no cover - 仅当未安装 agent-runtime 时触发指引
     raise ImportError(
-        "tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>=1.0.0b12；"
+        f"tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>={__version__},<2.0；"
         "请安装 tidaltolabs-agent-runtime 或带 runtime 的 extra（如 [report]/[excel]/[scheduler]）。"
     ) from exc
 

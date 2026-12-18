@@ -485,13 +485,32 @@ _EXPORT_MODULES: dict[str, str] = {
     "summarize_trace_events": "tidaltolabs.agent_plugins.eval",
 }
 
+_MODULE_EXTRA_HINTS: dict[str, str] = {
+    "tidaltolabs.agent_plugins.excel": "excel",
+    "tidaltolabs.agent_plugins.report": "report",
+    "tidaltolabs.agent_plugins.scheduler": "scheduler",
+    "tidaltolabs.agent_plugins.pdf": "pdf",
+    "tidaltolabs.agent_plugins.eval": "eval",
+    "tidaltolabs.agent_plugins.hitl_confirm": "report",
+}
+
+
 def __getattr__(name: str) -> Any:
-    """按需懒加载导出的插件符号，保证最小安装环境下不触发可选依赖或 runtime 导入。"""
+    """按需懒加载导出的插件符号，并在缺失可选 extra 时给出明确的 pip 安装指引。"""
     mod_path = _EXPORT_MODULES.get(name)
     if mod_path is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    mod = importlib.import_module(mod_path)
-    value = getattr(mod, name)
+    try:
+        mod = importlib.import_module(mod_path)
+        value = getattr(mod, name)
+    except ModuleNotFoundError as exc:
+        extra = _MODULE_EXTRA_HINTS.get(mod_path)
+        if extra is not None and exc.name != mod_path:
+            raise ImportError(
+                f"导入 tidaltolabs.agent_plugins.{name} 缺少可选依赖 {exc.name!r}；"
+                f"请执行: pip install 'tidaltolabs-agent-plugins[{extra}]'"
+            ) from exc
+        raise
     globals()[name] = value
     return value
 
