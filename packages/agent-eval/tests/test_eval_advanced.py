@@ -710,6 +710,14 @@ async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
     with pytest.raises(ValueError, match="artifact_download_path"):
         RemoteHttpSseEvalTransport("https://env.local", artifact_download_path="/artifacts/{bad_id}")
 
+    # RemoteSseEvalRunner 对称构造期路径模板校验
+    with pytest.raises(ValueError, match="start_run_path"):
+        RemoteSseEvalRunner("https://env.local", start_run_path="/runs/{bad}")
+    with pytest.raises(ValueError, match="stream_run_path"):
+        RemoteSseEvalRunner("https://env.local", stream_run_path="/runs/{run_id!s}/stream")
+    with pytest.raises(ValueError, match="stream_run_path"):
+        RemoteSseEvalRunner("https://env.local", stream_run_path="/runs/{unknown}/stream")
+
     # 验证两段式 {conversation_uid} + {run_id} 以及 {task_uid} 下载模板均端到端生效
     seen_urls: list[str] = []
 

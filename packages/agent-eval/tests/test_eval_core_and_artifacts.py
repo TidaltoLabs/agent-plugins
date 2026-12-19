@@ -263,7 +263,7 @@ async def test_boundary_guard_and_trace_collector(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (src_dir / "leak.py").write_text(
-        'P = "tool_"\nNAME = "tool_" + "secret"\nFSTR = f"{"tool_"}{"secret"}"\n'
+        'P = "tool_"\nNAME = "tool_" + "secret"\nFSTR = f"{\'tool_\'}{\'secret\'}"\n'
         'PROMPT = "请调用 tool_secret 完成任务"\ndef run() -> str:\n    return "tool_secret"\n',
         encoding="utf-8",
     )

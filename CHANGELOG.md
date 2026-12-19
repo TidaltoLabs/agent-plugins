@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0] - 2026-12-19
+
+- **正式版 GA 发布**：主包与 `agent-eval` 基于 `v1.0.0-rc.3` 正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖统一为 `>=1.0.0,<2.0`，保持 `markdown-kit>=0.8.1,<1.0` 与 `httpx>=0.27,<1.0`。
+- `RemoteSseEvalRunner` 与 `RemoteHttpSseEvalTransport` 共享 `_validate_path_template`，对称校验 `start_run_path` / `stream_run_path` 构造期路径模板。
+- 修复 `agent-eval` 测试中 PEP 701 嵌套引号 f-string 以兼容 Python 3.10/3.11。
+
 ## [1.0.0-rc.3] - 2026-12-19
 
 - `BoundedTtlCache`：新增 `sliding_ttl: bool = False`（构造、`configure()` 与只读属性，命中自动续期）；`evict_under_pressure` 明晰 `ratio` 文档并新增 `include_expired: bool = True` 与 `threshold_ratio: float | None = None`。
