@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-plugins"
-version = "1.0.0"
+version = "1.1.0rc1"
 description = "Pluggable official capability bricks ([report], [excel], [pdf], [scheduler], [eval], im, gateway, safety, egress) built on TidaltoLabs Agent Core."
 readme = "README.md"
 license = "Apache-2.0"
@@ -38,37 +38,37 @@ classifiers = [
 ]
 dependencies = [
   "httpx>=0.27,<1.0",
-  "tidaltolabs-agent-protocol>=1.0.0,<2.0",
-  "tidaltolabs-agent-llm>=1.0.0,<2.0",
-  "tidaltolabs-agent-core>=1.0.0,<2.0",
+  "tidaltolabs-agent-protocol>=1.1.0rc1,<2.0",
+  "tidaltolabs-agent-llm>=1.1.0rc1,<2.0",
+  "tidaltolabs-agent-core>=1.1.0rc1,<2.0",
 ]
 
 [project.optional-dependencies]
 report = [
-  "tidaltolabs-agent-runtime>=1.0.0,<2.0",
+  "tidaltolabs-agent-runtime>=1.1.0rc1,<2.0",
   "tidaltolabs-markdown-echarts>=0.8.1,<1.0",
   "tidaltolabs-markdown-mermaid>=0.8.1,<1.0",
   "pyyaml>=6.0",
 ]
 excel = [
-  "tidaltolabs-agent-runtime>=1.0.0,<2.0",
-  "tidaltolabs-safe-sql>=1.0.0,<2.0",
+  "tidaltolabs-agent-runtime>=1.1.0rc1,<2.0",
+  "tidaltolabs-safe-sql>=1.1.0rc1,<2.0",
   "XlsxWriter>=3.2",
 ]
 pdf = [
   "tidaltolabs-morphdoc>=0.8.1,<1.0",
 ]
 scheduler = [
-  "tidaltolabs-agent-runtime>=1.0.0,<2.0",
+  "tidaltolabs-agent-runtime>=1.1.0rc1,<2.0",
 ]
 eval = [
-  "tidaltolabs-agent-eval>=1.0.0,<2.0",
+  "tidaltolabs-agent-eval>=1.1.0rc1,<2.0",
   "pyyaml>=6.0",
 ]
 all = [
-  "tidaltolabs-agent-runtime>=1.0.0,<2.0",
-  "tidaltolabs-safe-sql>=1.0.0,<2.0",
-  "tidaltolabs-agent-eval>=1.0.0,<2.0",
+  "tidaltolabs-agent-runtime>=1.1.0rc1,<2.0",
+  "tidaltolabs-safe-sql>=1.1.0rc1,<2.0",
+  "tidaltolabs-agent-eval>=1.1.0rc1,<2.0",
   "tidaltolabs-markdown-echarts>=0.8.1,<1.0",
   "tidaltolabs-markdown-mermaid>=0.8.1,<1.0",
   "tidaltolabs-morphdoc>=0.8.1,<1.0",
@@ -84,9 +84,9 @@ dev = [
   "XlsxWriter>=3.2",
   "openpyxl>=3.1",
   "pyyaml>=6.0",
-  "tidaltolabs-agent-runtime>=1.0.0,<2.0",
-  "tidaltolabs-safe-sql>=1.0.0,<2.0",
-  "tidaltolabs-agent-eval>=1.0.0,<2.0",
+  "tidaltolabs-agent-runtime>=1.1.0rc1,<2.0",
+  "tidaltolabs-safe-sql>=1.1.0rc1,<2.0",
+  "tidaltolabs-agent-eval>=1.1.0rc1,<2.0",
   "tidaltolabs-markdown-echarts>=0.8.1,<1.0",
   "tidaltolabs-markdown-mermaid>=0.8.1,<1.0",
   "tidaltolabs-morphdoc>=0.8.1,<1.0",
@@ -121,6 +121,9 @@ packages = ["src/tidaltolabs"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "infra: 需要真实 Redis/PostgreSQL 容器的集成测试",
+]
 
 [tool.coverage.run]
 source = ["tidaltolabs.agent_plugins"]

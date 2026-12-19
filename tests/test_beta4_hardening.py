@@ -816,47 +816,28 @@ async def test_hitl_security_isolation_edge_cases_and_safety_telemetry() -> None
     assert v_fo.enriched_signals["guardSource"] == "fail_open"
 
 
-@pytest.mark.asyncio
-async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """全面验证 beta6 第二轮零基审查在 safety/hitl/scheduler/pdf/report/excel/eval/im/gateway 的修复。"""
-    import time
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
-
-    from tidaltolabs.agent_core import (
-        GuardRefuse,
-        ModeAccessError,
-        RouteContinue,
-    )
-    from tidaltolabs.agent_eval.boundary import KernelBoundaryGuard
-    from tidaltolabs.agent_eval.coverage import scan_branch_calls_ast
-    from tidaltolabs.agent_eval.rules import EvalRuleEngine, EvalTraceView, RuleTurnResult
-    from tidaltolabs.agent_protocol import HitlRequestPayload, SseEventFrame, StepEndPayload, StepStartPayload
-    from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
-    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
-
-    from tidaltolabs.agent_plugins.excel.cells import sanitize_sheet_name as _sanitize_sheet_name
-    from tidaltolabs.agent_plugins.excel.granularity import _strip_sql_comments_and_literals
-    from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard, InMemoryQuotaStore
-    from tidaltolabs.agent_plugins.gateway.commands import CommandSpec, SlashCommandRouterHook
-    from tidaltolabs.agent_plugins.gateway.reconciler import GatewayQuotaReconciler
-    from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
-    from tidaltolabs.agent_plugins.im.feishu import build_feishu_process_card
-    from tidaltolabs.agent_plugins.im.sink import ThrottledCardStreamSink
-    from tidaltolabs.agent_plugins.pdf.client import PdfExportExecutor
-    from tidaltolabs.agent_plugins.report.pipeline import (
-        ReportFastRouteHook,
-        SingleReportPerTurnGateHook,
-    )
-    from tidaltolabs.agent_plugins.scheduler.capability import (
-        SchedulerCapability,
-        build_headless_schedule_trigger,
-    )
-
+def _make_b6_r2_app_ctx() -> tuple[LlmRouter, AgentRuntimeApp, AgentContext]:
+    """构造 b6 第二轮回归测试共用的最小化路由、应用与上下文。"""
     router = _build_router(lambda _r: httpx.Response(200, json={}))
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="data", system_prompt="sys"))
     ctx = app.create_context(user_id="u1", username="alice", mode="data")
+    return router, app, ctx
+
+
+@pytest.mark.asyncio
+async def test_b6_r2_safety_and_hitl_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 beta6 第二轮零基审查在 safety 与 hitl_confirm 的修复。"""
+    import time
+    from types import SimpleNamespace
+
+    from tidaltolabs.agent_core import GuardRefuse
+    from tidaltolabs.agent_protocol import HitlRequestPayload
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
+
+    from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
+
+    router, app, ctx = _make_b6_r2_app_ctx()
 
     # 1. safety: SemanticSafetyRechecker 总 deadline 拦截 + TwoStageSafetyGuardHook 覆盖 HITL 输入
     # 默认 max_concurrency=4 会并行执行 3 个 0.07s 批次并在 ~0.07s 内全部完成（低于 0.1s 总超时）；
@@ -933,6 +914,24 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
     )
     assert v_rev.kind == "continue"
 
+
+@pytest.mark.asyncio
+async def test_b6_r2_scheduler_and_pdf_fixes() -> None:
+    """验证 beta6 第二轮零基审查在 scheduler 与 pdf 的修复。"""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from tidaltolabs.agent_core import ModeAccessError
+    from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
+
+    from tidaltolabs.agent_plugins.pdf.client import PdfExportExecutor
+    from tidaltolabs.agent_plugins.scheduler.capability import (
+        SchedulerCapability,
+        build_headless_schedule_trigger,
+    )
+
+    _, app, ctx = _make_b6_r2_app_ctx()
+
     # 3. scheduler: empty prompt / invalid mode / mode access denied / strict bool & cancelled finish_reason
     class _DenyPolicy:
         def check_mode_access(self, mode: str, principal: Any) -> None:
@@ -1007,6 +1006,24 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
     )
     assert art_pdf.filename == "自定义成果.pdf"
 
+
+@pytest.mark.asyncio
+async def test_b6_r2_report_excel_and_eval_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 beta6 第二轮零基审查在 report、excel 与 eval 的修复。"""
+    from tidaltolabs.agent_core import RouteContinue
+    from tidaltolabs.agent_eval.boundary import KernelBoundaryGuard
+    from tidaltolabs.agent_eval.coverage import scan_branch_calls_ast
+    from tidaltolabs.agent_eval.rules import EvalRuleEngine, EvalTraceView, RuleTurnResult
+
+    from tidaltolabs.agent_plugins.excel.cells import sanitize_sheet_name as _sanitize_sheet_name
+    from tidaltolabs.agent_plugins.excel.granularity import _strip_sql_comments_and_literals
+    from tidaltolabs.agent_plugins.report.pipeline import (
+        ReportFastRouteHook,
+        SingleReportPerTurnGateHook,
+    )
+
+    _, app, ctx = _make_b6_r2_app_ctx()
+
     # 5. report: pdf_client=None 降级 + modes 过滤 + 空表单确认保留 locked_outline
     rpt_exec = DeepReportExecutor(execution=ReportExecutionConfig(pdf_client=None))
     monkeypatch.setattr(rpt_exec, "_complete_llm", lambda *_a, **_kw: asyncio.sleep(0, result="# 报告\n正文"))
@@ -1065,6 +1082,23 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
     assert any(v.rule == "kernel_leak" for v in b_rep.violations)
     line1_rules = [v.rule for v in b_rep.violations if v.module == "leak.py" and v.line == 1]
     assert "prompt_leak" not in line1_rules
+
+
+@pytest.mark.asyncio
+async def test_b6_r2_im_and_gateway_fixes() -> None:
+    """验证 beta6 第二轮零基审查在 im 与 gateway 的修复。"""
+    from types import SimpleNamespace
+
+    from tidaltolabs.agent_core import RouteContinue
+    from tidaltolabs.agent_protocol import SseEventFrame, StepEndPayload, StepStartPayload
+
+    from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard, InMemoryQuotaStore
+    from tidaltolabs.agent_plugins.gateway.commands import CommandSpec, SlashCommandRouterHook
+    from tidaltolabs.agent_plugins.gateway.reconciler import GatewayQuotaReconciler
+    from tidaltolabs.agent_plugins.im.feishu import build_feishu_process_card
+    from tidaltolabs.agent_plugins.im.sink import ThrottledCardStreamSink
+
+    _, app, ctx = _make_b6_r2_app_ctx()
 
     # 8. im: resolver 异常隔离 + 并发严重度不降级 + 飞书标题摘要折行
     sent_cards: list[dict[str, Any]] = []

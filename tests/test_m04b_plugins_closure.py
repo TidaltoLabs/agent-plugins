@@ -719,17 +719,9 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
 
 
 @pytest.mark.asyncio
-async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path: Any) -> None:
-    """复审回归：安全分批多窗防 5 诱饵绕过、0-TTL 缓存不驱逐活跃键、并发 drain、eval EOF flush、scheduler 与版本。"""
-    from tidaltolabs.agent_eval.runner import (
-        EvalCaseResult,
-        EvalSuiteReport,
-        suite_report_to_baseline,
-    )
-
-    from tidaltolabs.agent_plugins.pdf.client import PdfCapability
-    from tidaltolabs.agent_plugins.report.pipeline import DeepReportExecutor
-    from tidaltolabs.agent_plugins.safety.guard import SafetyCapability
+async def test_m04b_review_fixes_safety_batches_and_cache(tmp_path: Any) -> None:
+    """复审回归：安全分批多窗防 5 诱饵绕过、0-TTL 缓存不驱逐活跃键、并发 drain 与小写展开。"""
+    from tidaltolabs.agent_plugins.safety.matcher import normalize_for_safety
 
     # 1. 6000 字符含 5 处前缀诱饵窗 + 尾部真实注入：多批复核必须扫描到底并拦截（不再因单次预算耗尽截断尾部）
     matcher = AhoCorasickMatcher(["jailbreak", "evil"])
@@ -822,6 +814,43 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     await asyncio.gather(d1, d2)
     assert drained_batches == ["s1"]
 
+    _ = tmp_path
+    # 6. 第二轮复审回归：\u0130 小写展开不破索引/不绕过、SessionDebounceBatcher 混合 permanent drain 不回退
+    assert normalize_for_safety("\u0130nfo") == "info"
+    assert AhoCorasickMatcher(["abc"]).scan_spans("\u0130abc") == [(1, 4, "abc")]
+
+    async def _slow_drain_handler(_b: Any) -> None:
+        await asyncio.sleep(0.05)
+
+    mix_batcher = SessionDebounceBatcher[str](handler=_slow_drain_handler, delay_resolver=0.01)
+    await mix_batcher.schedule("s1", "x", entry_id="e1")
+    t_perm = asyncio.create_task(mix_batcher.drain(permanent=True))
+    await asyncio.sleep(0.005)
+    t_temp = asyncio.create_task(mix_batcher.drain(permanent=False))
+    await asyncio.gather(t_perm, t_temp)
+    assert mix_batcher._draining is True
+    with pytest.raises(RuntimeError):
+        await mix_batcher.schedule("s1", "z", entry_id="e3")
+
+    await s_app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_m04b_review_fixes_eval_scheduler_and_versions() -> None:
+    """复审回归：eval EOF flush、baseline llm_calls、scheduler 非整数校验、版本统一与报告文件名清洗。"""
+    from tidaltolabs.agent_eval.runner import (
+        EvalCaseResult,
+        EvalSuiteReport,
+        suite_report_to_baseline,
+    )
+
+    from tidaltolabs.agent_plugins.pdf.client import PdfCapability
+    from tidaltolabs.agent_plugins.report.pipeline import DeepReportExecutor
+    from tidaltolabs.agent_plugins.safety.guard import SafetyCapability
+
+    s_router = _mock_router(lambda _req: httpx.Response(200, json={}))
+    s_hook = TwoStageSafetyGuardHook(AhoCorasickMatcher(["jailbreak", "evil"]))
+
     # 4. Eval trace get_branch_hits(subagent_id=...) 与 RemoteSseEvalRunner EOF 无尾空行 flush + baseline llm_calls
     col = DecisionTraceCollector()
     col.branch("r_t", "route", "sub1", subagent_id="sa_1")
@@ -876,17 +905,18 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     sched_app = AgentRuntimeApp(llm=s_router)
     sched_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     sched_app.register_capability(sched_cap)
+    s_ctx = sched_app.create_context(user_id="u1", username="alice")
     s_create = sched_app.registry.get("schedule_create_job")
     assert s_create is not None
     bad_sch = await s_create.handler({"name": "j", "prompt": "p", "interval_seconds": "bad_int"}, s_ctx)
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
     pdf_c = PdfRenderClient(base_url="http://mock.pdf", http_client=httpx.AsyncClient())
-    assert ExcelExportCapability(lambda *_a: None).version == "1.0.0"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.0.0"
-    assert ReportCapability().version == "1.0.0"
-    assert SafetyCapability(s_hook).version == "1.0.0"
-    assert sched_cap.version == "1.0.0"
+    assert ExcelExportCapability(lambda *_a: None).version == "1.1.0rc1"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.1.0rc1"
+    assert ReportCapability().version == "1.1.0rc1"
+    assert SafetyCapability(s_hook).version == "1.1.0rc1"
+    assert sched_cap.version == "1.1.0rc1"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()
@@ -907,66 +937,18 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
         )
         assert "/" not in art.filename and ".." not in art.filename and ":" not in art.filename
 
-    _ = tmp_path
-    # 6. 第二轮复审回归：\u0130 小写展开不破索引/不绕过、SessionDebounceBatcher 混合 permanent drain 不回退
-    from tidaltolabs.agent_plugins.safety.matcher import normalize_for_safety
-
-    assert normalize_for_safety("\u0130nfo") == "info"
-    assert AhoCorasickMatcher(["abc"]).scan_spans("\u0130abc") == [(1, 4, "abc")]
-
-    async def _slow_drain_handler(_b: Any) -> None:
-        await asyncio.sleep(0.05)
-
-    mix_batcher = SessionDebounceBatcher[str](handler=_slow_drain_handler, delay_resolver=0.01)
-    await mix_batcher.schedule("s1", "x", entry_id="e1")
-    t_perm = asyncio.create_task(mix_batcher.drain(permanent=True))
-    await asyncio.sleep(0.005)
-    t_temp = asyncio.create_task(mix_batcher.drain(permanent=False))
-    await asyncio.gather(t_perm, t_temp)
-    assert mix_batcher._draining is True
-    with pytest.raises(RuntimeError):
-        await mix_batcher.schedule("s1", "z", entry_id="e3")
-
     await pdf_c.aclose()
     await sched_app.aclose()
-    await s_app.aclose()
 
 
 @pytest.mark.asyncio
-async def test_b6_plugins_rc_fixes() -> None:
-    """验证 b6 RC 插件修补：stash 隔离、16 字段透传、taskKind、IM 摘要、配额校验与 Eval/Scheduler 收口。"""
-    from tidaltolabs.agent_core import (
-        InMemoryDispatchPayloadStore,
-        ModeSpec,
-        ToolCallRequest,
-        ToolResult,
-    )
-    from tidaltolabs.agent_eval.models import _extract_hitl_pending_confirm
-    from tidaltolabs.agent_eval.runner import (
-        EvalCaseResult,
-        EvalSuiteReport,
-        RemoteSseEvalRunner,
-        case_result_to_rule_turn,
-    )
-    from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
-    from tidaltolabs.agent_protocol import (
-        DonePayload,
-        HitlFormField,
-        HitlRequestEventPayload,
-        SseEventFrame,
-        StepEndPayload,
-        StepStartPayload,
-    )
+async def test_b6_plugins_rc_gateway_safety_im_and_scheduler() -> None:
+    """验证 b6 RC 插件修补：配额 fail_open 校验、safety overflow、IM 摘要回填与 scheduler hitl_paused。"""
+    from tidaltolabs.agent_protocol import DonePayload, SseEventFrame, StepEndPayload, StepStartPayload
+    from tidaltolabs.agent_runtime import ScheduledJobRecord
 
-    from tidaltolabs.agent_plugins.excel import ExcelExportCapability
     from tidaltolabs.agent_plugins.gateway import DailyTurnQuotaGuard, GatewayQuotaReconciler, InMemoryQuotaStore
     from tidaltolabs.agent_plugins.im import ThrottledCardStreamSink
-    from tidaltolabs.agent_plugins.pdf import PdfCapability, PdfExportExecutor, PdfRenderClient
-    from tidaltolabs.agent_plugins.report import (
-        ReportCapability,
-        ReportFastRouteHook,
-        SingleReportPerTurnGateHook,
-    )
     from tidaltolabs.agent_plugins.safety import AhoCorasickMatcher, SafetyCheckResult, TwoStageSafetyGuardHook
     from tidaltolabs.agent_plugins.scheduler import build_headless_schedule_trigger
 
@@ -1017,6 +999,45 @@ async def test_b6_plugins_rc_fixes() -> None:
     )
     assert cards_seen[-1].steps[0].summary == "命中 42 行"
     await sink.aclose()
+
+    # 6. build_headless_schedule_trigger 遇到 hitl_paused 终态报错
+    class _HitlDoneApp:
+        async def run_turn(self, *_a: Any, **_k: Any) -> Any:
+            yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="hitl_paused"))
+
+    sched_fn = build_headless_schedule_trigger(_HitlDoneApp())  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="hitl_paused"):
+        await sched_fn(
+            ScheduledJobRecord(
+                job_uid="j_hitl",
+                name="j",
+                interval_seconds=60,
+                next_run_at=datetime.now(timezone.utc),
+                prompt="hi",
+                owner_id="u1",
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_b6_plugins_rc_delegate_stash_and_pdf_fields() -> None:
+    """验证 b6 RC 插件修补：Report Hook 契约、delegate 工具 stash 隔离与 PdfExportExecutor 16 字段透传。"""
+    from tidaltolabs.agent_core import (
+        InMemoryDispatchPayloadStore,
+        ModeSpec,
+        ToolCallRequest,
+        ToolResult,
+    )
+    from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+
+    from tidaltolabs.agent_plugins.excel import ExcelExportCapability
+    from tidaltolabs.agent_plugins.pdf import PdfCapability, PdfExportExecutor, PdfRenderClient
+    from tidaltolabs.agent_plugins.report import (
+        ReportCapability,
+        ReportFastRouteHook,
+        SingleReportPerTurnGateHook,
+    )
 
     # 4. Report Hook 显式 failure_policy 与 spec=None，直接 delegate 工具 stash 隔离
     fast_hook = ReportFastRouteHook()
@@ -1116,6 +1137,22 @@ async def test_b6_plugins_rc_fixes() -> None:
     assert req_body["headerText"] == "页眉" and req_body["includeCover"] is True
     assert req_body["paperSize"] == "Letter" and req_body["extraCss"] == "body{}"
 
+    await pdf_client.aclose()
+    await app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_b6_plugins_rc_eval_fixes() -> None:
+    """验证 b6 RC 插件修补：initial_values 回退、RemoteSseEvalRunner /runs/stream、to_dict 与 node_errors。"""
+    from tidaltolabs.agent_eval.models import _extract_hitl_pending_confirm
+    from tidaltolabs.agent_eval.runner import (
+        EvalCaseResult,
+        EvalSuiteReport,
+        RemoteSseEvalRunner,
+        case_result_to_rule_turn,
+    )
+    from tidaltolabs.agent_protocol import HitlFormField, HitlRequestEventPayload
+
     # 5. Eval 修复：initial_values 回退、RemoteSseEvalRunner /runs/stream、to_dict、node_errors 透传
     t_name, t_args = _extract_hitl_pending_confirm(
         HitlRequestEventPayload(
@@ -1171,26 +1208,3 @@ async def test_b6_plugins_rc_fixes() -> None:
     ).to_dict()
     assert suite_dict["results"][0]["completionTokens"] == 7
     assert suite_dict["results"][0]["nodeErrors"] == [{"node": "E1", "err": "boom"}]
-
-    # 6. build_headless_schedule_trigger 遇到 hitl_paused 终态报错
-    class _HitlDoneApp:
-        async def run_turn(self, *_a: Any, **_k: Any) -> Any:
-            yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="hitl_paused"))
-
-    sched_fn = build_headless_schedule_trigger(_HitlDoneApp())  # type: ignore[arg-type]
-    from tidaltolabs.agent_runtime import ScheduledJobRecord
-
-    with pytest.raises(RuntimeError, match="hitl_paused"):
-        await sched_fn(
-            ScheduledJobRecord(
-                job_uid="j_hitl",
-                name="j",
-                interval_seconds=60,
-                next_run_at=datetime.now(timezone.utc),
-                prompt="hi",
-                owner_id="u1",
-            )
-        )
-
-    await pdf_client.aclose()
-    await app.aclose()

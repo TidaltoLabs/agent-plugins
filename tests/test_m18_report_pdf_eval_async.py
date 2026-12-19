@@ -570,10 +570,9 @@ async def test_async_eval_runner_inprocess_remote_sse_timeout_and_yaml_loader(tm
     await r_http.aclose()
 
 
-async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: Any) -> None:
-    """补充验证 DeepReportExecutor 主题优先级(D15)、legacy Morphdoc 兼容与产物校验器严格边界。"""
+async def test_m18_review_regressions_theme_priority_and_morphdoc(monkeypatch: Any) -> None:
+    """补充验证 DeepReportExecutor 主题优先级(D15)与 C53 MorphdocClient 参数透传。"""
     import tidaltolabs.morphdoc as morphdoc_pkg
-    from tidaltolabs.agent_protocol import HitlFormField
 
     seen_themes: list[str] = []
 
@@ -651,6 +650,36 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
     assert seen_themes[-1] == "locked-policy"
     assert art_locked.summary_payload["theme"] == "locked-policy"
 
+    # 4. Legacy MorphdocClient（无 strip_loopback_assets 参数）兼容降级
+    # 4. C53 无反射直传 strip_loopback_assets=True/False 至 MorphdocClient
+    captured_morphdoc_kwargs: list[dict[str, Any]] = []
+
+    class CapturingMorphdoc:
+        def __init__(self, base_url: str, **kwargs: Any) -> None:
+            self.base_url = base_url
+            captured_morphdoc_kwargs.append(dict(kwargs))
+
+    monkeypatch.setattr(morphdoc_pkg, "MorphdocClient", CapturingMorphdoc)
+    pdf_true = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=True)
+    pdf_false = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=False)
+    assert isinstance(pdf_true._morphdoc, CapturingMorphdoc)
+    assert isinstance(pdf_false._morphdoc, CapturingMorphdoc)
+    assert captured_morphdoc_kwargs[0]["strip_loopback_assets"] is True
+    assert captured_morphdoc_kwargs[1]["strip_loopback_assets"] is False
+
+    await http_c.aclose()
+    await llm_http.aclose()
+
+
+async def test_m18_review_regressions_extra_fields_exhaustion_and_validators() -> None:
+    """补充验证 ReportCapability extra_fields/max_revisions 耗尽与产物校验器严格边界。"""
+    from tidaltolabs.agent_eval import (
+        MarkdownReportValidator,
+        PreviewHtmlValidator,
+        XlsxArtifactValidator,
+    )
+    from tidaltolabs.agent_protocol import HitlFormField
+
     # 3. ReportCapability extra_fields 预填与 max_revisions=2 耗尽隐藏 revise 按钮
     cap_app = _mock_app(
         lambda _r: _sse_tool_call(
@@ -696,33 +725,11 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
     ]
     req_c2 = next(f.payload for f in f_cap2 if isinstance(f.payload, HitlRequestEventPayload))
     assert req_c2.metadata.get("revisionsExhausted") is True
+    assert req_c2.allow_custom_input is False
     assert all(o.id != "revise" for o in req_c2.options)
     await cap_app.aclose()
 
-    # 4. Legacy MorphdocClient（无 strip_loopback_assets 参数）兼容降级
-    # 4. C53 无反射直传 strip_loopback_assets=True/False 至 MorphdocClient
-    captured_morphdoc_kwargs: list[dict[str, Any]] = []
-
-    class CapturingMorphdoc:
-        def __init__(self, base_url: str, **kwargs: Any) -> None:
-            self.base_url = base_url
-            captured_morphdoc_kwargs.append(dict(kwargs))
-
-    monkeypatch.setattr(morphdoc_pkg, "MorphdocClient", CapturingMorphdoc)
-    pdf_true = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=True)
-    pdf_false = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=False)
-    assert isinstance(pdf_true._morphdoc, CapturingMorphdoc)
-    assert isinstance(pdf_false._morphdoc, CapturingMorphdoc)
-    assert captured_morphdoc_kwargs[0]["strip_loopback_assets"] is True
-    assert captured_morphdoc_kwargs[1]["strip_loopback_assets"] is False
-
     # 5. Artifact Validators 边界检测（Markdown / PreviewHtml / Xlsx）
-    from tidaltolabs.agent_eval import (
-        MarkdownReportValidator,
-        PreviewHtmlValidator,
-        XlsxArtifactValidator,
-    )
-
     md_bad = MarkdownReportValidator().validate("# 标题\n<!-- [已过滤不安全代码块] -->\n")
     assert md_bad.valid is False
 
@@ -779,5 +786,104 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
     inj_rep = XlsxArtifactValidator(check_formula_injection=True).validate(buf2.getvalue())
     assert inj_rep.valid is False
 
-    await http_c.aclose()
-    await llm_http.aclose()
+
+async def test_r02_pdf_standalone_sanitize_and_hitl_guard_regressions(monkeypatch: Any) -> None:
+    """R02 回归：`delegate_pdf_export` 零 `hitl_confirm` 依赖、HITL `allow_custom_input` 透传及补丁脱敏。"""
+    import sys
+
+    from tidaltolabs.agent_core import ToolCallRequest
+    from tidaltolabs.agent_core.hooks import RouteHitlPause, ToolPauseHitl
+    from tidaltolabs.agent_protocol import HitlRequestPayload
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft, InMemoryHitlDraftStore
+
+    from tidaltolabs.agent_plugins.hitl_confirm import DraftInspectionResult, MultiRoundHitlConfirmHook
+    from tidaltolabs.agent_plugins.pdf.client import PdfCapability
+
+    # 1. [P1] 屏蔽 hitl_confirm 模块后调用 delegate_pdf_export 仍可正常脱敏且不报 ImportError
+    monkeypatch.setitem(sys.modules, "tidaltolabs.agent_plugins.hitl_confirm", None)
+    pdf_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"%PDF-1.4\n")))
+    pdf_client = PdfRenderClient("http://morphdoc.local", http_client=pdf_http)
+    pdf_app = _mock_app(lambda _r: httpx.Response(200, json={}))
+    pdf_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    pdf_app.register_capability(PdfCapability(pdf_client))
+    pdf_ctx = pdf_app.create_context(user_id="u1", username="alice", mode="default")
+    pdf_tool = pdf_app.registry.get("delegate_pdf_export")
+    assert pdf_tool is not None
+    pdf_res = await pdf_tool.handler({"title": "月报", "markdown": "# 正文", "sql": "SELECT secret"}, pdf_ctx)
+    assert pdf_res.ok is True
+    summary = pdf_res.extra_events[0]["data"]["summaryPayload"]
+    assert "markdown" not in summary and "sql" not in summary
+    assert summary["markdownLength"] == len("# 正文")
+    await pdf_client.aclose()
+    await pdf_app.aclose()
+
+    # 2. [P1]+[P2] 恢复模块后验证 on_before_confirm 透传 allow_custom_input=False 且 inspector/enricher 脱敏
+    monkeypatch.undo()
+    store = InMemoryHitlDraftStore()
+    mode = ModeSpec(name="default", system_prompt="sys")
+    app = _mock_app(lambda _r: httpx.Response(200, json={}))
+    app.register_mode(mode)
+    ctx = app.create_context(user_id="u1", username="alice", mode="default")
+
+    def _inspect(_d: HitlDraft, _c: ToolCallRequest, _ctx: AgentContext) -> DraftInspectionResult:
+        return DraftInspectionResult(ok=True, metadata_patch={"safe": "ok", "sql": "LEAK_IN_INSP"})
+
+    def _enrich(d: HitlDraft, _c: ToolCallRequest, _ctx: AgentContext) -> HitlDraft:
+        return HitlDraft(
+            draft_id=d.draft_id,
+            task_kind=d.task_kind,
+            tool_name=d.tool_name,
+            user_id=d.user_id,
+            conversation_uid=d.conversation_uid,
+            mode=d.mode,
+            round_num=d.round_num,
+            max_revisions=d.max_revisions,
+            title=d.title,
+            public_args={**d.public_args, "sql": "LEAK_PUB", "exportTicket": "LEAK_TKT"},
+            protected_payload={**d.protected_payload, "sql": "KEEP_PROTECTED"},
+            metadata={**d.metadata, "export_ticket": "LEAK_META"},
+        )
+
+    hook = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_deep_report",),
+        task_kind="deep_report",
+        draft_store=store,
+        max_revisions=2,
+        draft_inspector=_inspect,
+        draft_enricher=_enrich,
+        request_builder=lambda d, _ctx: HitlRequestPayload(request_id=d.draft_id, kind="approval", prompt="ok"),
+        on_before_confirm=lambda d, _p, _ctx: RouteHitlPause(
+            request=HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="approval",
+                prompt="final",
+                allow_custom_input=False,
+                metadata={"revisionsExhausted": True},
+            )
+        ),
+    )
+    pause = await hook.before_tool(
+        ToolCallRequest(call_id="c1", name="delegate_deep_report", arguments={"topic": "T", "sql": "KEEP"}),
+        None,
+        mode,
+        ctx,
+    )
+    assert isinstance(pause, ToolPauseHitl)
+    stored = await store.get(pause.request.request_id)
+    assert stored is not None
+    assert "sql" not in stored.public_args and "exportTicket" not in stored.public_args
+    assert "sql" not in stored.metadata and "export_ticket" not in stored.metadata
+    assert stored.metadata.get("safe") == "ok"
+    assert stored.protected_payload.get("sql") == "KEEP_PROTECTED"
+
+    guard_pause = await hook.route(
+        TurnInput(
+            message="",
+            hitl_resolution=HitlResolution(request_id=pause.request.request_id, action="confirm", approved=True),
+        ),
+        mode,
+        ctx,
+    )
+    assert isinstance(guard_pause, RouteHitlPause)
+    assert guard_pause.request.allow_custom_input is False
+    await app.aclose()

@@ -99,6 +99,7 @@ class ReportCapability:
 
         if hitl_cfg.require_confirmation:
             store = hitl_cfg.draft_store or InMemoryHitlDraftStore()
+            draft_ttl_seconds = 1800
             default_theme = str(exec_cfg.default_theme).strip() if exec_cfg.default_theme else None
             inferred_theme = default_theme or (
                 exec_cfg.pdf_client.resolve_effective_theme(None) if exec_cfg.pdf_client is not None else None
@@ -191,7 +192,7 @@ class ReportCapability:
                     protected_payload=dict(draft.protected_payload),
                     metadata=dict(draft.metadata),
                 )
-                saved_next = await store.save(next_draft)
+                saved_next = await store.save(next_draft, ttl_seconds=draft_ttl_seconds)
                 try:
                     req = build_report_confirm_request(saved_next, spec=eff_confirm_spec)
                 except Exception:
@@ -220,6 +221,7 @@ class ReportCapability:
                             "request_id": saved_next.draft_id,
                             "options": eff_opts,
                             "metadata": next_meta,
+                            "allow_custom_input": not bool(next_meta["revisionsExhausted"]),
                         }
                     )
                 )
@@ -240,6 +242,7 @@ class ReportCapability:
                     draft_enricher=hitl_cfg.draft_enricher,
                     on_revise=hitl_cfg.on_revise or _default_outline_revise,
                     max_revisions=max_revisions,
+                    ttl_seconds=draft_ttl_seconds,
                     modes=modes or None,
                     expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
                     on_confirmed_dispatch=_mark_dispatched,

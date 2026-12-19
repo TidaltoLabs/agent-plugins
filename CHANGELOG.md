@@ -2,7 +2,7 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
-## [Unreleased]
+## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更
 - **删除兼容垫片与空 extras**：物理删除 `tidaltolabs.agent_plugins.eval` 垫片目录；移除 `hitl_confirm.py` 中对 `HitlDraft` / `HitlDraftStore` / `InMemoryHitlDraftStore` / `RedisHitlDraftStore` 的转发与重导出（统一从 `tidaltolabs.agent_runtime.hitl_store` 导入）；删除 `pyproject.toml` 中的 `im = []`、`gateway = []`、`safety = []` 三个空 extras。

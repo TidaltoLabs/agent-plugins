@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Any
 
 import httpx
 from tidaltolabs.agent_core import (
@@ -96,8 +97,74 @@ def _build_scripted_llm(script: list[list[dict[str, object]]]) -> LlmRouter:
     return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
+def _tool_call_round(*calls: tuple[str, str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """构造单轮 LLM 工具调用流式 chunk 列表。"""
+    return [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": idx,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args)},
+                            }
+                            for idx, (call_id, name, args) in enumerate(calls)
+                        ]
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+
+
+def _text_stop_round(text: str) -> list[dict[str, Any]]:
+    """构造单轮 LLM 文本收尾 chunk 列表。"""
+    return [{"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}]
+
+
+def _build_full_assembly_scripted_llm() -> LlmRouter:
+    """构造全量装配测试所需的多轮脚本化 LLM 路由器。"""
+    return _build_scripted_llm(
+        [
+            # 第 1 次：LLM 通过工具调用 delegate_deep_report（测试 5 参 Hook 无 TypeError 且不重复发帧）
+            _tool_call_round(
+                ("call_rpt_1", "delegate_deep_report", {"title": "Q4稳定性分析", "topic": "网关与星环稳定性"})
+            ),
+            # 第 2 次：工具观察回传后 LLM 正常收尾
+            _text_stop_round("深度报告已进入后台流水线处理。"),
+            # 第 3 次（下一轮会话）：连续调用两次相同标题的 delegate_pdf_export
+            _tool_call_round(
+                ("call_pdf_1", "delegate_pdf_export", {"title": "月报", "markdown": "# 1月月报"}),
+                ("call_pdf_2", "delegate_pdf_export", {"title": "月报", "markdown": "# 1月月报-修订版"}),
+            ),
+            _text_stop_round("两份同标题 PDF 任务已分别提交。"),
+            # 第 5 次（第三轮会话）：调用高风险写工具 schedule_create_job -> 首轮被 RiskApprovalBeforeToolHook 拦截暂停
+            _tool_call_round(
+                (
+                    "call_sched_1",
+                    "schedule_create_job",
+                    {"name": "每日巡检", "prompt": "巡检服务状态", "interval_seconds": 60},
+                )
+            ),
+            # 第 6 次（第四轮携带 HitlResolution 恢复）：再次调用 schedule_create_job，此时应单轮放行落库
+            _tool_call_round(
+                (
+                    "call_sched_2",
+                    "schedule_create_job",
+                    {"name": "每日巡检", "prompt": "巡检服务状态", "interval_seconds": 60},
+                )
+            ),
+            _text_stop_round("已按您的确认创建每日巡检定时任务。"),
+        ]
+    )
+
+
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0rc1"
 
     pdf_http = httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -107,123 +174,7 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     pdf_client = PdfRenderClient("http://pdf.local", http_client=pdf_http)
     schedule_store = InMemoryScheduleStore()
 
-    scripted_llm = _build_scripted_llm(
-        [
-            # 第 1 次：LLM 通过工具调用 delegate_deep_report（测试 5 参 Hook 无 TypeError 且不重复发帧）
-            [
-                {
-                    "choices": [
-                        {
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_rpt_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "delegate_deep_report",
-                                            "arguments": json.dumps(
-                                                {"title": "Q4稳定性分析", "topic": "网关与星环稳定性"}
-                                            ),
-                                        },
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                },
-                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-            ],
-            # 第 2 次：工具观察回传后 LLM 正常收尾
-            [{"choices": [{"delta": {"content": "深度报告已进入后台流水线处理。"}, "finish_reason": "stop"}]}],
-            # 第 3 次（下一轮会话）：连续调用两次相同标题的 delegate_pdf_export
-            [
-                {
-                    "choices": [
-                        {
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_pdf_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "delegate_pdf_export",
-                                            "arguments": json.dumps({"title": "月报", "markdown": "# 1月月报"}),
-                                        },
-                                    },
-                                    {
-                                        "index": 1,
-                                        "id": "call_pdf_2",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "delegate_pdf_export",
-                                            "arguments": json.dumps({"title": "月报", "markdown": "# 1月月报-修订版"}),
-                                        },
-                                    },
-                                ]
-                            }
-                        }
-                    ]
-                },
-                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-            ],
-            [{"choices": [{"delta": {"content": "两份同标题 PDF 任务已分别提交。"}, "finish_reason": "stop"}]}],
-            # 第 5 次（第三轮会话）：调用高风险写工具 schedule_create_job -> 首轮被 RiskApprovalBeforeToolHook 拦截暂停
-            [
-                {
-                    "choices": [
-                        {
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_sched_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "schedule_create_job",
-                                            "arguments": json.dumps(
-                                                {"name": "每日巡检", "prompt": "巡检服务状态", "interval_seconds": 60}
-                                            ),
-                                        },
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                },
-                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-            ],
-            # 第 6 次（第四轮携带 HitlResolution 恢复）：再次调用 schedule_create_job，此时应单轮放行落库
-            [
-                {
-                    "choices": [
-                        {
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_sched_2",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "schedule_create_job",
-                                            "arguments": json.dumps(
-                                                {"name": "每日巡检", "prompt": "巡检服务状态", "interval_seconds": 60}
-                                            ),
-                                        },
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                },
-                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-            ],
-            [{"choices": [{"delta": {"content": "已按您的确认创建每日巡检定时任务。"}, "finish_reason": "stop"}]}],
-        ]
-    )
-
-    app = AgentRuntimeApp(llm=scripted_llm)
+    app = AgentRuntimeApp(llm=_build_full_assembly_scripted_llm())
     app.register_mode(
         ModeSpec(
             name="assistant",

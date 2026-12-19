@@ -490,7 +490,7 @@ class PdfCapability:
             if ctx.dispatch_payload_store is not None:
                 await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
             # P0-14：无论有无 stash store，公开摘要与 ToolResult.data 均递归脱敏并剥离原始 markdown 改记 markdownLength
-            from tidaltolabs.agent_plugins.hitl_confirm import DEFAULT_PROTECTED_ARG_KEYS, strip_protected_dict_keys
+            from tidaltolabs.agent_plugins._sanitize import DEFAULT_PROTECTED_ARG_KEYS, strip_protected_dict_keys
 
             sanitized_exec = strip_protected_dict_keys(
                 exec_payload,

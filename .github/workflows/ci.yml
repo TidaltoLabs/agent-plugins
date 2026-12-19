@@ -50,9 +50,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --all-packages --all-extras
-      - run: uv run --extra dev pytest -q
+      - run: uv run --extra dev pytest -m "not infra" -q
       - working-directory: packages/agent-eval
-        run: uv run --extra dev pytest -q
+        run: uv run --extra dev pytest -m "not infra" -q
 
   coverage-and-isolation:
     name: Coverage (>=85%) & Minimal Import Smoke
@@ -65,10 +65,10 @@ jobs:
           python-version: '3.12'
       - run: uv sync --all-packages --all-extras
       - name: Coverage tidaltolabs-agent-plugins
-        run: uv run --extra dev pytest --cov=tidaltolabs.agent_plugins --cov-report=term-missing --cov-fail-under=85 -q
+        run: uv run --extra dev pytest -m "not infra" --cov=tidaltolabs.agent_plugins --cov-report=term-missing --cov-fail-under=85 -q
       - name: Coverage tidaltolabs-agent-eval
         working-directory: packages/agent-eval
-        run: uv run --extra dev pytest --cov=tidaltolabs.agent_eval --cov-report=term-missing --cov-fail-under=85 -q
+        run: uv run --extra dev pytest -m "not infra" --cov=tidaltolabs.agent_eval --cov-report=term-missing --cov-fail-under=85 -q
       - name: Minimal isolation smoke (no agent-runtime in base plugins or eval)
         run: |
           uv build --out-dir dist-smoke/plugins
@@ -77,3 +77,43 @@ jobs:
           EVL_WHL=$(ls dist-smoke/eval/*.whl | head -n 1)
           uv run --isolated --no-project --refresh --with "$PLG_WHL" python -c "import sys, tidaltolabs.agent_plugins as p; from tidaltolabs.agent_plugins.im import FeishuProcessCardRenderer; assert 'tidaltolabs.agent_runtime' not in sys.modules; print('plugins-min ok:', p.__version__, FeishuProcessCardRenderer)"
           uv run --isolated --no-project --refresh --with "$EVL_WHL" python -c "import sys, tidaltolabs.agent_eval as e; assert 'tidaltolabs.agent_runtime' not in sys.modules; print('eval-min ok:', e.GoldenEvalRunner)"
+
+  infra-tests:
+    name: Infra Tests (Redis 7 & PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agent_test
+          POSTGRES_PASSWORD: agent_test
+          POSTGRES_DB: agent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent_test -d agent_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      TEST_POSTGRES_URL: postgresql+asyncpg://agent_test:agent_test@127.0.0.1:5432/agent_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - run: uv sync --all-packages --all-extras
+      - run: uv pip install --python .venv/bin/python "redis>=5.0" "asyncpg>=0.29"
+      - name: Run real Redis 7 & PostgreSQL 16 tests
+        run: uv run --no-sync --extra dev pytest -m infra -v

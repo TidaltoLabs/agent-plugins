@@ -555,8 +555,8 @@ async def test_remote_http_sse_transport_two_stage_and_auth_refresh() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
-    """验证 RC2：企业信封解包、富 SSE 载荷采集、interrupted/expired 终态、模板下载与 RemoteSseEvalRunner 两段式。"""
+async def test_rc2_envelope_unwrap_and_rich_sse_telemetry() -> None:
+    """验证 RC2：企业信封解包、富 SSE 载荷采集与 interrupted 终态产物下载。"""
     from tidaltolabs.agent_eval.runner import EvalCase, RemoteSseEvalRunner
 
     def _handler(req: httpx.Request) -> httpx.Response:
@@ -613,7 +613,26 @@ async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
     assert len(res.telemetry["evidenceTables"]) == 1
     assert "citations" in res.telemetry["evidenceMeta"]
 
-    # 验证 EOF 无尾空行冲刷、expired 终态、run_id_extractor 返回 None 安全拦截与 401 刷新重试
+    runner = RemoteSseEvalRunner(
+        "https://env.local",
+        http_client=hc,
+        start_run_path="/api/runs",
+        stream_run_path="/api/runs/{run_id}/stream",
+        response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
+        headers_provider=lambda: {"Authorization": "Bearer ok"},
+    )
+    rep = await runner.run([EvalCase(case_id="env_sync", prompt="hi", mode="data", expected_substrings=("完成",))])
+    assert rep.passed == 1
+    assert rep.results[0].telemetry["thinkingText"] == "分析中"
+    assert len(rep.results[0].telemetry["charts"]) == 1
+    await hc.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rc2_eof_flush_401_retry_and_missing_run_id() -> None:
+    """验证 RC2：EOF 无尾空行冲刷、expired 终态、run_id_extractor 返回 None 安全拦截与 401 刷新重试。"""
+    from tidaltolabs.agent_eval.runner import EvalCase, RemoteSseEvalRunner
+
     auth_calls = 0
 
     def _tok_provider() -> dict[str, str]:
@@ -680,19 +699,11 @@ async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
     assert auth_calls >= 3
     await hc_edge.aclose()
 
-    runner = RemoteSseEvalRunner(
-        "https://env.local",
-        http_client=hc,
-        start_run_path="/api/runs",
-        stream_run_path="/api/runs/{run_id}/stream",
-        response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
-        headers_provider=lambda: {"Authorization": "Bearer ok"},
-    )
-    rep = await runner.run([EvalCase(case_id="env_sync", prompt="hi", mode="data", expected_substrings=("完成",))])
-    assert rep.passed == 1
-    assert rep.results[0].telemetry["thinkingText"] == "分析中"
-    assert len(rep.results[0].telemetry["charts"]) == 1
-    await hc.aclose()
+
+@pytest.mark.asyncio
+async def test_rc2_path_template_validation_and_two_phase_download() -> None:
+    """验证 RC2：构造期路径模板校验、转义花括号对称解码与两段式下载模板端到端生效。"""
+    from tidaltolabs.agent_eval.runner import EvalCase, RemoteSseEvalRunner
 
     # 构造期非法路径模板占位符/格式说明符/语法错误立即抛 ValueError
     with pytest.raises(ValueError, match="task_status_path"):
