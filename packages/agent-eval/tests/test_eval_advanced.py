@@ -693,3 +693,66 @@ async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
     assert rep.results[0].telemetry["thinkingText"] == "分析中"
     assert len(rep.results[0].telemetry["charts"]) == 1
     await hc.aclose()
+
+    # 构造期非法路径模板占位符/格式说明符/语法错误立即抛 ValueError
+    with pytest.raises(ValueError, match="task_status_path"):
+        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{bad_var}")
+    with pytest.raises(ValueError, match="task_status_path"):
+        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{task_uid:{width}}")
+    with pytest.raises(ValueError, match="task_status_path"):
+        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{task_uid!s}")
+    with pytest.raises(ValueError, match="task_status_path"):
+        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{unclosed")
+    with pytest.raises(ValueError, match="start_run_path"):
+        RemoteHttpSseEvalTransport("https://env.local", start_run_path="/runs/{run_id}")
+    with pytest.raises(ValueError, match="stream_run_path"):
+        RemoteHttpSseEvalTransport("https://env.local", stream_run_path="/runs/{unknown}/stream")
+    with pytest.raises(ValueError, match="artifact_download_path"):
+        RemoteHttpSseEvalTransport("https://env.local", artifact_download_path="/artifacts/{bad_id}")
+
+    # 验证两段式 {conversation_uid} + {run_id} 以及 {task_uid} 下载模板均端到端生效
+    seen_urls: list[str] = []
+
+    def _two_phase_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url.path))
+        if request.method == "POST" and request.url.path == "/conv/c_tp/runs":
+            return httpx.Response(200, json={"run_id": "r_tp"})
+        if request.method == "GET" and request.url.path == "/conv/c_tp/runs/r_tp/stream":
+            sse = (
+                'event: async_task_created\n'
+                'data: {"seq":1,"taskUid":"t_tp","taskType":"pdf","title":"报告","status":"queued"}\n\n'
+                'event: done\ndata: {"seq":2,"finishReason":"stop","usage":{}}\n\n'
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+        if request.method == "GET" and request.url.path == "/tasks/t_tp":
+            return httpx.Response(
+                200,
+                json={"taskUid": "t_tp", "status": "succeeded", "artifact": {"filename": "a.pdf"}},
+            )
+        if request.method == "GET" and request.url.path == "/tasks/t_tp/artifact":
+            return httpx.Response(200, content=b"%PDF-1.7")
+        return httpx.Response(404)
+
+    tp_hc = httpx.AsyncClient(transport=httpx.MockTransport(_two_phase_handler))
+    tp_transport = RemoteHttpSseEvalTransport(
+        "https://env.local",
+        http_client=tp_hc,
+        start_run_path="/conv/{conversation_uid}/runs",
+        stream_run_path="/conv/{conversation_uid}/runs/{run_id}/stream",
+        task_status_path="/tasks/{task_uid}",
+        artifact_download_path="/tasks/{task_uid}/artifact",
+        poll_interval_seconds=0.01,
+    )
+    tp_res = await tp_transport.execute_case(
+        AsyncEvalCase(case_id="tp1", turns=("gen",), mode="data", conversation_uid="c_tp")
+    )
+    await tp_hc.aclose()
+    # 验证同时传入 task_uid 与无 artifactUid/storageKey 时可正常下载
+    assert tp_res.artifact_bytes == b"%PDF-1.7", f"failures={tp_res.failure_reasons} seen={seen_urls}"
+    assert tp_res.task_status == "succeeded"
+    assert seen_urls == [
+        "/conv/c_tp/runs",
+        "/conv/c_tp/runs/r_tp/stream",
+        "/tasks/t_tp",
+        "/tasks/t_tp/artifact",
+    ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import ssl
+import string
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -34,6 +35,27 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_eval.artifacts import ArtifactValidationReport
 from tidaltolabs.agent_eval.runner import EvalCaseResult, EvalSuiteReport
+
+
+def _validate_path_template(param_name: str, template: str, allowed_fields: frozenset[str]) -> None:
+    """在构造期严格校验 URL 路径模板占位符，仅允许白名单裸变量名，拒绝格式说明符/转换标记与语法错误。"""
+    formatter = string.Formatter()
+    try:
+        parsed = list(formatter.parse(template))
+    except ValueError as exc:
+        raise ValueError(f"{param_name} 路径模板语法非法: {exc}") from exc
+    for _literal, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if format_spec or conversion:
+            raise ValueError(
+                f"{param_name} 占位符 {{{field_name}}} 不允许使用格式说明符或转换标记"
+            )
+        if field_name not in allowed_fields:
+            allowed = ", ".join(sorted(allowed_fields))
+            raise ValueError(
+                f"{param_name} 含非法占位符 {{{field_name}}}，仅允许: {allowed}"
+            )
 
 
 @runtime_checkable
@@ -593,6 +615,20 @@ class RemoteHttpSseEvalTransport:
             if stream_run_path
             else None
         )
+        _validate_path_template("task_status_path", self._task_status_path, frozenset({"task_uid"}))
+        _validate_path_template(
+            "artifact_download_path",
+            self._artifact_download_path,
+            frozenset({"storage_key", "artifact_uid", "task_uid"}),
+        )
+        if self._start_run_path is not None:
+            _validate_path_template(
+                "start_run_path", self._start_run_path, frozenset({"conversation_uid"})
+            )
+        if self._stream_run_path is not None:
+            _validate_path_template(
+                "stream_run_path", self._stream_run_path, frozenset({"run_id", "conversation_uid"})
+            )
         self._run_id_extractor = run_id_extractor
         self._response_unwrapper = response_unwrapper
         self._owns_client = http_client is None
@@ -680,7 +716,8 @@ class RemoteHttpSseEvalTransport:
             stream_json: Mapping[str, Any] | None = body
 
             if self._start_run_path is not None and self._stream_run_path is not None:
-                start_url = f"{self._base_url}{self._start_run_path}"
+                start_path = self._start_run_path.format(conversation_uid=conv_uid)
+                start_url = f"{self._base_url}{start_path}"
                 start_resp = await self._request_with_auth_retry("POST", start_url, json_body=body)
                 if start_resp.status_code >= 400:
                     failures.append(f"HTTP 状态异常: {start_resp.status_code}")
@@ -698,10 +735,9 @@ class RemoteHttpSseEvalTransport:
                 if not extracted_id:
                     failures.append("两段式启动端点未返回有效的 run_id")
                     return None
-                suffix = (
-                    self._stream_run_path.format(run_id=extracted_id)
-                    if "{run_id}" in self._stream_run_path
-                    else self._stream_run_path
+                suffix = self._stream_run_path.format(
+                    run_id=extracted_id,
+                    conversation_uid=conv_uid,
                 )
                 stream_method = "GET"
                 stream_url = f"{self._base_url}{suffix}"
@@ -868,7 +904,7 @@ class RemoteHttpSseEvalTransport:
                     (not need_storage or bool(storage_key))
                     and (not need_artifact_uid or bool(artifact_uid))
                     and (not need_task_uid or bool(task_uid))
-                    and (bool(storage_key) or bool(artifact_uid))
+                    and (bool(storage_key) or bool(artifact_uid) or (need_task_uid and bool(task_uid)))
                 )
                 if can_download:
                     dl_path = self._artifact_download_path.format(**template_values)

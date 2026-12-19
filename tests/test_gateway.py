@@ -349,3 +349,59 @@ def test_bounded_ttl_cache_control_plane_rc2() -> None:
     now = 125.0
     assert cache.evict_expired() == 2
     assert cache.stats()["size"] == 0
+
+    # 验证 sliding_ttl 命中自动续期与 include_expired / threshold_ratio
+    t = 200.0
+    sc: BoundedTtlCache[str, int] = BoundedTtlCache(
+        max_entries=5,
+        ttl_seconds=10.0,
+        high_memory_ratio=0.95,
+        sliding_ttl=True,
+        clock=lambda: t,
+    )
+    assert sc.sliding_ttl is True
+    sc.set("a", 1)
+    t = 208.0
+    assert sc.get("a") == 1  # 续期至 218.0
+    t = 215.0
+    assert sc.get("a") == 1  # 仍有效并续期至 225.0
+    sc.configure(sliding_ttl=False)
+    assert sc.sliding_ttl is False
+    sc.set("b", 2, ttl_seconds=1.0)
+    sc.set("c", 3, ttl_seconds=50.0)
+    t = 217.0
+    # include_expired=False 时仅计入高压 LRU 驱逐数（不触发过期清理），且 threshold_ratio 覆盖默认 0.95
+    # 当前 LRU 序为 ["a"(未过期), "b"(已过期), "c"(未过期)]，故弹出最旧活跃 "a"，保留 "b" 与 "c"
+    assert sc.evict_under_pressure(ratio=0.8, threshold_ratio=0.75, batch_size=1, include_expired=False) == 1
+    assert "a" not in sc._entries and "b" in sc._entries and "c" in sc._entries
+    # 低于 threshold_ratio 时不触发驱逐且不清理已过期条目
+    assert sc.evict_under_pressure(ratio=0.5, threshold_ratio=0.75, include_expired=False) == 0
+    assert "b" in sc._entries
+    # protect_recent 保护最近条目
+    assert (
+        sc.evict_under_pressure(
+            ratio=0.99,
+            threshold_ratio=0.75,
+            protect_recent=1,
+            batch_size=5,
+            include_expired=False,
+        )
+        == 1
+    )
+    assert "c" in sc._entries and "b" not in sc._entries
+    # sliding_ttl=False 后命中不再续期
+    sc.set("d", 4)
+    t = 223.0
+    assert sc.get("d") == 4
+    t = 228.0
+    assert sc.get("d") is None
+    # ttl_seconds == 0 时 sliding_ttl=True 不应把永不过期条目改为立即过期
+    sc_zero: BoundedTtlCache[str, int] = BoundedTtlCache(
+        max_entries=5,
+        ttl_seconds=0.0,
+        sliding_ttl=True,
+        clock=lambda: t,
+    )
+    sc_zero.set("z", 99)
+    t = 9999.0
+    assert sc_zero.get("z") == 99

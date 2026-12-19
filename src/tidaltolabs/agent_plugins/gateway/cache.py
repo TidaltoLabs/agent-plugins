@@ -46,7 +46,13 @@ def read_cgroup_memory_ratio() -> float | None:
 
 
 class BoundedTtlCache(Generic[K, V]):
-    """线程/单进程安全有界 LRU + TTL 缓存，可在容器内存高水位时主动减半收缩容量。"""
+    """线程/单进程安全有界 LRU + TTL 缓存，可在容器内存高水位时主动减半收缩容量。
+
+    说明：
+    - `sliding_ttl=True` 时，命中 `get()` 按当前默认 `ttl_seconds` 续期（`ttl_seconds == 0` 时不续期）；
+    - `evict_under_pressure(..., include_expired=False)` 会跳过过期预清理，此时若队列中仍混有已过期条目，
+      其仍参与 `protect_recent` / `batch_size` / LRU 顺序计算。
+    """
 
     def __init__(
         self,
@@ -57,6 +63,7 @@ class BoundedTtlCache(Generic[K, V]):
         memory_ratio_reader: Callable[[], float | None] | None = None,
         memory_check_interval_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
+        sliding_ttl: bool = False,
     ) -> None:
         self._max_entries = max(1, int(max_entries))
         self._ttl_seconds = max(0.0, float(ttl_seconds))
@@ -68,6 +75,7 @@ class BoundedTtlCache(Generic[K, V]):
             float(default_interval if memory_check_interval_seconds is None else memory_check_interval_seconds),
         )
         self._clock = clock or time.monotonic
+        self._sliding_ttl = bool(sliding_ttl)
         self._lock = threading.RLock()
         self._last_mem_check_at: float | None = None
         self._last_mem_ratio: float | None = None
@@ -140,6 +148,12 @@ class BoundedTtlCache(Generic[K, V]):
         with self._lock:
             return self._memory_check_interval
 
+    @property
+    def sliding_ttl(self) -> bool:
+        """是否启用命中续期（sliding TTL）。"""
+        with self._lock:
+            return self._sliding_ttl
+
     def configure(
         self,
         *,
@@ -147,6 +161,7 @@ class BoundedTtlCache(Generic[K, V]):
         ttl_seconds: float | None = None,
         high_memory_ratio: float | None = _UNSET,
         memory_check_interval_seconds: float | None = None,
+        sliding_ttl: bool | None = None,
     ) -> None:
         """运行期热更新缓存参数；若调小 `max_entries`，立即按 LRU 收缩至新上限。"""
         with self._lock:
@@ -160,6 +175,8 @@ class BoundedTtlCache(Generic[K, V]):
                 self._high_memory_ratio = high_memory_ratio
             if memory_check_interval_seconds is not None:
                 self._memory_check_interval = max(0.0, float(memory_check_interval_seconds))
+            if sliding_ttl is not None:
+                self._sliding_ttl = bool(sliding_ttl)
 
     def evict_expired(self, *, now: float | None = None) -> int:
         """显式清理全部已过期条目并返回清理数量。"""
@@ -172,17 +189,28 @@ class BoundedTtlCache(Generic[K, V]):
         ratio: float | None = None,
         batch_size: int | None = None,
         protect_recent: int = 0,
+        include_expired: bool = True,
+        threshold_ratio: float | None = None,
     ) -> int:
-        """按容器内存水位或显式 `ratio` 执行压力驱逐，并支持保护最近访问的 `protect_recent` 项。"""
+        """按当前内存水位 `ratio` 与触发阈值 `threshold_ratio`（缺省用 `high_memory_ratio`）执行压力驱逐。
+
+        参数说明：
+        - `ratio`：当前容器内存使用比例（缺省调用 `memory_ratio_reader` 实时采样）；
+        - `threshold_ratio`：本次覆写的高水位触发阈值（缺省使用构造/热配置的 `high_memory_ratio`）；
+        - `batch_size`：高压下按 LRU 驱逐的最大条数（缺省减半收缩）；
+        - `protect_recent`：保护最近访问的 N 项不被高压驱逐；
+        - `include_expired`：是否在压力判断前清理并计入已过期条目（默认 `True` 保持兼容）。
+        """
         with self._lock:
             now = self._clock()
-            expired_removed = self._evict_expired(now)
-            if self._high_memory_ratio is None:
+            expired_removed = self._evict_expired(now) if include_expired else 0
+            eff_threshold = self._high_memory_ratio if threshold_ratio is None else threshold_ratio
+            if eff_threshold is None:
                 return expired_removed
             eff_ratio = self._memory_reader() if ratio is None else ratio
             self._last_mem_ratio = eff_ratio
             self._last_mem_check_at = now
-            if eff_ratio is None or eff_ratio < self._high_memory_ratio:
+            if eff_ratio is None or eff_ratio < eff_threshold:
                 return expired_removed
             return expired_removed + self._evict_oldest_half_locked(
                 batch_size=batch_size,
@@ -225,6 +253,8 @@ class BoundedTtlCache(Generic[K, V]):
             if expires_at <= now:
                 self._entries.pop(key, None)
                 return None
+            if self._sliding_ttl and self._ttl_seconds > 0:
+                self._entries[key] = (val, now + self._ttl_seconds)
             self._entries.move_to_end(key)
             return val
 

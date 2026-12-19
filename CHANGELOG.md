@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-rc.3] - 2026-12-19
+
+- `BoundedTtlCache`：新增 `sliding_ttl: bool = False`（构造、`configure()` 与只读属性，命中自动续期）；`evict_under_pressure` 明晰 `ratio` 文档并新增 `include_expired: bool = True` 与 `threshold_ratio: float | None = None`。
+- `RemoteHttpSseEvalTransport`（`agent-eval`）：构造期预校验 4 个路径模板占位符白名单，未知占位符立即抛 `ValueError`。
+- 收紧 `httpx>=0.27,<1.0`，对齐 `markdown-kit>=0.8.1,<1.0`；全 8 仓锁步对齐 `v1.0.0-rc.3`（PyPI `1.0.0rc3`）。
+
 ## [1.0.0-rc.2] - 2026-12-19
 
 - `im.feishu`：`neutralize_card_contents` 兼容 `Mapping`/`tuple`；`deliver_final_card_reply` 新增 `neutralize_mentions` 与 `card_transform`。

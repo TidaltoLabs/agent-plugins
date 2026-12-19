@@ -655,7 +655,7 @@ async def test_excel_multisheet_sanitization_policies_hitl_and_async_spool(tmp_p
     assert final_rec is not None and final_rec.status == "succeeded"
     assert list(spool_dir.glob("*")) == []  # delete_source_after_save=True 已原子删除临时文件
     await app.aclose()
-    assert ExcelExportCapability(_fetcher).version == "1.0.0rc2"
+    assert ExcelExportCapability(_fetcher).version == "1.0.0rc3"
 
 
 async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> None:
