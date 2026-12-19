@@ -590,3 +590,379 @@ async def test_markdown_kit_alignment_echarts_mermaid_stat_and_pdf() -> None:
     with pytest.raises(CoreError) as exc_hc:
         await pdf_client.health_check()
     assert exc_hc.value.error_code == "PDF_TIMEOUT"
+
+
+async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve() -> None:
+    """验证 `_draft_locks` 覆盖 confirm/revise/cancel、前置校验抛错保草案与取消清理孤立新草案。"""
+    store = InMemoryHitlDraftStore()
+    mode = ModeSpec(name="default", system_prompt="sys")
+    ctx = _make_ctx()
+    req_builder = lambda d, _ctx: HitlRequestPayload(  # noqa: E731
+        request_id=d.draft_id,
+        kind="form",
+        prompt="确认",
+        options=[HitlOption(id="confirm", label="确认"), HitlOption(id="revise", label="修改")],
+    )
+
+    # 1. confirm 与原地 revise 并发竞态：必须由 `_draft_locks` 严格串行化，confirm 拿到修订后最新草案发车
+    race_id = "hitl_rpt_1111aaaabbbb"
+    await store.save(
+        HitlDraft(
+            draft_id=race_id,
+            task_kind="rpt",
+            tool_name="delegate_rpt",
+            user_id="u1",
+            conversation_uid="c1",
+            mode="default",
+            round_num=1,
+            max_revisions=3,
+            title="v1",
+            public_args={"version": "v1"},
+            protected_payload={"sql": "SELECT 1"},
+        ),
+        ttl_seconds=60,
+    )
+    events: list[str] = []
+    revise_entered = asyncio.Event()
+
+    async def _inplace_update_revise(d: Any, _vals: dict[str, Any], _txt: str, _ctx: AgentContext) -> Any:
+        events.append("revise_start")
+        revise_entered.set()
+        await asyncio.sleep(0.05)
+        updated = HitlDraft(
+            draft_id=d.draft_id,
+            task_kind=d.task_kind,
+            tool_name=d.tool_name,
+            user_id=d.user_id,
+            conversation_uid=d.conversation_uid,
+            mode=d.mode,
+            round_num=d.round_num + 1,
+            max_revisions=d.max_revisions,
+            title="v2",
+            public_args={"version": "v2"},
+            protected_payload=dict(d.protected_payload),
+        )
+        await store.save(updated, ttl_seconds=60)
+        events.append("revise_end")
+        return RouteHitlPause(
+            request=HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="form",
+                prompt="v2确认",
+                options=[HitlOption(id="confirm", label="确认")],
+            )
+        )
+
+    def _record_confirm(d: Any, _payload: dict[str, Any], _ctx: AgentContext) -> Any:
+        events.append(f"confirm_{d.public_args.get('version')}")
+        return None
+
+    hook_lock = MultiRoundHitlConfirmHook(
+        config=HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=req_builder,
+            on_revise=_inplace_update_revise,
+            on_before_confirm=_record_confirm,
+        )
+    )
+    rev_task = asyncio.create_task(
+        hook_lock.route(
+            TurnInput(
+                message="改",
+                hitl_resolution=HitlResolution(request_id=race_id, action="revise", custom_input="升级v2"),
+            ),
+            mode,
+            ctx,
+        )
+    )
+    await revise_entered.wait()
+    cfm_task = asyncio.create_task(
+        hook_lock.route(
+            TurnInput(
+                message="确认",
+                hitl_resolution=HitlResolution(request_id=race_id, action="confirm", approved=True),
+            ),
+            mode,
+            ctx,
+        )
+    )
+    rev_out, cfm_out = await asyncio.wait_for(asyncio.gather(rev_task, cfm_task), timeout=2.0)
+    assert isinstance(rev_out, RouteHitlPause)
+    assert isinstance(cfm_out, RouteDispatchAsync)
+    assert events == ["revise_start", "revise_end", "confirm_v2"]
+    assert cfm_out.payload["version"] == "v2"
+    assert await store.get(race_id) is None
+
+    # 2. dispatch_payload_builder / on_before_confirm 抛错或返回拒绝时，草案必须完整保留供用户重试
+    keep_id = "hitl_rpt_2222ccccdddd"
+    await store.save(
+        HitlDraft(
+            draft_id=keep_id,
+            task_kind="rpt",
+            tool_name="delegate_rpt",
+            user_id="u1",
+            conversation_uid="c1",
+            mode="default",
+            round_num=1,
+            max_revisions=3,
+            title="保留",
+            public_args={"k": "v"},
+            protected_payload={"sql": "SELECT 2"},
+        ),
+        ttl_seconds=60,
+    )
+    cfm_turn = TurnInput(
+        message="确认",
+        hitl_resolution=HitlResolution(request_id=keep_id, action="confirm", approved=True),
+    )
+
+    def _boom_builder(*_a: Any) -> dict[str, Any]:
+        raise RuntimeError("payload build failed")
+
+    hook_build_err = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_rpt",),
+        task_kind="rpt",
+        draft_store=store,
+        request_builder=req_builder,
+        dispatch_payload_builder=_boom_builder,
+    )
+    with pytest.raises(RuntimeError, match="payload build failed"):
+        await hook_build_err.route(cfm_turn, mode, ctx)
+    assert await store.get(keep_id) is not None
+
+    def _boom_guard(*_a: Any) -> Any:
+        raise RuntimeError("guard unavailable")
+
+    hook_guard_err = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_rpt",),
+        task_kind="rpt",
+        draft_store=store,
+        request_builder=req_builder,
+        on_before_confirm=_boom_guard,
+    )
+    with pytest.raises(RuntimeError, match="guard unavailable"):
+        await hook_guard_err.route(cfm_turn, mode, ctx)
+    assert await store.get(keep_id) is not None
+
+    def _reject_guard(*_a: Any) -> Any:
+        return RouteDirectAnswer(content="配额暂时不足，请稍后重试")
+
+    hook_guard_reject = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_rpt",),
+        task_kind="rpt",
+        draft_store=store,
+        request_builder=req_builder,
+        on_before_confirm=_reject_guard,
+    )
+    rej_out = await hook_guard_reject.route(cfm_turn, mode, ctx)
+    assert isinstance(rej_out, RouteDirectAnswer) and "配额" in rej_out.content
+    assert await store.get(keep_id) is not None
+
+    # 重试正常放行后草案才被消费
+    hook_ok = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_rpt",),
+        task_kind="rpt",
+        draft_store=store,
+        request_builder=req_builder,
+    )
+    ok_out = await hook_ok.route(cfm_turn, mode, ctx)
+    assert isinstance(ok_out, RouteDispatchAsync)
+    assert await store.get(keep_id) is None
+
+    # 3. revise 创建新草案后遇 CancelledError，必须经 asyncio.shield 清理孤立新草案并保留旧草案
+    cancel_old_id = "hitl_rpt_3333eeeeffff"
+    cancel_new_id = "hitl_rpt_4444aaaabbbb"
+    await store.save(
+        HitlDraft(
+            draft_id=cancel_old_id,
+            task_kind="rpt",
+            tool_name="delegate_rpt",
+            user_id="u1",
+            conversation_uid="c1",
+            mode="default",
+            round_num=1,
+            max_revisions=3,
+            title="旧草案",
+            public_args={},
+            protected_payload={},
+        ),
+        ttl_seconds=60,
+    )
+    orig_consume = store.consume
+
+    async def _cancel_on_consume(*args: Any, **kwargs: Any) -> Any:
+        if args and args[0] == cancel_old_id:
+            raise asyncio.CancelledError("client disconnected")
+        return await orig_consume(*args, **kwargs)
+
+    async def _create_new_revise(d: Any, _vals: dict[str, Any], _txt: str, _ctx: AgentContext) -> Any:
+        await store.save(
+            HitlDraft(
+                draft_id=cancel_new_id,
+                task_kind=d.task_kind,
+                tool_name=d.tool_name,
+                user_id=d.user_id,
+                conversation_uid=d.conversation_uid,
+                mode=d.mode,
+                round_num=d.round_num + 1,
+                max_revisions=d.max_revisions,
+                title="新草案",
+                public_args={},
+                protected_payload={},
+            ),
+            ttl_seconds=60,
+        )
+        return RouteHitlPause(
+            request=HitlRequestPayload(
+                request_id=cancel_new_id,
+                kind="form",
+                prompt="新",
+                options=[HitlOption(id="confirm", label="确认")],
+            )
+        )
+
+    store.consume = _cancel_on_consume  # type: ignore[method-assign]
+    try:
+        hook_cancel = MultiRoundHitlConfirmHook(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=req_builder,
+            on_revise=_create_new_revise,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await hook_cancel.route(
+                TurnInput(
+                    message="改",
+                    hitl_resolution=HitlResolution(request_id=cancel_old_id, action="revise", custom_input="改"),
+                ),
+                mode,
+                ctx,
+            )
+    finally:
+        store.consume = orig_consume  # type: ignore[method-assign]
+    assert await store.get(cancel_old_id) is not None
+    assert await store.get(cancel_new_id) is None
+
+    # 4. on_before_confirm 返回新草案 RouteHitlPause 时遇 consume 返回 None 清理孤立新草案
+    guard_old_id = "hitl_rpt_5555aaaabbbb"
+    guard_new_id = "hitl_rpt_6666ccccdddd"
+    await store.save(
+        HitlDraft(
+            draft_id=guard_old_id,
+            task_kind="rpt",
+            tool_name="delegate_rpt",
+            user_id="u1",
+            conversation_uid="c1",
+            mode="default",
+            round_num=1,
+            max_revisions=3,
+            title="旧",
+            public_args={},
+            protected_payload={},
+        ),
+        ttl_seconds=60,
+    )
+
+    async def _guard_new_pause(d: Any, _payload: dict[str, Any], _ctx: AgentContext) -> Any:
+        await store.save(
+            HitlDraft(
+                draft_id=guard_new_id,
+                task_kind=d.task_kind,
+                tool_name=d.tool_name,
+                user_id=d.user_id,
+                conversation_uid=d.conversation_uid,
+                mode=d.mode,
+                round_num=d.round_num + 1,
+                max_revisions=d.max_revisions,
+                title="新",
+                public_args={},
+                protected_payload={},
+            ),
+            ttl_seconds=60,
+        )
+        await orig_consume(d.draft_id, user_id="u1", conversation_uid="c1", mode="default")
+        return RouteHitlPause(
+            request=HitlRequestPayload(
+                request_id=guard_new_id,
+                kind="form",
+                prompt="新确认",
+                options=[HitlOption(id="confirm", label="确认")],
+            )
+        )
+
+    hook_guard_pause = MultiRoundHitlConfirmHook(
+        tool_names=("delegate_rpt",),
+        task_kind="rpt",
+        draft_store=store,
+        request_builder=req_builder,
+        on_before_confirm=_guard_new_pause,
+    )
+    gp_out = await hook_guard_pause.route(
+        TurnInput(
+            message="确认",
+            hitl_resolution=HitlResolution(request_id=guard_old_id, action="confirm", approved=True),
+        ),
+        mode,
+        ctx,
+    )
+    assert isinstance(gp_out, RouteDirectAnswer)
+    assert await store.get(guard_new_id) is None
+
+
+async def test_key_prefix_range_fallback_and_safe_sql_dialect_reuse() -> None:
+    """验证 MySQL/StarRocks/Doris 显式 range 强制回退 SUBSTR 及 safe_sql 归一化/closed 复用。"""
+
+    async def _probe_ascii(_sql: str) -> tuple[tuple[str, str, str], list[tuple[int, str, int]]]:
+        return (("_is_empty", "bucket_key", "cnt"), [(0, "AA1", 15), (0, "AA2", 15), (0, "AB", 10)])
+
+    for dialect_name in ("mysql", "starrocks", "sr", "doris"):
+        prep = prepare_export_sql("SELECT code, amt FROM t", max_rows=10_000, dialect=dialect_name)
+        strat = KeyPrefixBucketChunkStrategy(
+            "code",
+            prefix_length=3,
+            cast_type=None,
+            target_rows_per_chunk=100,
+            min_rows_to_chunk=10,
+            dialect=dialect_name,
+            predicate_mode="range",
+        )
+        plan = await strat.plan_chunks(prep, probe_query=_probe_ascii)
+        assert len(plan.chunks) == 1
+        pred = plan.chunks[0].where_predicate
+        assert pred == "SUBSTR(code, 1, 3) IN ('AA1', 'AA2', 'AB')", f"{dialect_name}: {pred}"
+
+    # SQLite 具备 COLLATE BINARY，仍支持显式 range 合并
+    prep_sq = prepare_export_sql("SELECT code, amt FROM t", max_rows=10_000, dialect="sqlite")
+    strat_sq = KeyPrefixBucketChunkStrategy(
+        "code",
+        prefix_length=3,
+        cast_type=None,
+        target_rows_per_chunk=100,
+        min_rows_to_chunk=10,
+        dialect="sqlite",
+        predicate_mode="range",
+    )
+    plan_sq = await strat_sq.plan_chunks(prep_sq, probe_query=_probe_ascii)
+    assert "(code COLLATE BINARY >= 'AA1' AND code COLLATE BINARY < 'AA3')" in plan_sq.chunks[0].where_predicate
+
+    # 方言简称归一化（pg -> postgres, sr -> starrocks）与 SqlToken.closed 未闭合块注释拦截
+    ctx_pg = analyze_plain_select("SELECT $$a;b$$ AS x FROM t /* /* nested */ */", dialect="pg")
+    assert ctx_pg.is_plain_select is True
+    ctx_sr = analyze_plain_select(r"SELECT 'it\'s' AS x FROM t # trailing comment", dialect="sr")
+    assert ctx_sr.is_plain_select is True
+    ctx_unclosed_comment = analyze_plain_select("SELECT id FROM t /* unclosed", dialect="pg")
+    assert ctx_unclosed_comment.is_plain_select is False and ctx_unclosed_comment.reason == "UNBALANCED_SQL"
+
+    # granularity 方言简称透传与多 CTE 主查询定位（复用 dialects._skip_leading_ctes）
+    assert classify_sql_granularity("SELECT id FROM t # GROUP BY x", dialect="sr") == "detail"
+    assert classify_sql_granularity("SELECT $$GROUP BY x$$ AS s FROM t", dialect="pg") == "detail"
+    cte_sql = (
+        "WITH c1(a) AS (SELECT COUNT(*) AS a FROM t1), "
+        "c2 AS (SELECT a FROM c1) "
+        "SELECT a FROM c2"
+    )
+    assert classify_sql_granularity(cte_sql, dialect="pg") == "detail"
+    assert classify_sql_granularity("WITH c AS (SELECT 1", dialect="pg") == "unknown"

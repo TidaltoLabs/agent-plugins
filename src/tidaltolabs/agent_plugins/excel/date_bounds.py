@@ -8,14 +8,13 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
-from tidaltolabs.safe_sql import SqlToken, iter_sql_tokens
+from tidaltolabs.safe_sql import dialect_lex_flags, iter_sql_tokens
+
+from tidaltolabs.agent_plugins.excel.dialects import _normalize_lex_dialect
 
 _SAFE_QUAL_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DATETIME_WITH_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}")
-_DOLLAR_TAG_RE = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$")
-_PG_ESCAPE_DIALECTS = frozenset({"postgres", "postgresql", "pg", "duckdb"})
-_BACKSLASH_DIALECTS = frozenset({"mysql", "starrocks", "sr", "doris"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,64 +29,12 @@ class _DepthToken:
     source_kind: str = ""
 
 
-def _is_quoted_closed(text: str, quote: str, close_quote: str, *, allow_backslash: bool) -> bool:
-    """判定单趟词法切分出的引号字面量/标识符是否正常闭合（处理双写转义与可选反斜杠转义）。"""
-    n = len(text)
-    if n < 2 or not text.startswith(quote):
-        return False
-    j = 1
-    while j < n:
-        cur = text[j]
-        if allow_backslash and cur == "\\":
-            j += 2
-            continue
-        if cur == close_quote:
-            if j + 1 < n and text[j + 1] == close_quote:
-                j += 2
-                continue
-            return j == n - 1
-        j += 1
-    return False
-
-
-def _is_sql_token_closed(
-    tok: SqlToken,
-    *,
-    sql: str,
-    dialect: str,
-    escape_backslash: bool,
-) -> bool:
-    """检测 `iter_sql_tokens` 产出的字符串/标识符/美元引号是否完整闭合。"""
-    txt = tok.text
-    if tok.kind == "string":
-        eff_bs = escape_backslash
-        if not eff_bs and dialect in _PG_ESCAPE_DIALECTS and tok.start > 0 and sql[tok.start - 1] in ("e", "E"):
-            if tok.start == 1 or not (sql[tok.start - 2].isalnum() or sql[tok.start - 2] == "_"):
-                eff_bs = True
-        return _is_quoted_closed(txt, "'", "'", allow_backslash=eff_bs)
-    if tok.kind == "ident":
-        if txt.startswith('"'):
-            return _is_quoted_closed(txt, '"', '"', allow_backslash=False)
-        if txt.startswith("`"):
-            return _is_quoted_closed(txt, "`", "`", allow_backslash=False)
-        if txt.startswith("["):
-            return _is_quoted_closed(txt, "[", "]", allow_backslash=False)
-        return False
-    if tok.kind == "dollar_string":
-        m = _DOLLAR_TAG_RE.match(txt)
-        if m is None:
-            return False
-        tag = m.group(0)
-        return len(txt) >= 2 * len(tag) and txt.endswith(tag)
-    return True
-
-
 def _resolve_lex_dialect(dialect: str | None, escape_backslash: bool | None) -> tuple[str, bool]:
-    """统一解析传给 `iter_sql_tokens` 的方言名与反斜杠转义开关。"""
-    norm_dialect = (dialect or "ansi").strip().lower() or "ansi"
+    """统一解析传给 `iter_sql_tokens` 的方言名与反斜杠转义开关（复用 `safe_sql.dialect_lex_flags`）。"""
+    norm_dialect = _normalize_lex_dialect(dialect)
     if escape_backslash is not None:
         return norm_dialect, bool(escape_backslash)
-    return norm_dialect, norm_dialect in _BACKSLASH_DIALECTS
+    return norm_dialect, dialect_lex_flags(norm_dialect).backslash_escape
 
 
 def _lex_sql(
@@ -122,7 +69,7 @@ def _lex_sql(
         if tok.kind == "whitespace":
             _flush_dot()
             continue
-        if not _is_sql_token_closed(tok, sql=sql, dialect=eff_dialect, escape_backslash=eff_bs):
+        if not tok.closed:
             return out, False
         if tok.kind in {"line_comment", "block_comment"}:
             _flush_dot()

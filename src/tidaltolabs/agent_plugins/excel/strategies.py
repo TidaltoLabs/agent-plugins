@@ -311,7 +311,7 @@ def _binary_collate_suffix(dialect_name: str) -> str:
         return ' COLLATE "C"'
     if key in {"sqlite", "sqlite3"}:
         return " COLLATE BINARY"
-    # MySQL / StarRocks / Doris 默认不强插方言不兼容的 COLLATE 子句，由调用方在 range 模式下保证二进制排序
+    # MySQL / StarRocks / Doris 等无安全二进制 COLLATE 修饰，返回空串由上层强制回退到 SUBSTR(...) IN (...)
     return ""
 
 
@@ -330,19 +330,20 @@ def _build_prefix_chunk_predicate(
 
     安全策略（防默认 `en_US.UTF-8`/`zh_CN.UTF-8`/`utf8mb4_0900_ai_ci` collation 重行或漏行）：
     - `auto`（默认）与 `substr` 统一输出 collation 安全的 `SUBSTR(...) IN (...)`；
-    - 仅当调用方显式指定 `predicate_mode="range"` 时才生成合并半开区间（PG/DuckDB/ANSI 附带
-      `COLLATE "C"`，SQLite 附带 `COLLATE BINARY`；MySQL/StarRocks/Doris 需调用方确保列为二进制排序规则）。
+    - 仅当调用方显式指定 `predicate_mode="range"` 且方言具备安全二进制 `COLLATE` 修饰符
+      （PG/DuckDB/ANSI 附带 `COLLATE "C"`，SQLite 附带 `COLLATE BINARY`）时才生成合并半开区间；
+    - 对无安全二进制 `COLLATE` 修饰的方言（MySQL/StarRocks/Doris 等），即使显式传入
+      `predicate_mode="range"` 也强制回退到 `SUBSTR(...) IN (...)`。
     """
     unique_keys = sorted(dict.fromkeys(keys))
     if not unique_keys:
         return "1=0"
 
-    if predicate_mode != "range":
+    collate_expr = _binary_collate_suffix(dialect_name) if predicate_mode == "range" else ""
+    if not collate_expr:
         sub_expr = substr_fn(cast_expr, prefix_length)
         in_vals = ", ".join(quote_fn(k) for k in unique_keys)
         return f"{sub_expr} IN ({in_vals})"
-
-    collate_expr = _binary_collate_suffix(dialect_name)
     col_cmp = f"{column}{collate_expr}"
     clauses: list[str] = []
     full_range_keys: list[str] = []

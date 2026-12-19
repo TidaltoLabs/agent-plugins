@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import inspect
 import logging
 import uuid
@@ -150,7 +152,7 @@ class MultiRoundHitlConfirmHook:
         self._expose_tool_name_in_metadata = _pick(
             expose_tool_name_in_metadata, eff_cfg.expose_tool_name_in_metadata
         )
-        self._revise_locks = _KeyedAsyncLockPool()
+        self._draft_locks = _KeyedAsyncLockPool()
         if self._confirm_policy == "when_ambiguous" and self._ambiguity_detector is None:
             logger.warning(
                 "[agent_plugins.hitl] task_kind=%s 配置了 confirm_policy='when_ambiguous' "
@@ -266,6 +268,25 @@ class MultiRoundHitlConfirmHook:
             draft=peek,
         )
 
+    async def _cleanup_orphan_draft(self, draft_id: str) -> None:
+        """受 `asyncio.shield` 保护地清理孤立新草案，防止并发竞争或任务取消导致状态泄漏。"""
+
+        async def _do_delete() -> None:
+            try:
+                await self._draft_store.delete(draft_id)
+            except Exception:
+                logger.warning("[agent_plugins.hitl] 清理孤立草案失败 draft_id=%s", draft_id, exc_info=True)
+
+        task = asyncio.create_task(_do_delete())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # 捕获外部取消后尽量等待清理任务完成再透传取消信号，杜绝孤立草案残留
+            if not task.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
+
     async def _handle_revise(
         self,
         peek: HitlDraft,
@@ -277,12 +298,12 @@ class MultiRoundHitlConfirmHook:
     ) -> RouteVerdict:
         """先执行修订回调生成新草案并持久化，成功后再原子消费旧草案（异常/超时/取消绝不丢草案）。
 
-        并发保护说明：进程内按 `request_id` 串行化修订重入，并在回调返回后复核草案状态防复活；
+        并发保护说明：进程内按 `request_id` 串行化 revise/confirm/cancel 重入，并在回调返回后复核草案状态防复活；
         跨 Pod 分布式部署时，`on_revise` 回调自身仍须保持幂等。
         """
         _ = peek
         consumed_msg = "无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
-        async with self._revise_locks.acquire(request_id):
+        async with self._draft_locks.acquire(request_id):
             current = await self._draft_store.get(request_id)
             if (
                 current is None
@@ -320,20 +341,31 @@ class MultiRoundHitlConfirmHook:
                         ):
                             return RouteDirectAnswer(content=consumed_msg)
                     else:
-                        consumed = await self._draft_store.consume(
-                            request_id,
-                            user_id=ctx.user_id,
-                            conversation_uid=ctx.conversation_uid,
-                            mode=mode.name,
-                        )
-                        if consumed is None:
-                            # 并发确认/取消已抢先消费旧草案：清理孤立新草案防止状态泄漏
+                        orphan_id = (
+                            revise_verdict.request.request_id
                             if (
                                 isinstance(revise_verdict, RouteHitlPause)
                                 and revise_verdict.request.request_id
                                 and revise_verdict.request.request_id != request_id
-                            ):
-                                await self._draft_store.delete(revise_verdict.request.request_id)
+                            )
+                            else None
+                        )
+                        try:
+                            consumed = await self._draft_store.consume(
+                                request_id,
+                                user_id=ctx.user_id,
+                                conversation_uid=ctx.conversation_uid,
+                                mode=mode.name,
+                            )
+                        except BaseException:
+                            # consume 遭遇 CancelledError 或其他异常时，受 shield 保护清理孤立新草案
+                            if orphan_id is not None:
+                                await self._cleanup_orphan_draft(orphan_id)
+                            raise
+                        if consumed is None:
+                            # 并发确认/取消已抢先消费旧草案：清理孤立新草案防止状态泄漏
+                            if orphan_id is not None:
+                                await self._cleanup_orphan_draft(orphan_id)
                             return RouteDirectAnswer(content=consumed_msg)
                     ctx.extras.pop(self._prev_draft_extra_key(), None)
                     if isinstance(revise_verdict, RouteHitlPause):
@@ -403,88 +435,142 @@ class MultiRoundHitlConfirmHook:
             sanitized_values = self._sanitize_nested_values(user_values, blocked_keys)
             return await self._handle_revise(peek, res.request_id, sanitized_values, custom_text, mode, ctx)
 
-        draft = await self._draft_store.consume(
-            res.request_id,
-            user_id=ctx.user_id,
-            conversation_uid=ctx.conversation_uid,
-            mode=mode.name,
-        )
-        if draft is None:
-            return RouteDirectAnswer(
-                content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
-            )
+        consumed_msg = "无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
+        async with self._draft_locks.acquire(res.request_id):
+            if eff_action == "cancel":
+                draft = await self._draft_store.consume(
+                    res.request_id,
+                    user_id=ctx.user_id,
+                    conversation_uid=ctx.conversation_uid,
+                    mode=mode.name,
+                )
+                if draft is None:
+                    return RouteDirectAnswer(content=consumed_msg)
+                label = draft.title or self._task_kind
+                suffix = f"（备注：{custom_text}）" if custom_text else ""
+                return RouteDirectAnswer(content=f"已取消「{label}」操作，未提交任何后台任务{suffix}。")
 
-        if eff_action == "cancel":
-            label = draft.title or self._task_kind
-            suffix = f"（备注：{custom_text}）" if custom_text else ""
-            return RouteDirectAnswer(content=f"已取消「{label}」操作，未提交任何后台任务{suffix}。")
+            # confirm 分支先锁内重读并完成载荷构建与前置校验，通过后再 consume()，防止回调抛错或拒绝丢单
+            current = await self._draft_store.get(res.request_id)
+            if (
+                current is None
+                or current.task_kind != self._task_kind
+                or not self._owner_matches(current, mode.name, ctx)
+            ):
+                return RouteDirectAnswer(content=consumed_msg)
 
-        user_values = _extract_user_values(res.payload)
-        blocked_keys = _expand_protected_keys(self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS)
-        sanitized_values = self._sanitize_nested_values(user_values, blocked_keys)
+            user_values = _extract_user_values(res.payload)
+            blocked_keys = _expand_protected_keys(self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS)
+            sanitized_values = self._sanitize_nested_values(user_values, blocked_keys)
 
-        # 确认签批直通发车（0 次多余 LLM 推理）：剔除受保护字段与系统保留键，绝不被前端回写篡改
-        if self._dispatch_payload_builder is not None:
-            built = self._dispatch_payload_builder(draft, sanitized_values, ctx)
-            if inspect.isawaitable(built):
-                built = await built
-            dispatch_payload = dict(built)
-            for pk, pv in draft.protected_payload.items():
-                dispatch_payload[pk] = pv
-        else:
-            dispatch_payload = {
-                **draft.public_args,
-                **sanitized_values,
-                **draft.protected_payload,
-            }
-        dispatch_payload.setdefault("taskUid", f"{self._task_kind[:3]}_{uuid.uuid4().hex[:10]}")
-        dispatch_payload.setdefault("title", draft.title or f"{self._task_kind}任务")
+            # 确认签批直通发车（0 次多余 LLM 推理）：剔除受保护字段与系统保留键，绝不被前端回写篡改
+            if self._dispatch_payload_builder is not None:
+                built = self._dispatch_payload_builder(current, sanitized_values, ctx)
+                if inspect.isawaitable(built):
+                    built = await built
+                dispatch_payload = dict(built)
+                for pk, pv in current.protected_payload.items():
+                    dispatch_payload[pk] = pv
+            else:
+                dispatch_payload = {
+                    **current.public_args,
+                    **sanitized_values,
+                    **current.protected_payload,
+                }
+            dispatch_payload.setdefault("taskUid", f"{self._task_kind[:3]}_{uuid.uuid4().hex[:10]}")
+            dispatch_payload.setdefault("title", current.title or f"{self._task_kind}任务")
 
-        if self._on_before_confirm is not None:
-            guard_verdict = self._on_before_confirm(draft, dispatch_payload, ctx)
-            if inspect.isawaitable(guard_verdict):
-                guard_verdict = await guard_verdict
-            if guard_verdict is not None:
-                if isinstance(guard_verdict, RouteDispatchAsync):
-                    base_summary = (
-                        guard_verdict.summary_payload
-                        if guard_verdict.summary_payload is not None
-                        else guard_verdict.payload
-                    )
-                    safe_summary = strip_protected_dict_keys(base_summary, self._protected_keys)
-                    return RouteDispatchAsync(
-                        task_kind=guard_verdict.task_kind,
-                        payload=guard_verdict.payload,
-                        immediate_reply=guard_verdict.immediate_reply,
-                        summary_payload=safe_summary,
-                    )
-                if isinstance(guard_verdict, RouteHitlPause):
-                    guard_exhausted = bool((guard_verdict.request.metadata or {}).get("revisionsExhausted"))
-                    return RouteHitlPause(
-                        request=self._enforce_pause_request(
-                            guard_verdict.request,
-                            ctx,
-                            allow_custom_input=not guard_exhausted,
+            if self._on_before_confirm is not None:
+                guard_verdict = self._on_before_confirm(current, dispatch_payload, ctx)
+                if inspect.isawaitable(guard_verdict):
+                    guard_verdict = await guard_verdict
+                if guard_verdict is not None:
+                    if isinstance(guard_verdict, RouteDispatchAsync):
+                        consumed = await self._draft_store.consume(
+                            res.request_id,
+                            user_id=ctx.user_id,
+                            conversation_uid=ctx.conversation_uid,
+                            mode=mode.name,
                         )
-                    )
-                guard_out: RouteVerdict = guard_verdict
-                return guard_out
+                        if consumed is None:
+                            return RouteDirectAnswer(content=consumed_msg)
+                        base_summary = (
+                            guard_verdict.summary_payload
+                            if guard_verdict.summary_payload is not None
+                            else guard_verdict.payload
+                        )
+                        safe_summary = strip_protected_dict_keys(base_summary, self._protected_keys)
+                        return RouteDispatchAsync(
+                            task_kind=guard_verdict.task_kind,
+                            payload=guard_verdict.payload,
+                            immediate_reply=guard_verdict.immediate_reply,
+                            summary_payload=safe_summary,
+                        )
+                    if isinstance(guard_verdict, RouteHitlPause):
+                        if guard_verdict.request.request_id == res.request_id:
+                            after = await self._draft_store.get(res.request_id)
+                            if (
+                                after is None
+                                or after.task_kind != self._task_kind
+                                or not self._owner_matches(after, mode.name, ctx)
+                                or after.draft_id != current.draft_id
+                                or after.round_num < current.round_num
+                                or after.round_num > current.round_num + 1
+                            ):
+                                return RouteDirectAnswer(content=consumed_msg)
+                        else:
+                            orphan_id = guard_verdict.request.request_id or None
+                            try:
+                                consumed = await self._draft_store.consume(
+                                    res.request_id,
+                                    user_id=ctx.user_id,
+                                    conversation_uid=ctx.conversation_uid,
+                                    mode=mode.name,
+                                )
+                            except BaseException:
+                                if orphan_id is not None:
+                                    await self._cleanup_orphan_draft(orphan_id)
+                                raise
+                            if consumed is None:
+                                if orphan_id is not None:
+                                    await self._cleanup_orphan_draft(orphan_id)
+                                return RouteDirectAnswer(content=consumed_msg)
+                        guard_exhausted = bool((guard_verdict.request.metadata or {}).get("revisionsExhausted"))
+                        return RouteHitlPause(
+                            request=self._enforce_pause_request(
+                                guard_verdict.request,
+                                ctx,
+                                allow_custom_input=not guard_exhausted,
+                            )
+                        )
+                    # 前置校验返回拒绝/引导结果时保留草案，供用户修正或重试不丢单
+                    guard_out: RouteVerdict = guard_verdict
+                    return guard_out
 
-        if self._on_confirmed_dispatch is not None:
-            self._on_confirmed_dispatch(draft, dispatch_payload, ctx)
+            draft = await self._draft_store.consume(
+                res.request_id,
+                user_id=ctx.user_id,
+                conversation_uid=ctx.conversation_uid,
+                mode=mode.name,
+            )
+            if draft is None:
+                return RouteDirectAnswer(content=consumed_msg)
 
-        immediate_reply = (
-            self._immediate_reply_builder(draft, dispatch_payload)
-            if self._immediate_reply_builder is not None
-            else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
-        )
-        public_summary = strip_protected_dict_keys(dispatch_payload, self._protected_keys)
-        return RouteDispatchAsync(
-            task_kind=draft.task_kind,
-            payload=dispatch_payload,
-            summary_payload=public_summary,
-            immediate_reply=immediate_reply,
-        )
+            if self._on_confirmed_dispatch is not None:
+                self._on_confirmed_dispatch(draft, dispatch_payload, ctx)
+
+            immediate_reply = (
+                self._immediate_reply_builder(draft, dispatch_payload)
+                if self._immediate_reply_builder is not None
+                else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
+            )
+            public_summary = strip_protected_dict_keys(dispatch_payload, self._protected_keys)
+            return RouteDispatchAsync(
+                task_kind=draft.task_kind,
+                payload=dispatch_payload,
+                summary_payload=public_summary,
+                immediate_reply=immediate_reply,
+            )
 
     def _apply_enriched_draft(self, draft: HitlDraft, enriched: Any) -> HitlDraft:
         """合并 `draft_enricher` 返回的草案对象或局部补丁，并强制递归脱敏公开字段。"""

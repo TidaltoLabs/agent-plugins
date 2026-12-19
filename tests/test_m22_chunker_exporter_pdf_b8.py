@@ -169,7 +169,7 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
     assert any("SUBSTR(code, 1, 4) IN ('O101', 'O102')" in p for p in preds)
     assert any("code IS NULL OR code = ''" in p for p in preds)
 
-    # 显式开启 predicate_mode="range" 时合并相邻定长前缀为半开区间，并对 "__NULL__" 安全回退 SUBSTR
+    # StarRocks 无安全二进制 COLLATE 修饰，即使显式开启 predicate_mode="range" 也必须强制回退 SUBSTR
     ks_range = KeyPrefixBucketChunkStrategy(
         "code",
         prefix_length=4,
@@ -184,7 +184,23 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
     range_plan = await ks_range.plan_chunks(prep, probe_query=_probe_3col)
     range_preds = [c.where_predicate for c in range_plan.chunks]
     assert any("SUBSTR(code, 1, 4) IN ('__NULL__')" in p for p in range_preds)
-    assert any("(code >= 'O101' AND code < 'O103')" in p for p in range_preds)
+    assert any("SUBSTR(code, 1, 4) IN ('O101', 'O102')" in p for p in range_preds)
+
+    # Postgres 具备安全二进制 COLLATE "C"，显式 predicate_mode="range" 可合并相邻定长前缀
+    ks_range_pg = KeyPrefixBucketChunkStrategy(
+        "code",
+        prefix_length=4,
+        cast_type=None,
+        merge_empty_with_null=True,
+        escape_backslash=False,
+        target_rows_per_chunk=50,
+        min_rows_to_chunk=10,
+        dialect="postgres",
+        predicate_mode="range",
+    )
+    pg_range_preds = [c.where_predicate for c in (await ks_range_pg.plan_chunks(prep, probe_query=_probe_3col)).chunks]
+    assert any("SUBSTR(code, 1, 4) IN ('__NULL__')" in p for p in pg_range_preds)
+    assert any('(code COLLATE "C" >= \'O101\' AND code COLLATE "C" < \'O103\')' in p for p in pg_range_preds)
 
     # ChainedChunkStrategy：策略 1 无日期范围自动回退策略 2
     chain = ChainedChunkStrategy([DateRangeChunkStrategy(None, min_rows_to_chunk=10), ks])

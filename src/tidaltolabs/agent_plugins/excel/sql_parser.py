@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from tidaltolabs.safe_sql import scan_top_level_order_and_limit, strip_trailing_sql_comments
+from tidaltolabs.safe_sql import scan_top_level_order_and_limit
 
 from tidaltolabs.agent_plugins.excel.date_bounds import (
     _DepthToken,
@@ -318,14 +318,11 @@ def prepare_export_sql(
                 and scan.limit_count <= sample_limit_threshold
             ):
                 lim_res = strip_or_preserve_export_limit(eff_sql, user_goal="", dialect=adapter)
-                base_sql = strip_trailing_sql_comments(
-                    _strip_trailing_semicolons(
-                        lim_res.sql,
-                        escape_backslash=adapter.escape_backslash,
-                        dialect=adapter.safe_sql_dialect,
-                    ),
+                base_sql = _strip_trailing_semicolons(
+                    lim_res.sql,
+                    escape_backslash=adapter.escape_backslash,
                     dialect=adapter.safe_sql_dialect,
-                ).rstrip()
+                )
                 return PreparedExportSql(
                     sql=f"{base_sql} {adapter.limit_clause(hard_limit)}",
                     raw_sql=sql,
@@ -336,14 +333,11 @@ def prepare_export_sql(
                 )
             if scan.limit_start is not None and scan.limit_count is not None and scan.limit_count > hard_limit:
                 lim_res = strip_or_preserve_export_limit(eff_sql, user_goal="", dialect=adapter)
-                base_sql = strip_trailing_sql_comments(
-                    _strip_trailing_semicolons(
-                        lim_res.sql,
-                        escape_backslash=adapter.escape_backslash,
-                        dialect=adapter.safe_sql_dialect,
-                    ),
+                base_sql = _strip_trailing_semicolons(
+                    lim_res.sql,
+                    escape_backslash=adapter.escape_backslash,
                     dialect=adapter.safe_sql_dialect,
-                ).rstrip()
+                )
                 return PreparedExportSql(
                     sql=f"{base_sql} {adapter.limit_clause(hard_limit, scan.offset)}",
                     raw_sql=sql,

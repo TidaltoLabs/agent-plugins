@@ -30,6 +30,10 @@
   - `hitl_confirm.py` 抽出 `hitl_config.py`（`HitlConfirmConfig` 收敛 22 参构造，保持关键字参数 100% 向后兼容；内置按 `(loop_id, request_id)` 隔离的轻量进程内串行锁池），并修复 `revise` 事务漏洞为「先执行修订回调生成新草案并落库，成功后再原子 `consume()` 旧草案」，异常/超时/取消绝不丢旧草案，并发竞争自动清理孤立新草案，同 `request_id` 原地修订复核状态防复活已终结草案；
   - `report/postprocess.py` 拆出 `report/fences.py`，修复 `_process_echarts_segment` 直接消费 `parse_echarts_fence` 修复返回值（不再丢弃重跑裸 `yaml.safe_load`），补齐 `stat` 块 `items` 全零识别，新增 `normalize_chart_artifact_payload`（兼容 Mermaid `option.code -> diagramCode` 并保留 `echartsTheme` / `height` / `aspectRatio`）；`pdf/client.py` `PdfRenderClient.build_render_payload` 补齐 `MorphdocError -> CoreError` 异常转译；
   - `packages/agent-eval` 拆分 `artifact_charts.py`（`ChartPlaceholderValidator` 兼容 Mermaid `option.code`）与 `_eval_accumulator.py`（复用进程内/远端 SSE 帧归约状态机），全仓所有超 650 LOC 文件均收敛至 `< 650 LOC`。
+- **M37 盲审 P1 加固与重复词法 helper 收敛**：
+  - `hitl_confirm.py`：将 `_revise_locks` 统一升级为 `_draft_locks`，同时覆盖 `revise` / `confirm` / `cancel` 三条分支消除原地更新幽灵复活 TOCTOU；`confirm` 分支改为锁内重读并先执行 `dispatch_payload_builder` / `on_before_confirm` 校验通过后再调用 `consume()`（抛错或拒绝保留旧草案不丢单）；`revise` 与 `confirm` 创建新草案后遇 `CancelledError` / `BaseException` 或竞争失败时，经 `asyncio.shield` 保护清理孤立新草案。
+  - `excel/strategies.py`：`KeyPrefixBucketChunkStrategy` 对无安全二进制 `COLLATE` 修饰的方言（MySQL / StarRocks / Doris 等），即使显式传入 `predicate_mode="range"` 也强制回退 collation 安全的 `SUBSTR(...) IN (...)`。
+  - `excel/date_bounds.py`、`excel/dialects.py`、`excel/granularity.py`、`excel/sql_parser.py`：复用 `safe_sql` 新增的 `SqlToken.closed` 与 `dialect_lex_flags()`（先将 `pg`/`sr` 简称归一化为 `postgres`/`starrocks`），删除重复的 `_is_quoted_closed`、`_is_sql_token_closed`、`_PG_ESCAPE_DIALECTS`、`_BACKSLASH_DIALECTS`；`granularity._extract_main_query` 复用 `dialects._skip_leading_ctes`（并补齐未闭合括号保护），移除 `sql_parser.py` 中两处冗余的 `strip_trailing_sql_comments(_strip_trailing_semicolons(...))`。
 
 ## [1.0.0] - 2026-12-19
 

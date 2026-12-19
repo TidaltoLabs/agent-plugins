@@ -8,6 +8,8 @@ from typing import Literal
 
 from tidaltolabs.safe_sql import iter_sql_tokens
 
+from tidaltolabs.agent_plugins.excel.dialects import _normalize_lex_dialect, _skip_leading_ctes
+
 ExportGranularity = Literal["probe", "aggregate", "detail", "unknown"]
 
 DEFAULT_SQL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -67,7 +69,6 @@ _AGG_FUNC_RE = re.compile(
 )
 _OVER_OPEN_RE = re.compile(r"\s*over\s*\(", re.IGNORECASE)
 _WITH_PREFIX_RE = re.compile(r"^\s*with(?:\s+recursive)?\b", re.IGNORECASE)
-_CTE_AS_OPEN_RE = re.compile(r"\bas\s*\(", re.IGNORECASE)
 _SELECT_WORD_RE = re.compile(r"\bselect\b", re.IGNORECASE)
 _FROM_WORD_RE = re.compile(r"\bfrom\b", re.IGNORECASE)
 _DISTINCT_HEAD_RE = re.compile(r"^\s*distinct\b", re.IGNORECASE)
@@ -92,7 +93,7 @@ def _strip_sql_comments_and_literals(
     raw = str(sql or "")
     if not raw:
         return ""
-    eff_dialect = dialect or "ansi"
+    eff_dialect = _normalize_lex_dialect(dialect)
     bs_override: bool | None = True if dialect is None else None
     parts: list[str] = []
     for tok in iter_sql_tokens(raw, dialect=eff_dialect, backslash_escape=bs_override):
@@ -119,30 +120,19 @@ def _find_matching_paren(text: str, open_idx: int) -> int:
     return -1
 
 
-def _extract_main_query(cleaned_sql: str) -> str:
-    """跳过前导 `WITH ... AS (...)` CTE 定义体，定位最外层主查询语句。"""
-    with_match = _WITH_PREFIX_RE.match(cleaned_sql)
-    if with_match is None:
+def _extract_main_query(cleaned_sql: str, *, dialect: str | None = None) -> str:
+    """跳过前导 `WITH ... AS (...)` CTE 定义体，定位最外层主查询语句（复用 `dialects._skip_leading_ctes`）。"""
+    if _WITH_PREFIX_RE.match(cleaned_sql) is None:
         return cleaned_sql
-
-    pos = with_match.end()
-    length = len(cleaned_sql)
-    while pos < length:
-        as_match = _CTE_AS_OPEN_RE.search(cleaned_sql, pos)
-        if as_match is None:
-            break
-        open_idx = as_match.end() - 1
-        close_idx = _find_matching_paren(cleaned_sql, open_idx)
-        if close_idx < 0:
-            break
-        pos = close_idx + 1
-        while pos < length and cleaned_sql[pos].isspace():
-            pos += 1
-        if pos < length and cleaned_sql[pos] == ",":
-            pos += 1
-            continue
-        return cleaned_sql[pos:].strip()
-    return cleaned_sql
+    sig_tokens = [
+        tok
+        for tok in iter_sql_tokens(cleaned_sql, dialect=_normalize_lex_dialect(dialect))
+        if tok.kind not in {"whitespace", "line_comment", "block_comment"}
+    ]
+    main_idx = _skip_leading_ctes(sig_tokens, 0)
+    if main_idx == 0 or main_idx >= len(sig_tokens):
+        return cleaned_sql
+    return cleaned_sql[sig_tokens[main_idx].start :].strip()
 
 
 def _mask_nested_parens(sql: str) -> str:
@@ -239,7 +229,7 @@ def classify_sql_granularity(
     if _META_PROBE_RE.match(cleaned):
         return "probe"
 
-    main_sql = _extract_main_query(cleaned)
+    main_sql = _extract_main_query(cleaned, dialect=dialect)
     depth0_sql = _mask_nested_parens(main_sql)
 
     sel_match = _SELECT_WORD_RE.search(depth0_sql)
