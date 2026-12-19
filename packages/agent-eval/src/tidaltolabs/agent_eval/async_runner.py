@@ -10,18 +10,8 @@ from typing import Any
 
 import httpx
 from tidaltolabs.agent_core import AgentRuntimeApp, TurnInput
-from tidaltolabs.agent_protocol import (
-    AsyncTaskCreatedPayload,
-    AsyncTaskUpdatedPayload,
-    ContentDeltaPayload,
-    DonePayload,
-    ErrorPayload,
-    HitlRequestEventPayload,
-    PhaseChangedPayload,
-    StepEndPayload,
-    StepStartPayload,
-)
 
+from tidaltolabs.agent_eval._eval_accumulator import _TERMINAL_TASK_STATUSES, EvalRunAccumulator
 from tidaltolabs.agent_eval._http_sse import (
     HttpSseSession,
     RichTelemetryBuffer,
@@ -46,6 +36,49 @@ from tidaltolabs.agent_eval.async_models import (
     load_async_eval_cases,
 )
 from tidaltolabs.agent_eval.metrics import percentile_value
+
+
+def _build_prelim_result(
+    case: AsyncEvalCase,
+    acc: EvalRunAccumulator,
+    *,
+    t0: float,
+    turns_executed: int,
+    hitl_rounds: int,
+    storage_key: str | None,
+    artifact_filename: str | None,
+    artifact_bytes: bytes | None,
+    art_rep: Any,
+) -> AsyncEvalResult:
+    """从共享归约状态构建初步评测结果（清理检查前）。"""
+    return AsyncEvalResult(
+        case_id=case.case_id,
+        passed=len(acc.failures) == 0,
+        latency_ms=int((time.perf_counter() - t0) * 1000),
+        turns_executed=turns_executed,
+        hitl_rounds=hitl_rounds,
+        events=tuple(acc.events),
+        response_text=acc.response_text(),
+        task_uid=acc.task_uid,
+        task_type=acc.task_type,
+        task_status=acc.task_status,
+        storage_key=storage_key,
+        artifact_filename=artifact_filename,
+        artifact_bytes=artifact_bytes,
+        artifact_validation=art_rep,
+        failure_reasons=tuple(acc.failures),
+        finish_reason=acc.finish_reason,
+        prompt_tokens=acc.prompt_tokens,
+        completion_tokens=acc.completion_tokens,
+        cached_tokens=acc.cached_tokens,
+        telemetry=acc.telemetry,
+        tool_calls=tuple(acc.tool_calls),
+        tool_results=tuple(acc.tool_results),
+        transitions=tuple(acc.transitions),
+        user_text=case.turns[0] if case.turns else "",
+        llm_calls=acc.effective_llm_calls(),
+        case_metadata=dict(case.metadata),
+    )
 
 
 class InProcessRuntimeEvalTransport:
@@ -79,21 +112,7 @@ class InProcessRuntimeEvalTransport:
             conversation_uid=conv_uid,
             turn=TurnInput(message=case.turns[0] if case.turns else "", mode=case.mode, metadata=dict(case.metadata)),
         )
-        events: list[str] = []
-        chunks: list[str] = []
-        tool_calls: list[tuple[str, dict[str, Any]]] = []
-        tool_results: list[tuple[str, str]] = []
-        transitions: list[dict[str, Any]] = []
-        failures: list[str] = []
-        telemetry: dict[str, Any] = {}
-        finish_reason: str | None = None
-        prompt_tokens = 0
-        completion_tokens = 0
-        cached_tokens = 0
-        llm_calls_counted = 0
-        task_uid: str | None = None
-        task_type: str | None = None
-        task_status: str | None = None
+        acc = EvalRunAccumulator()
         storage_key: str | None = None
         artifact_filename: str | None = None
         artifact_bytes: bytes | None = None
@@ -102,8 +121,6 @@ class InProcessRuntimeEvalTransport:
         hitl_idx = 0
 
         async def _consume_one(inp: TurnInput) -> str | None:
-            nonlocal task_uid, task_type, finish_reason, telemetry
-            nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
             step_names: dict[str, str] = {}
             ignored_steps: set[str] = set()
             pending_id: str | None = None
@@ -113,55 +130,27 @@ class InProcessRuntimeEvalTransport:
                 username=case.username,
                 conversation_uid=conv_uid,
             ):
-                events.append(frame.event)
-                p = frame.payload
-                if isinstance(p, ContentDeltaPayload):
-                    chunks.append(p.delta)
-                elif frame.event == "content_reset":
-                    chunks.clear()
-                elif isinstance(p, PhaseChangedPayload):
-                    transitions.append(p.model_dump(by_alias=True, exclude_none=True))
-                    if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
-                        llm_calls_counted += 1
-                elif isinstance(p, HitlRequestEventPayload):
-                    pending_id = p.request_id
-                elif isinstance(p, StepStartPayload):
-                    if p.hidden:
-                        ignored_steps.add(p.step_id)
-                    else:
-                        step_names[p.step_id] = p.tool_name
-                        tool_calls.append((p.tool_name, dict(p.args_summary or {})))
-                elif isinstance(p, StepEndPayload):
-                    if p.step_id not in ignored_steps:
-                        tname = step_names.get(p.step_id, p.step_id)
-                        obs = str(p.summary or p.error_code or ("ok" if p.ok else "err"))
-                        tool_results.append((tname, obs))
-                elif isinstance(p, AsyncTaskCreatedPayload):
-                    task_uid = p.task_uid
-                    task_type = p.task_type
-                    if self._job_manager is not None:
-                        executor = self._app.get_executor(p.task_type)
-                        if executor is not None:
-                            stashed = await self._app.dispatch_payload_store.pop(p.task_uid)
-                            exec_payload = dict(stashed) if stashed is not None else dict(p.summary_payload or {})
-                            await self._job_manager.submit(
-                                handler=executor,
-                                task_type=p.task_type,
-                                title=p.title,
-                                payload=exec_payload,
-                                ctx=ctx,
-                                task_uid=p.task_uid,
-                                emit_created_event=False,
-                            )
-                elif isinstance(p, ErrorPayload):
-                    failures.append(f"[{p.error_code}] {p.message}")
-                elif isinstance(p, DonePayload):
-                    finish_reason = p.finish_reason
-                    telemetry = dict(p.telemetry or {})
-                    usage = p.usage if isinstance(p.usage, Mapping) else {}
-                    prompt_tokens += int(usage.get("promptTokens") or 0)
-                    completion_tokens += int(usage.get("completionTokens") or 0)
-                    cached_tokens += int(usage.get("cachedTokens") or 0)
+                hit_id, created = acc.observe_frame(
+                    frame,
+                    step_names=step_names,
+                    ignored_steps=ignored_steps,
+                )
+                if hit_id is not None:
+                    pending_id = hit_id
+                if created is not None and self._job_manager is not None:
+                    executor = self._app.get_executor(created.task_type)
+                    if executor is not None:
+                        stashed = await self._app.dispatch_payload_store.pop(created.task_uid)
+                        exec_payload = dict(stashed) if stashed is not None else dict(created.summary_payload or {})
+                        await self._job_manager.submit(
+                            handler=executor,
+                            task_type=created.task_type,
+                            title=created.title,
+                            payload=exec_payload,
+                            ctx=ctx,
+                            task_uid=created.task_uid,
+                            emit_created_event=False,
+                        )
             return pending_id
 
         try:
@@ -185,19 +174,19 @@ class InProcessRuntimeEvalTransport:
                     )
 
             rec = None
-            if task_uid is not None and self._job_manager is not None:
+            if acc.task_uid is not None and self._job_manager is not None:
                 try:
                     rec = await asyncio.wait_for(
-                        self._job_manager.wait_for(task_uid),
+                        self._job_manager.wait_for(acc.task_uid),
                         timeout=max(0.05, float(case.timeout_seconds)),
                     )
                 except asyncio.TimeoutError:
-                    failures.append(f"ASYNC_TASK_TIMEOUT: {task_uid}")
-            elif task_uid is not None and self._task_ledger is not None:
-                rec = await self._task_ledger.get_task(task_uid)
+                    acc.failures.append(f"ASYNC_TASK_TIMEOUT: {acc.task_uid}")
+            elif acc.task_uid is not None and self._task_ledger is not None:
+                rec = await self._task_ledger.get_task(acc.task_uid)
 
             if rec is not None:
-                task_status = rec.status
+                acc.task_status = rec.status
                 if rec.artifact is not None:
                     storage_key = rec.artifact.storage_key
                     artifact_filename = rec.artifact.filename
@@ -207,47 +196,28 @@ class InProcessRuntimeEvalTransport:
                             expected_owner_id=str(ctx.user_id),
                         )
         except Exception as exc:
-            failures.append(f"异常中断: {type(exc).__name__}: {exc}")
+            acc.failures.append(f"异常中断: {type(exc).__name__}: {exc}")
 
-        response_text = "".join(chunks)
         common_fails, art_rep = _evaluate_common_assertions(
             case,
-            events=events,
-            response_text=response_text,
-            task_uid=task_uid,
-            task_type=task_type,
-            task_status=task_status,
+            events=acc.events,
+            response_text=acc.response_text(),
+            task_uid=acc.task_uid,
+            task_type=acc.task_type,
+            task_status=acc.task_status,
             artifact_bytes=artifact_bytes,
         )
-        failures.extend(common_fails)
-
-        prelim = AsyncEvalResult(
-            case_id=case.case_id,
-            passed=len(failures) == 0,
-            latency_ms=int((time.perf_counter() - t0) * 1000),
+        acc.failures.extend(common_fails)
+        prelim = _build_prelim_result(
+            case,
+            acc,
+            t0=t0,
             turns_executed=turns_executed,
             hitl_rounds=hitl_rounds,
-            events=tuple(events),
-            response_text=response_text,
-            task_uid=task_uid,
-            task_type=task_type,
-            task_status=task_status,
             storage_key=storage_key,
             artifact_filename=artifact_filename,
             artifact_bytes=artifact_bytes,
-            artifact_validation=art_rep,
-            failure_reasons=tuple(failures),
-            finish_reason=finish_reason,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            telemetry=telemetry,
-            tool_calls=tuple(tool_calls),
-            tool_results=tuple(tool_results),
-            transitions=tuple(transitions),
-            user_text=case.turns[0] if case.turns else "",
-            llm_calls=max(llm_calls_counted, int(telemetry.get("llmCalls") or 0)),
-            case_metadata=dict(case.metadata),
+            art_rep=art_rep,
         )
 
         async def _default_delete() -> None:
@@ -260,15 +230,15 @@ class InProcessRuntimeEvalTransport:
             prelim=prelim,
             cleanup_callback=self._cleanup_callback,
             leak_detector=self._leak_detector,
-            failures=failures,
+            failures=acc.failures,
             default_cleanup=_default_delete,
         )
         return AsyncEvalResult(
             **{
                 **prelim.__dict__,
-                "passed": len(failures) == 0,
+                "passed": len(acc.failures) == 0,
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
-                "failure_reasons": tuple(failures),
+                "failure_reasons": tuple(acc.failures),
                 "cleanup_verified": cleanup_ok,
             }
         )
@@ -334,24 +304,76 @@ class RemoteHttpSseEvalTransport:
         """释放内部自建的 HTTP 连接池。"""
         await self._session.aclose()
 
+    async def _poll_remote_task(
+        self,
+        case: AsyncEvalCase,
+        acc: EvalRunAccumulator,
+    ) -> tuple[str | None, str | None, bytes | None]:
+        """轮询远端异步任务状态直至终态并按模板下载产物。"""
+        storage_key: str | None = None
+        artifact_uid: str | None = None
+        artifact_filename: str | None = None
+        artifact_bytes: bytes | None = None
+        task_uid = acc.task_uid
+        if task_uid is None:
+            return storage_key, artifact_filename, artifact_bytes
+
+        deadline = time.monotonic() + max(0.05, float(case.timeout_seconds))
+        status_url = f"{self._base_url}{format_url_path(self._task_status_path, task_uid=task_uid)}"
+        while True:
+            st_resp = await self._session.request_with_auth_retry("GET", status_url)
+            if st_resp.status_code >= 400:
+                acc.failures.append(f"查询任务状态失败: HTTP {st_resp.status_code}")
+                break
+            st_doc = self._session.unwrap_json(st_resp.json())
+            if not isinstance(st_doc, Mapping):
+                acc.failures.append("查询任务状态返回格式非法")
+                break
+            acc.task_status = str(st_doc.get("status") or "")
+            if acc.task_status in _TERMINAL_TASK_STATUSES:
+                art = st_doc.get("artifact")
+                if isinstance(art, Mapping):
+                    raw_sk = art.get("storageKey") if "storageKey" in art else art.get("storage_key")
+                    storage_key = str(raw_sk) if raw_sk else None
+                    raw_au = art.get("artifactUid") if "artifactUid" in art else art.get("artifact_uid")
+                    artifact_uid = str(raw_au) if raw_au else None
+                    raw_fn = art.get("filename")
+                    artifact_filename = str(raw_fn) if raw_fn else None
+                break
+            if time.monotonic() >= deadline:
+                acc.failures.append(f"ASYNC_TASK_TIMEOUT: 轮询 {task_uid} 超时")
+                break
+            await asyncio.sleep(self._poll_interval)
+
+        template_values = {
+            "storage_key": storage_key or "",
+            "artifact_uid": artifact_uid or "",
+            "task_uid": task_uid,
+        }
+        need_storage = "{storage_key}" in self._artifact_download_path
+        need_artifact_uid = "{artifact_uid}" in self._artifact_download_path
+        need_task_uid = "{task_uid}" in self._artifact_download_path
+        can_download = (
+            (not need_storage or bool(storage_key))
+            and (not need_artifact_uid or bool(artifact_uid))
+            and (not need_task_uid or bool(task_uid))
+            and (bool(storage_key) or bool(artifact_uid) or (need_task_uid and bool(task_uid)))
+        )
+        if can_download:
+            dl_path = format_url_path(self._artifact_download_path, **template_values)
+            dl_resp = await self._session.request_with_auth_retry("GET", f"{self._base_url}{dl_path}")
+            if dl_resp.status_code >= 400:
+                acc.failures.append(f"下载产物失败: HTTP {dl_resp.status_code}")
+            else:
+                artifact_bytes = dl_resp.content
+        elif (storage_key or artifact_uid) and (need_storage or need_artifact_uid):
+            acc.failures.append("下载产物模板占位符缺少对应标识（storage_key / artifact_uid）")
+        return storage_key, artifact_filename, artifact_bytes
+
     async def execute_case(self, case: AsyncEvalCase) -> AsyncEvalResult:
         """通过远端 HTTP/SSE 驱动多轮对话、HITL 审批、异步任务轮询及产物体检与清理。"""
         t0 = time.perf_counter()
-        events: list[str] = []
-        chunks: list[str] = []
-        tool_calls: list[tuple[str, dict[str, Any]]] = []
-        tool_results: list[tuple[str, str]] = []
-        transitions: list[dict[str, Any]] = []
-        failures: list[str] = []
-        telemetry: dict[str, Any] = {}
-        finish_reason: str | None = None
-        prompt_tokens = 0
-        completion_tokens = 0
-        cached_tokens = 0
-        llm_calls_counted = 0
-        task_uid: str | None = None
-        task_type: str | None = None
-        task_status: str | None = None
+        acc = EvalRunAccumulator()
         storage_key: str | None = None
         artifact_filename: str | None = None
         artifact_bytes: bytes | None = None
@@ -359,12 +381,9 @@ class RemoteHttpSseEvalTransport:
         hitl_rounds = 0
         hitl_idx = 0
         conv_uid = case.conversation_uid or f"conv_{case.case_id}"
-        artifact_uid: str | None = None
         rich_buf = RichTelemetryBuffer()
 
         async def _post_sse(body: dict[str, Any]) -> str | None:
-            nonlocal task_uid, task_type, task_status, finish_reason, telemetry
-            nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
             pending_id: str | None = None
             step_names: dict[str, str] = {}
             ignored: set[str] = set()
@@ -383,61 +402,23 @@ class RemoteHttpSseEvalTransport:
                     stream_params={"conversation_uid": conv_uid},
                 )
                 if err_msg is not None or resolved_url is None:
-                    failures.append(err_msg or "两段式启动失败")
+                    acc.failures.append(err_msg or "两段式启动失败")
                     return None
                 stream_method = "GET"
                 stream_url = resolved_url
                 stream_json = None
 
             def _on_frame(frame: Any) -> None:
-                nonlocal pending_id, task_uid, task_type, task_status, finish_reason, telemetry
-                nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
-                events.append(frame.event)
-                p = frame.payload
-                if isinstance(p, ContentDeltaPayload):
-                    chunks.append(p.delta)
-                elif frame.event == "content_reset":
-                    chunks.clear()
-                elif rich_buf.observe(p):
-                    return
-                elif isinstance(p, PhaseChangedPayload):
-                    transitions.append(p.model_dump(by_alias=True, exclude_none=True))
-                    if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
-                        llm_calls_counted += 1
-                elif isinstance(p, HitlRequestEventPayload):
-                    pending_id = p.request_id
-                elif isinstance(p, StepStartPayload):
-                    if p.hidden:
-                        ignored.add(p.step_id)
-                    else:
-                        step_names[p.step_id] = p.tool_name
-                        tool_calls.append((p.tool_name, dict(p.args_summary or {})))
-                elif isinstance(p, StepEndPayload):
-                    if p.step_id not in ignored:
-                        tool_results.append(
-                            (step_names.get(p.step_id, p.step_id), str(p.summary or p.error_code or "ok"))
-                        )
-                elif isinstance(p, AsyncTaskCreatedPayload):
-                    task_uid = p.task_uid
-                    task_type = p.task_type
-                elif isinstance(p, AsyncTaskUpdatedPayload):
-                    if p.task_uid == task_uid and p.status in {
-                        "succeeded",
-                        "failed",
-                        "cancelled",
-                        "interrupted",
-                        "expired",
-                    }:
-                        task_status = p.status
-                elif isinstance(p, ErrorPayload):
-                    failures.append(f"[{p.error_code}] {p.message}")
-                elif isinstance(p, DonePayload):
-                    finish_reason = p.finish_reason
-                    telemetry = dict(p.telemetry or {})
-                    usage = p.usage if isinstance(p.usage, Mapping) else {}
-                    prompt_tokens += int(usage.get("promptTokens") or 0)
-                    completion_tokens += int(usage.get("completionTokens") or 0)
-                    cached_tokens += int(usage.get("cachedTokens") or 0)
+                nonlocal pending_id
+                hit_id, _ = acc.observe_frame(
+                    frame,
+                    step_names=step_names,
+                    ignored_steps=ignored,
+                    rich_buf=rich_buf,
+                    track_terminal_task_status=True,
+                )
+                if hit_id is not None:
+                    pending_id = hit_id
 
             status_code = await self._session.stream_sse(
                 stream_method,
@@ -446,7 +427,7 @@ class RemoteHttpSseEvalTransport:
                 on_frame=_on_frame,
             )
             if status_code >= 400:
-                failures.append(f"HTTP 状态异常: {status_code}")
+                acc.failures.append(f"HTTP 状态异常: {status_code}")
                 return None
             return pending_id
 
@@ -482,101 +463,32 @@ class RemoteHttpSseEvalTransport:
                         }
                     )
 
-            if task_uid is not None:
-                deadline = time.monotonic() + max(0.05, float(case.timeout_seconds))
-                status_url = f"{self._base_url}{format_url_path(self._task_status_path, task_uid=task_uid)}"
-                while True:
-                    st_resp = await self._session.request_with_auth_retry("GET", status_url)
-                    if st_resp.status_code >= 400:
-                        failures.append(f"查询任务状态失败: HTTP {st_resp.status_code}")
-                        break
-                    st_doc = self._session.unwrap_json(st_resp.json())
-                    if not isinstance(st_doc, Mapping):
-                        failures.append("查询任务状态返回格式非法")
-                        break
-                    task_status = str(st_doc.get("status") or "")
-                    if task_status in {"succeeded", "failed", "cancelled", "interrupted", "expired"}:
-                        art = st_doc.get("artifact")
-                        if isinstance(art, Mapping):
-                            raw_sk = art.get("storageKey") if "storageKey" in art else art.get("storage_key")
-                            storage_key = str(raw_sk) if raw_sk else None
-                            raw_au = art.get("artifactUid") if "artifactUid" in art else art.get("artifact_uid")
-                            artifact_uid = str(raw_au) if raw_au else None
-                            raw_fn = art.get("filename")
-                            artifact_filename = str(raw_fn) if raw_fn else None
-                        break
-                    if time.monotonic() >= deadline:
-                        failures.append(f"ASYNC_TASK_TIMEOUT: 轮询 {task_uid} 超时")
-                        break
-                    await asyncio.sleep(self._poll_interval)
-
-                template_values = {
-                    "storage_key": storage_key or "",
-                    "artifact_uid": artifact_uid or "",
-                    "task_uid": task_uid or "",
-                }
-                need_storage = "{storage_key}" in self._artifact_download_path
-                need_artifact_uid = "{artifact_uid}" in self._artifact_download_path
-                need_task_uid = "{task_uid}" in self._artifact_download_path
-                can_download = (
-                    (not need_storage or bool(storage_key))
-                    and (not need_artifact_uid or bool(artifact_uid))
-                    and (not need_task_uid or bool(task_uid))
-                    and (bool(storage_key) or bool(artifact_uid) or (need_task_uid and bool(task_uid)))
-                )
-                if can_download:
-                    dl_path = format_url_path(self._artifact_download_path, **template_values)
-                    dl_url = f"{self._base_url}{dl_path}"
-                    dl_resp = await self._session.request_with_auth_retry("GET", dl_url)
-                    if dl_resp.status_code >= 400:
-                        failures.append(f"下载产物失败: HTTP {dl_resp.status_code}")
-                    else:
-                        artifact_bytes = dl_resp.content
-                elif (storage_key or artifact_uid) and (need_storage or need_artifact_uid):
-                    failures.append("下载产物模板占位符缺少对应标识（storage_key / artifact_uid）")
+            storage_key, artifact_filename, artifact_bytes = await self._poll_remote_task(case, acc)
         except Exception as exc:
-            failures.append(f"远端评测异常: {type(exc).__name__}: {exc}")
+            acc.failures.append(f"远端评测异常: {type(exc).__name__}: {exc}")
 
-        response_text = "".join(chunks)
         common_fails, art_rep = _evaluate_common_assertions(
             case,
-            events=events,
-            response_text=response_text,
-            task_uid=task_uid,
-            task_type=task_type,
-            task_status=task_status,
+            events=acc.events,
+            response_text=acc.response_text(),
+            task_uid=acc.task_uid,
+            task_type=acc.task_type,
+            task_status=acc.task_status,
             artifact_bytes=artifact_bytes,
         )
-        failures.extend(common_fails)
-        rich_buf.apply_defaults(telemetry)
+        acc.failures.extend(common_fails)
+        rich_buf.apply_defaults(acc.telemetry)
 
-        prelim = AsyncEvalResult(
-            case_id=case.case_id,
-            passed=len(failures) == 0,
-            latency_ms=int((time.perf_counter() - t0) * 1000),
+        prelim = _build_prelim_result(
+            case,
+            acc,
+            t0=t0,
             turns_executed=turns_executed,
             hitl_rounds=hitl_rounds,
-            events=tuple(events),
-            response_text=response_text,
-            task_uid=task_uid,
-            task_type=task_type,
-            task_status=task_status,
             storage_key=storage_key,
             artifact_filename=artifact_filename,
             artifact_bytes=artifact_bytes,
-            artifact_validation=art_rep,
-            failure_reasons=tuple(failures),
-            finish_reason=finish_reason,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            telemetry=telemetry,
-            tool_calls=tuple(tool_calls),
-            tool_results=tuple(tool_results),
-            transitions=tuple(transitions),
-            user_text=case.turns[0] if case.turns else "",
-            llm_calls=max(llm_calls_counted, int(telemetry.get("llmCalls") or 0)),
-            case_metadata=dict(case.metadata),
+            art_rep=art_rep,
         )
 
         cleanup_ok = await _run_cleanup_and_leak_check(
@@ -585,15 +497,15 @@ class RemoteHttpSseEvalTransport:
             prelim=prelim,
             cleanup_callback=self._cleanup_callback,
             leak_detector=self._leak_detector,
-            failures=failures,
+            failures=acc.failures,
             leak_message="LEAK_DETECTED: 远端清理后仍检测到残留对象",
         )
         return AsyncEvalResult(
             **{
                 **prelim.__dict__,
-                "passed": len(failures) == 0,
+                "passed": len(acc.failures) == 0,
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
-                "failure_reasons": tuple(failures),
+                "failure_reasons": tuple(acc.failures),
                 "cleanup_verified": cleanup_ok,
             }
         )

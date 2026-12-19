@@ -1,13 +1,11 @@
-"""通用多轮 HITL 确认骨架（含强制自定义输入出口、属主/TTL 校验与一次性 CAS 消费）。"""
+"""通用多轮 HITL 确认骨架（含强制自定义输入出口、属主/TTL 校验、修订先成后消事务与 CAS 消费）。"""
 
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_core import AgentContext, ModeSpec, ToolCallRequest, ToolSpec, TurnInput
@@ -31,6 +29,25 @@ from tidaltolabs.agent_plugins._sanitize import (
     strip_protected_dict_keys,
 )
 from tidaltolabs.agent_plugins._version import __version__
+from tidaltolabs.agent_plugins.hitl_config import (
+    AmbiguityDetectorFn,
+    BeforeConfirmGuardFn,
+    DraftDispatchPayloadFn,
+    DraftEnricherFn,
+    DraftImmediateReplyFn,
+    DraftInspectionResult,
+    DraftInspectorFn,
+    DraftRequestBuilderFn,
+    HitlConfirmConfig,
+    HitlResolutionVerification,
+    ReviseHandlerFn,
+    _apply_enriched_draft_helper,
+    _build_revise_directive,
+    _extract_user_values,
+    _KeyedAsyncLockPool,
+    _resolve_action,
+    sanitize_hitl_request_payload,
+)
 
 if TYPE_CHECKING:
     from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
@@ -49,100 +66,7 @@ _SYSTEM_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {"taskUid", "task_uid", "draftId", "draft_id", "taskKind", "task_kind"}
 )
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
-
-
-@dataclass(frozen=True)
-class HitlResolutionVerification:
-    """只读 HITL 回执预校验结果（不消费、不修改底层草案）。"""
-
-    matched: bool
-    valid: bool
-    action: Literal["confirm", "revise", "cancel"] | None = None
-    reason_code: str = "OK"
-    draft: HitlDraft | None = None
-
-
-@dataclass(frozen=True)
-class DraftInspectionResult:
-    """HITL 草案落库前预检结果（LT 扩展点：不通过时驱动内核以 ToolShortCircuitErr 自纠偏）。"""
-
-    ok: bool = True
-    hint: str = ""
-    error_code: str = "HITL_DRAFT_VALIDATION_FAILED"
-    granularity: str | None = None
-    warnings: tuple[str, ...] = ()
-    metadata_patch: dict[str, Any] = field(default_factory=dict)
-
-
-DraftRequestBuilderFn = Callable[[_HitlDraft, AgentContext], HitlRequestPayload | Awaitable[HitlRequestPayload]]
-DraftDispatchPayloadFn = Callable[
-    [_HitlDraft, dict[str, Any], AgentContext],
-    dict[str, Any] | Awaitable[dict[str, Any]],
-]
-DraftImmediateReplyFn = Callable[[_HitlDraft, dict[str, Any]], str]
-AmbiguityDetectorFn = Callable[[ToolCallRequest, AgentContext], bool | Awaitable[bool]]
-DraftInspectorFn = Callable[
-    [_HitlDraft, ToolCallRequest, AgentContext],
-    DraftInspectionResult | Awaitable[DraftInspectionResult],
-]
-DraftEnricherFn = Callable[
-    [_HitlDraft, ToolCallRequest, AgentContext],
-    _HitlDraft | Mapping[str, Any] | None | Awaitable[_HitlDraft | Mapping[str, Any] | None],
-]
-ReviseHandlerFn = Callable[
-    [_HitlDraft, dict[str, Any], str, AgentContext],
-    RouteVerdict | None | Awaitable[RouteVerdict | None],
-]
-BeforeConfirmGuardFn = Callable[
-    [_HitlDraft, dict[str, Any], AgentContext],
-    RouteVerdict | None | Awaitable[RouteVerdict | None],
-]
-
-
-def sanitize_hitl_request_payload(
-    payload: HitlRequestPayload,
-    protected_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
-) -> HitlRequestPayload:
-    """纯函数：自动双向展开 snake/camel 保护键并按大小写无关递归剥离 `initial_values`/`metadata`/`fields`。"""
-    blocked = _expand_protected_keys(protected_keys)
-    if not blocked:
-        return payload
-    cleaned_initial = _strip_keys_recursive(dict(payload.initial_values or {}), blocked)
-    cleaned_meta = _strip_keys_recursive(dict(payload.metadata or {}), blocked)
-    cleaned_fields = [f for f in payload.fields if f.name.casefold() not in blocked]
-    return payload.model_copy(
-        update={
-            "initial_values": cleaned_initial,
-            "metadata": cleaned_meta,
-            "fields": cleaned_fields,
-        }
-    )
-
-
-def _extract_user_values(payload: Mapping[str, Any] | None) -> dict[str, Any]:
-    """从 HitlResolution.payload 中提取用户编辑后的表单值（兼容顶层字典与 `{values: {...}}` 两种形态）。"""
-    if not payload:
-        return {}
-    nested = payload.get("values")
-    if isinstance(nested, Mapping):
-        return dict(nested)
-    return {k: v for k, v in payload.items() if k not in {"selectedOptionIds", "selected_option_ids"}}
-
-
-def _resolve_action(res: Any) -> tuple[Literal["confirm", "revise", "cancel"], bool, str]:
-    """统一解析 HITL 回执动作、是否修订与自定义意见文本。"""
-    # 显式 action/selected_option_id 优先于 HitlResolution 默认的 approved=False
-    if res.action == "cancel" or res.selected_option_id == "cancel":
-        eff_action: Literal["confirm", "revise", "cancel"] = "cancel"
-    elif res.action == "revise" or res.selected_option_id == "revise":
-        eff_action = "revise"
-    elif res.approved is False:
-        eff_action = "cancel"
-    else:
-        eff_action = res.action or "confirm"
-    custom_text = (res.custom_input or "").strip()
-    is_revise = eff_action == "revise" or (eff_action == "confirm" and bool(custom_text))
-    return eff_action, is_revise, custom_text
+_UNSET: Any = object()
 
 
 class MultiRoundHitlConfirmHook:
@@ -150,58 +74,83 @@ class MultiRoundHitlConfirmHook:
 
     约束遵循：
     - C17：强制保证所有发出的 `HitlRequestPayload` 开启 `allow_custom_input=True`，避免预设选项不足导致流程卡死；
-    - C18：`confirm` 在 `route` 阶段 0 次 LLM 推理直通发车；`revise` 携带表单修改与 `custom_input` 回流主循环；
+    - C18：`confirm` 在 `route` 阶段 0 次 LLM 推理直通发车；`revise` 严格先执行修订回调生成新草案并落库，
+      成功后再原子 `consume()` 旧草案（若异常/超时/取消则完整保留旧草案不丢单）；
       `cancel` 销毁草案无副作用；服务端受保护字段 (`protected_payload`) 永不被前端回写覆盖。
     """
 
     def __init__(
         self,
         *,
-        tool_names: Collection[str],
-        task_kind: str,
-        draft_store: HitlDraftStore,
-        request_builder: DraftRequestBuilderFn,
-        confirm_policy: Literal["always", "when_ambiguous", "never"] = "always",
-        ambiguity_detector: AmbiguityDetectorFn | None = None,
-        protected_arg_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
-        dispatch_payload_builder: DraftDispatchPayloadFn | None = None,
-        immediate_reply_builder: DraftImmediateReplyFn | None = None,
-        on_confirmed_dispatch: Callable[[HitlDraft, dict[str, Any], AgentContext], None] | None = None,
-        draft_inspector: DraftInspectorFn | None = None,
-        draft_enricher: DraftEnricherFn | None = None,
-        on_revise: ReviseHandlerFn | None = None,
-        on_before_confirm: BeforeConfirmGuardFn | None = None,
-        max_revisions: int = 3,
-        ttl_seconds: int = 1800,
-        order: int = 15,
-        modes: Collection[str] | None = None,
-        failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed",
-        default_custom_input_label: str = "其他补充或修改意见",
-        default_custom_input_placeholder: str = "若预设选项不符合需求，请直接输入调整要求",
-        expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = True,
+        config: HitlConfirmConfig | None = None,
+        tool_names: Collection[str] | None = None,
+        task_kind: str | None = None,
+        draft_store: HitlDraftStore | None = None,
+        request_builder: DraftRequestBuilderFn | None = None,
+        confirm_policy: Literal["always", "when_ambiguous", "never"] = _UNSET,
+        ambiguity_detector: AmbiguityDetectorFn | None = _UNSET,
+        protected_arg_keys: Collection[str] = _UNSET,
+        dispatch_payload_builder: DraftDispatchPayloadFn | None = _UNSET,
+        immediate_reply_builder: DraftImmediateReplyFn | None = _UNSET,
+        on_confirmed_dispatch: Callable[[HitlDraft, dict[str, Any], AgentContext], None] | None = _UNSET,
+        draft_inspector: DraftInspectorFn | None = _UNSET,
+        draft_enricher: DraftEnricherFn | None = _UNSET,
+        on_revise: ReviseHandlerFn | None = _UNSET,
+        on_before_confirm: BeforeConfirmGuardFn | None = _UNSET,
+        max_revisions: int = _UNSET,
+        ttl_seconds: int = _UNSET,
+        order: int = _UNSET,
+        modes: Collection[str] | None = _UNSET,
+        failure_policy: Literal["fail_open", "fail_closed"] = _UNSET,
+        default_custom_input_label: str = _UNSET,
+        default_custom_input_placeholder: str = _UNSET,
+        expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = _UNSET,
     ) -> None:
-        self.order = int(order)
-        self.failure_policy: Literal["fail_open", "fail_closed"] = failure_policy
-        self._tool_names = frozenset(str(n) for n in tool_names if str(n))
-        self._task_kind = str(task_kind)
-        self._draft_store = draft_store
-        self._request_builder = request_builder
-        self._confirm_policy = confirm_policy
-        self._ambiguity_detector = ambiguity_detector
-        self._protected_keys = _expand_protected_keys(protected_arg_keys)
-        self._dispatch_payload_builder = dispatch_payload_builder
-        self._immediate_reply_builder = immediate_reply_builder
-        self._on_confirmed_dispatch = on_confirmed_dispatch
-        self._draft_inspector = draft_inspector
-        self._draft_enricher = draft_enricher
-        self._on_revise = on_revise
-        self._on_before_confirm = on_before_confirm
-        self._max_revisions = max(0, int(max_revisions))
-        self._ttl_seconds = max(60, int(ttl_seconds))
-        self._modes = frozenset(str(m) for m in modes) if modes is not None else None
-        self._default_custom_label = default_custom_input_label
-        self._default_custom_placeholder = default_custom_input_placeholder
-        self._expose_tool_name_in_metadata = expose_tool_name_in_metadata
+        if config is None:
+            if tool_names is None or task_kind is None or draft_store is None or request_builder is None:
+                raise TypeError("未传入 config 时必须显式提供 tool_names、task_kind、draft_store 与 request_builder")
+            eff_cfg = HitlConfirmConfig(
+                tool_names=tool_names,
+                task_kind=task_kind,
+                draft_store=draft_store,
+                request_builder=request_builder,
+            )
+        else:
+            eff_cfg = config
+
+        def _pick(val: Any, default: Any) -> Any:
+            return default if val is _UNSET else val
+
+        self.config = eff_cfg
+        self.order = int(_pick(order, eff_cfg.order))
+        self.failure_policy: Literal["fail_open", "fail_closed"] = _pick(failure_policy, eff_cfg.failure_policy)
+        raw_tools = tool_names if tool_names is not None else eff_cfg.tool_names
+        self._tool_names = frozenset(str(n) for n in raw_tools if str(n))
+        self._task_kind = str(task_kind if task_kind is not None else eff_cfg.task_kind)
+        self._draft_store = draft_store if draft_store is not None else eff_cfg.draft_store
+        self._request_builder = request_builder if request_builder is not None else eff_cfg.request_builder
+        self._confirm_policy = _pick(confirm_policy, eff_cfg.confirm_policy)
+        self._ambiguity_detector = _pick(ambiguity_detector, eff_cfg.ambiguity_detector)
+        self._protected_keys = _expand_protected_keys(_pick(protected_arg_keys, eff_cfg.protected_arg_keys))
+        self._dispatch_payload_builder = _pick(dispatch_payload_builder, eff_cfg.dispatch_payload_builder)
+        self._immediate_reply_builder = _pick(immediate_reply_builder, eff_cfg.immediate_reply_builder)
+        self._on_confirmed_dispatch = _pick(on_confirmed_dispatch, eff_cfg.on_confirmed_dispatch)
+        self._draft_inspector = _pick(draft_inspector, eff_cfg.draft_inspector)
+        self._draft_enricher = _pick(draft_enricher, eff_cfg.draft_enricher)
+        self._on_revise = _pick(on_revise, eff_cfg.on_revise)
+        self._on_before_confirm = _pick(on_before_confirm, eff_cfg.on_before_confirm)
+        self._max_revisions = max(0, int(_pick(max_revisions, eff_cfg.max_revisions)))
+        self._ttl_seconds = max(60, int(_pick(ttl_seconds, eff_cfg.ttl_seconds)))
+        eff_modes = _pick(modes, eff_cfg.modes)
+        self._modes = frozenset(str(m) for m in eff_modes) if eff_modes is not None else None
+        self._default_custom_label = _pick(default_custom_input_label, eff_cfg.default_custom_input_label)
+        self._default_custom_placeholder = _pick(
+            default_custom_input_placeholder, eff_cfg.default_custom_input_placeholder
+        )
+        self._expose_tool_name_in_metadata = _pick(
+            expose_tool_name_in_metadata, eff_cfg.expose_tool_name_in_metadata
+        )
+        self._revise_locks = _KeyedAsyncLockPool()
         if self._confirm_policy == "when_ambiguous" and self._ambiguity_detector is None:
             logger.warning(
                 "[agent_plugins.hitl] task_kind=%s 配置了 confirm_policy='when_ambiguous' "
@@ -260,6 +209,13 @@ class MultiRoundHitlConfirmHook:
         cleaned = _strip_keys_recursive(dict(values), blocked_keys)
         return dict(cleaned) if isinstance(cleaned, Mapping) else {}
 
+    def _owner_matches(self, draft: HitlDraft, mode_name: str, ctx: AgentContext) -> bool:
+        return (
+            str(draft.user_id) == str(ctx.user_id)
+            and draft.conversation_uid == str(ctx.conversation_uid or "")
+            and draft.mode == str(mode_name)
+        )
+
     async def verify_resolution(
         self,
         turn: TurnInput,
@@ -283,11 +239,7 @@ class MultiRoundHitlConfirmHook:
             )
         if peek.task_kind != self._task_kind:
             return HitlResolutionVerification(matched=False, valid=False, reason_code="NOT_OUR_DRAFT")
-        if (
-            str(peek.user_id) != str(ctx.user_id)
-            or peek.conversation_uid != str(ctx.conversation_uid or "")
-            or peek.mode != str(mode.name)
-        ):
+        if not self._owner_matches(peek, mode.name, ctx):
             return HitlResolutionVerification(
                 matched=True,
                 valid=False,
@@ -314,6 +266,102 @@ class MultiRoundHitlConfirmHook:
             draft=peek,
         )
 
+    async def _handle_revise(
+        self,
+        peek: HitlDraft,
+        request_id: str,
+        sanitized_values: dict[str, Any],
+        custom_text: str,
+        mode: ModeSpec,
+        ctx: AgentContext,
+    ) -> RouteVerdict:
+        """先执行修订回调生成新草案并持久化，成功后再原子消费旧草案（异常/超时/取消绝不丢草案）。
+
+        并发保护说明：进程内按 `request_id` 串行化修订重入，并在回调返回后复核草案状态防复活；
+        跨 Pod 分布式部署时，`on_revise` 回调自身仍须保持幂等。
+        """
+        _ = peek
+        consumed_msg = "无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
+        async with self._revise_locks.acquire(request_id):
+            current = await self._draft_store.get(request_id)
+            if (
+                current is None
+                or current.task_kind != self._task_kind
+                or not self._owner_matches(current, mode.name, ctx)
+            ):
+                return RouteDirectAnswer(content=consumed_msg)
+            if current.round_num >= current.max_revisions:
+                return RouteDirectAnswer(
+                    content=(
+                        f"已达到最大修订轮次上限（{current.max_revisions} 轮），无法继续修订。"
+                        "请基于当前确认卡直接点击「确认」执行（勿再填写修改意见），或点击「取消」重新发起。"
+                    )
+                )
+            next_round = current.round_num + 1
+            if self._on_revise is not None:
+                revise_verdict = self._on_revise(current, sanitized_values, custom_text, ctx)
+                if inspect.isawaitable(revise_verdict):
+                    revise_verdict = await revise_verdict
+                if revise_verdict is not None:
+                    is_same_draft_update = (
+                        isinstance(revise_verdict, RouteHitlPause)
+                        and revise_verdict.request.request_id == request_id
+                    )
+                    if is_same_draft_update:
+                        # 同 request_id 原地修订仍须复核草案未被并发 confirm/cancel 消费或推进越界，防复活已终结草案
+                        after = await self._draft_store.get(request_id)
+                        if (
+                            after is None
+                            or after.task_kind != self._task_kind
+                            or not self._owner_matches(after, mode.name, ctx)
+                            or after.draft_id != current.draft_id
+                            or after.round_num < current.round_num
+                            or after.round_num > current.round_num + 1
+                        ):
+                            return RouteDirectAnswer(content=consumed_msg)
+                    else:
+                        consumed = await self._draft_store.consume(
+                            request_id,
+                            user_id=ctx.user_id,
+                            conversation_uid=ctx.conversation_uid,
+                            mode=mode.name,
+                        )
+                        if consumed is None:
+                            # 并发确认/取消已抢先消费旧草案：清理孤立新草案防止状态泄漏
+                            if (
+                                isinstance(revise_verdict, RouteHitlPause)
+                                and revise_verdict.request.request_id
+                                and revise_verdict.request.request_id != request_id
+                            ):
+                                await self._draft_store.delete(revise_verdict.request.request_id)
+                            return RouteDirectAnswer(content=consumed_msg)
+                    ctx.extras.pop(self._prev_draft_extra_key(), None)
+                    if isinstance(revise_verdict, RouteHitlPause):
+                        rev_exhausted = bool((revise_verdict.request.metadata or {}).get("revisionsExhausted"))
+                        return RouteHitlPause(
+                            request=self._enforce_pause_request(
+                                revise_verdict.request,
+                                ctx,
+                                allow_custom_input=not rev_exhausted,
+                            )
+                        )
+                    revise_out: RouteVerdict = revise_verdict
+                    return revise_out
+
+            # 回流主 LLM 循环时消费旧草案并挂载上下文供后续轮次产出下一版确认草案
+            consumed_draft = await self._draft_store.consume(
+                request_id,
+                user_id=ctx.user_id,
+                conversation_uid=ctx.conversation_uid,
+                mode=mode.name,
+            )
+            if consumed_draft is None:
+                return RouteDirectAnswer(content=consumed_msg)
+            ctx.extras[self._prev_draft_extra_key()] = consumed_draft
+            return RouteContinue(
+                user_directives=[_build_revise_directive(consumed_draft, sanitized_values, custom_text, next_round)]
+            )
+
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
         """在 `route` 阶段拦截针对本 `task_kind` 草案的确认、修订与取消回执。"""
         res = turn.hitl_resolution
@@ -335,22 +383,25 @@ class MultiRoundHitlConfirmHook:
             return RouteContinue()
 
         eff_action, is_revise, custom_text = _resolve_action(res)
-
-        # P0-14 修复：将 max_revisions 上限检查前移至 consume() 之前，
-        # 属主匹配且已达上限时直接拒绝修订：不消费、不回写、不续命 TTL，彻底消除并发 confirm+revise 丢草案竞态。
-        if eff_action != "cancel" and is_revise:
-            owner_matches = (
-                str(peek.user_id) == str(ctx.user_id)
-                and peek.conversation_uid == str(ctx.conversation_uid or "")
-                and peek.mode == str(mode.name)
+        owner_matches = self._owner_matches(peek, mode.name, ctx)
+        if not owner_matches:
+            return RouteDirectAnswer(
+                content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
             )
-            if owner_matches and peek.round_num >= peek.max_revisions:
+
+        # P0-14 & 修订事务修复：上限检查与修订回调执行均在 consume() 之前，彻底杜绝异常/超时丢草案
+        if eff_action != "cancel" and is_revise:
+            if peek.round_num >= peek.max_revisions:
                 return RouteDirectAnswer(
                     content=(
                         f"已达到最大修订轮次上限（{peek.max_revisions} 轮），无法继续修订。"
                         "请基于当前确认卡直接点击「确认」执行（勿再填写修改意见），或点击「取消」重新发起。"
                     )
                 )
+            user_values = _extract_user_values(res.payload)
+            blocked_keys = _expand_protected_keys(self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS)
+            sanitized_values = self._sanitize_nested_values(user_values, blocked_keys)
+            return await self._handle_revise(peek, res.request_id, sanitized_values, custom_text, mode, ctx)
 
         draft = await self._draft_store.consume(
             res.request_id,
@@ -363,48 +414,14 @@ class MultiRoundHitlConfirmHook:
                 content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
             )
 
-        user_values = _extract_user_values(res.payload)
-
         if eff_action == "cancel":
             label = draft.title or self._task_kind
             suffix = f"（备注：{custom_text}）" if custom_text else ""
             return RouteDirectAnswer(content=f"已取消「{label}」操作，未提交任何后台任务{suffix}。")
 
+        user_values = _extract_user_values(res.payload)
         blocked_keys = _expand_protected_keys(self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS)
         sanitized_values = self._sanitize_nested_values(user_values, blocked_keys)
-
-        if is_revise:
-            next_round = draft.round_num + 1
-            if self._on_revise is not None:
-                revise_verdict = self._on_revise(draft, sanitized_values, custom_text, ctx)
-                if inspect.isawaitable(revise_verdict):
-                    revise_verdict = await revise_verdict
-                if revise_verdict is not None:
-                    ctx.extras.pop(self._prev_draft_extra_key(), None)
-                    if isinstance(revise_verdict, RouteHitlPause):
-                        rev_exhausted = bool((revise_verdict.request.metadata or {}).get("revisionsExhausted"))
-                        return RouteHitlPause(
-                            request=self._enforce_pause_request(
-                                revise_verdict.request,
-                                ctx,
-                                allow_custom_input=not rev_exhausted,
-                            )
-                        )
-                    return revise_verdict
-            ctx.extras[self._prev_draft_extra_key()] = draft
-            directive_parts = [
-                f"[多轮 HITL 修订反馈] 当前为「{draft.title or draft.task_kind}」"
-                f"第 {draft.round_num} 轮确认后的修订请求。",
-                f"原草案公开参数：{json.dumps(draft.public_args, ensure_ascii=False)}",
-            ]
-            if sanitized_values:
-                directive_parts.append(f"用户表单修改项：{json.dumps(sanitized_values, ensure_ascii=False)}")
-            if custom_text:
-                directive_parts.append(f"用户自定义修改意见：{custom_text}")
-            directive_parts.append(
-                f"请结合上述意见调整参数/口径或大纲后，再次调用 {draft.tool_name} 产出第 {next_round} 轮确认草案。"
-            )
-            return RouteContinue(user_directives=["\n".join(directive_parts)])
 
         # 确认签批直通发车（0 次多余 LLM 推理）：剔除受保护字段与系统保留键，绝不被前端回写篡改
         if self._dispatch_payload_builder is not None:
@@ -423,7 +440,6 @@ class MultiRoundHitlConfirmHook:
         dispatch_payload.setdefault("taskUid", f"{self._task_kind[:3]}_{uuid.uuid4().hex[:10]}")
         dispatch_payload.setdefault("title", draft.title or f"{self._task_kind}任务")
 
-        # 确认派发前守卫扩展点
         if self._on_before_confirm is not None:
             guard_verdict = self._on_before_confirm(draft, dispatch_payload, ctx)
             if inspect.isawaitable(guard_verdict):
@@ -451,7 +467,8 @@ class MultiRoundHitlConfirmHook:
                             allow_custom_input=not guard_exhausted,
                         )
                     )
-                return guard_verdict
+                guard_out: RouteVerdict = guard_verdict
+                return guard_out
 
         if self._on_confirmed_dispatch is not None:
             self._on_confirmed_dispatch(draft, dispatch_payload, ctx)
@@ -468,6 +485,11 @@ class MultiRoundHitlConfirmHook:
             summary_payload=public_summary,
             immediate_reply=immediate_reply,
         )
+
+    def _apply_enriched_draft(self, draft: HitlDraft, enriched: Any) -> HitlDraft:
+        """合并 `draft_enricher` 返回的草案对象或局部补丁，并强制递归脱敏公开字段。"""
+        res: HitlDraft = _apply_enriched_draft_helper(_HitlDraft, draft, enriched, self._protected_keys)
+        return res
 
     async def before_tool(
         self,
@@ -512,7 +534,6 @@ class MultiRoundHitlConfirmHook:
             if str(k).casefold() in self._protected_keys:
                 protected_payload[k] = v
             else:
-                # 递归剥离嵌套受保护键（含 snake/camel 双向展开）
                 public_args[k] = _strip_keys_recursive(v, self._protected_keys)
 
         draft_id = f"hitl_{self._task_kind}_{uuid.uuid4().hex[:12]}"
@@ -569,56 +590,7 @@ class MultiRoundHitlConfirmHook:
             enriched = self._draft_enricher(draft, call, ctx)
             if inspect.isawaitable(enriched):
                 enriched = await enriched
-            if isinstance(enriched, _HitlDraft):
-                cleaned_pub = _strip_keys_recursive(dict(enriched.public_args), self._protected_keys)
-                cleaned_meta = _strip_keys_recursive(dict(enriched.metadata), self._protected_keys)
-                draft = _HitlDraft(
-                    draft_id=enriched.draft_id,
-                    task_kind=enriched.task_kind,
-                    tool_name=enriched.tool_name,
-                    user_id=enriched.user_id,
-                    conversation_uid=enriched.conversation_uid,
-                    mode=enriched.mode,
-                    round_num=enriched.round_num,
-                    max_revisions=enriched.max_revisions,
-                    title=enriched.title,
-                    public_args=dict(cleaned_pub) if isinstance(cleaned_pub, Mapping) else {},
-                    protected_payload=dict(enriched.protected_payload),
-                    created_at=enriched.created_at,
-                    expires_at=enriched.expires_at,
-                    metadata=dict(cleaned_meta) if isinstance(cleaned_meta, Mapping) else {},
-                )
-            elif isinstance(enriched, Mapping):
-                upd_pub = dict(draft.public_args)
-                if isinstance(enriched.get("public_args"), Mapping):
-                    cleaned_patch = _strip_keys_recursive(dict(enriched["public_args"]), self._protected_keys)
-                    if isinstance(cleaned_patch, Mapping):
-                        upd_pub.update(dict(cleaned_patch))
-                upd_prot = dict(draft.protected_payload)
-                if isinstance(enriched.get("protected_payload"), Mapping):
-                    upd_prot.update(dict(enriched["protected_payload"]))
-                upd_meta = dict(draft.metadata)
-                if isinstance(enriched.get("metadata"), Mapping):
-                    cleaned_meta = _strip_keys_recursive(dict(enriched["metadata"]), self._protected_keys)
-                    if isinstance(cleaned_meta, Mapping):
-                        upd_meta.update(dict(cleaned_meta))
-                upd_title = str(enriched.get("title") or draft.title)
-                draft = _HitlDraft(
-                    draft_id=draft.draft_id,
-                    task_kind=draft.task_kind,
-                    tool_name=draft.tool_name,
-                    user_id=draft.user_id,
-                    conversation_uid=draft.conversation_uid,
-                    mode=draft.mode,
-                    round_num=draft.round_num,
-                    max_revisions=draft.max_revisions,
-                    title=upd_title,
-                    public_args=upd_pub,
-                    protected_payload=upd_prot,
-                    created_at=draft.created_at,
-                    expires_at=draft.expires_at,
-                    metadata=upd_meta,
-                )
+            draft = self._apply_enriched_draft(draft, enriched)
 
         saved = await self._draft_store.save(draft, ttl_seconds=self._ttl_seconds)
 
@@ -674,6 +646,7 @@ __all__ = [
     "DraftInspectionResult",
     "DraftInspectorFn",
     "DraftRequestBuilderFn",
+    "HitlConfirmConfig",
     "HitlResolutionVerification",
     "MultiRoundHitlConfirmHook",
     "ReviseHandlerFn",

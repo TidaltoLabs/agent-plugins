@@ -163,11 +163,28 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
     assert "CAST(" not in seen_sql[0]
     assert "GROUP BY bucket_key, _is_empty" in seen_sql[0]
 
-    # "__NULL__" 作为真实前缀保留在 bucket 中，O101 + O102 合并为 IN ('O101', 'O102')，空串与 NULL 合并成一组
+    # 默认 auto 模式必须输出 collation 安全的 SUBSTR(...) IN (...)，防止 PG/MySQL 默认排序规则重行/漏行
     preds = [c.where_predicate for c in plan.chunks]
     assert any("SUBSTR(code, 1, 4) IN ('__NULL__')" in p for p in preds)
     assert any("SUBSTR(code, 1, 4) IN ('O101', 'O102')" in p for p in preds)
     assert any("code IS NULL OR code = ''" in p for p in preds)
+
+    # 显式开启 predicate_mode="range" 时合并相邻定长前缀为半开区间，并对 "__NULL__" 安全回退 SUBSTR
+    ks_range = KeyPrefixBucketChunkStrategy(
+        "code",
+        prefix_length=4,
+        cast_type=None,
+        merge_empty_with_null=True,
+        escape_backslash=False,
+        target_rows_per_chunk=50,
+        min_rows_to_chunk=10,
+        dialect="starrocks",
+        predicate_mode="range",
+    )
+    range_plan = await ks_range.plan_chunks(prep, probe_query=_probe_3col)
+    range_preds = [c.where_predicate for c in range_plan.chunks]
+    assert any("SUBSTR(code, 1, 4) IN ('__NULL__')" in p for p in range_preds)
+    assert any("(code >= 'O101' AND code < 'O103')" in p for p in range_preds)
 
     # ChainedChunkStrategy：策略 1 无日期范围自动回退策略 2
     chain = ChainedChunkStrategy([DateRangeChunkStrategy(None, min_rows_to_chunk=10), ks])

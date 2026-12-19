@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Literal, Protocol
@@ -292,8 +292,94 @@ class DateRangeChunkStrategy:
         return ChunkProbePlan(chunks=tuple(chunks), strategy_name=self.name)
 
 
+def _is_safe_ascii_prefix(value: str) -> bool:
+    """判定前缀是否全部为可安全做代码点字典序递增的可见 ASCII 字符（排除 `~` 及以上边界）。"""
+    if not value:
+        return False
+    return all(0x20 <= ord(ch) <= 0x7E for ch in value) and ord(value[-1]) < 0x7E
+
+
+def _next_ascii_prefix(value: str) -> str:
+    """计算定长 ASCII 前缀的排他上界（末字符码点 + 1）。"""
+    return value[:-1] + chr(ord(value[-1]) + 1)
+
+
+def _binary_collate_suffix(dialect_name: str) -> str:
+    """返回指定方言用于显式 `range` 模式的二进制/代码点排序修饰符。"""
+    key = (dialect_name or "").strip().lower()
+    if key in {"postgres", "postgresql", "pg", "duckdb", "ansi"}:
+        return ' COLLATE "C"'
+    if key in {"sqlite", "sqlite3"}:
+        return " COLLATE BINARY"
+    # MySQL / StarRocks / Doris 默认不强插方言不兼容的 COLLATE 子句，由调用方在 range 模式下保证二进制排序
+    return ""
+
+
+def _build_prefix_chunk_predicate(
+    *,
+    column: str,
+    cast_expr: str,
+    prefix_length: int,
+    keys: Sequence[str],
+    quote_fn: Callable[[str], str],
+    substr_fn: Callable[[str, int], str],
+    predicate_mode: Literal["auto", "range", "substr"],
+    dialect_name: str = "ansi",
+) -> str:
+    """构造键前缀分块 WHERE 谓词。
+
+    安全策略（防默认 `en_US.UTF-8`/`zh_CN.UTF-8`/`utf8mb4_0900_ai_ci` collation 重行或漏行）：
+    - `auto`（默认）与 `substr` 统一输出 collation 安全的 `SUBSTR(...) IN (...)`；
+    - 仅当调用方显式指定 `predicate_mode="range"` 时才生成合并半开区间（PG/DuckDB/ANSI 附带
+      `COLLATE "C"`，SQLite 附带 `COLLATE BINARY`；MySQL/StarRocks/Doris 需调用方确保列为二进制排序规则）。
+    """
+    unique_keys = sorted(dict.fromkeys(keys))
+    if not unique_keys:
+        return "1=0"
+
+    if predicate_mode != "range":
+        sub_expr = substr_fn(cast_expr, prefix_length)
+        in_vals = ", ".join(quote_fn(k) for k in unique_keys)
+        return f"{sub_expr} IN ({in_vals})"
+
+    collate_expr = _binary_collate_suffix(dialect_name)
+    col_cmp = f"{column}{collate_expr}"
+    clauses: list[str] = []
+    full_range_keys: list[str] = []
+    fallback_keys: list[str] = []
+    for k in unique_keys:
+        if len(k) < prefix_length and _is_safe_ascii_prefix(k):
+            clauses.append(f"{col_cmp} = {quote_fn(k)}")
+        elif len(k) == prefix_length and _is_safe_ascii_prefix(k):
+            full_range_keys.append(k)
+        else:
+            fallback_keys.append(k)
+
+    # 合并相邻可递增定长前缀为单一半开区间 `[lo, hi)`，减少 OR 分支并最大化索引命中率
+    if full_range_keys:
+        run_lo = full_range_keys[0]
+        run_hi = _next_ascii_prefix(run_lo)
+        for k in full_range_keys[1:]:
+            if k == run_hi:
+                run_hi = _next_ascii_prefix(k)
+            else:
+                clauses.append(f"({col_cmp} >= {quote_fn(run_lo)} AND {col_cmp} < {quote_fn(run_hi)})")
+                run_lo = k
+                run_hi = _next_ascii_prefix(k)
+        clauses.append(f"({col_cmp} >= {quote_fn(run_lo)} AND {col_cmp} < {quote_fn(run_hi)})")
+
+    if fallback_keys:
+        sub_expr = substr_fn(cast_expr, prefix_length)
+        in_vals = ", ".join(quote_fn(k) for k in fallback_keys)
+        clauses.append(f"{sub_expr} IN ({in_vals})")
+
+    if len(clauses) == 1:
+        return clauses[0]
+    return "(" + " OR ".join(clauses) + ")"
+
+
 class KeyPrefixBucketChunkStrategy:
-    """方言感知两段式 NULL/空串隔离与 `IN (...)` 参数化键前缀分桶策略。"""
+    """方言感知两段式 NULL/空串隔离键前缀分桶策略（默认安全 `SUBSTR`，显式 `range` 启用范围合并）。"""
 
     name = "key_prefix_bucket"
 
@@ -312,6 +398,7 @@ class KeyPrefixBucketChunkStrategy:
         min_rows_to_chunk: int = 2_000,
         allow_joins: bool = False,
         dialect: str | SqlDialectAdapter | None = None,
+        predicate_mode: Literal["auto", "range", "substr"] = "auto",
     ) -> None:
         col = str(column or "").strip()
         if not _SAFE_QUAL_COL_RE.fullmatch(col):
@@ -337,6 +424,9 @@ class KeyPrefixBucketChunkStrategy:
         self._max_buckets = max(1, int(max_buckets))
         self._min_rows = max(1, int(min_rows_to_chunk))
         self._allow_joins = bool(allow_joins)
+        if predicate_mode not in ("auto", "range", "substr"):
+            raise ValueError(f"不支持的分桶谓词模式: {predicate_mode!r}")
+        self._predicate_mode: Literal["auto", "range", "substr"] = predicate_mode
 
     def _quote(self, value: str) -> str:
         if self._escape_backslash is not None:
@@ -433,10 +523,17 @@ class KeyPrefixBucketChunkStrategy:
 
         packed = _pack_weighted_buckets(items, target_rows_per_chunk=self._target_rows)
         chunks: list[ExportChunkSpec] = []
-        sub_expr = self._dialect.substr_prefix(cast_expr, self._prefix_length)
         for idx, grp in enumerate(packed, start=1):
-            in_vals = ", ".join(self._quote(it[1]) for it in grp)
-            combined_pred = f"{sub_expr} IN ({in_vals})"
+            combined_pred = _build_prefix_chunk_predicate(
+                column=self._column,
+                cast_expr=cast_expr,
+                prefix_length=self._prefix_length,
+                keys=[it[1] for it in grp],
+                quote_fn=self._quote,
+                substr_fn=self._dialect.substr_prefix,
+                predicate_mode=self._predicate_mode,
+                dialect_name=self._dialect.safe_sql_dialect,
+            )
             lbl = grp[0][0] if len(grp) == 1 else f"{grp[0][0]}..{grp[-1][0]}"
             est = sum(it[2] for it in grp)
             chunks.append(

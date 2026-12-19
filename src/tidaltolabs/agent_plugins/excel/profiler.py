@@ -21,6 +21,8 @@ from tidaltolabs.agent_plugins.excel.cells import (
 _MAX_DISTINCT_TRACK = 2000
 _MAX_PERIOD_TRACK = 500
 _WIDTH_SAMPLE_ROWS = 200
+DEFAULT_MAX_PROFILE_COLUMNS = 256
+DEFAULT_MAX_DIM_SAMPLE_ROWS = 50_000
 _DATE_STR_RE = re.compile(r"^\d{4}[-/]\d{2}(?:[-/]\d{2})?(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$")
 _YEAR_STR_RE = re.compile(r"^(?:19|20)\d{2}$")
 
@@ -68,6 +70,8 @@ class RichCoverageProfiler:
         period_raw_keys: Iterable[str] = _DEFAULT_PERIOD_RAW_KEYS,
         id_header_keywords: Sequence[str] = _DEFAULT_ID_HEADER_KEYWORDS,
         scope_name_sanitizer: Callable[[str], str] | None = None,
+        max_profile_columns: int = DEFAULT_MAX_PROFILE_COLUMNS,
+        max_dim_sample_rows: int = DEFAULT_MAX_DIM_SAMPLE_ROWS,
     ) -> None:
         self.display_headers = [str(h) for h in display_headers]
         self.raw_headers = [str(h) for h in raw_headers]
@@ -75,6 +79,10 @@ class RichCoverageProfiler:
         if len(self.raw_headers) != n:
             raise ValueError("display_headers 与 raw_headers 长度必须一致")
         self.col_count = n
+        self._max_profile_columns = max(1, int(max_profile_columns))
+        self._max_dim_sample_rows = max(1, int(max_dim_sample_rows))
+        self._profile_col_limit = min(n, self._max_profile_columns)
+        self._profile_truncated = n > self._max_profile_columns
         self.masked_flags = [bool(m) for m in masked_flags] if len(masked_flags) == n else [False] * n
         self._scope_sanitizer = scope_name_sanitizer
         period_raw_set = {str(k).strip().lower() for k in period_raw_keys}
@@ -85,8 +93,9 @@ class RichCoverageProfiler:
         self.width_max = [max(12, min(48, display_width(h) + 4)) for h in self.display_headers]
 
         self._period_candidates: list[bool] = [
-            any(kw in h for kw in period_header_keywords) or r.strip().lower() in period_raw_set
-            for h, r in zip(self.display_headers, self.raw_headers, strict=True)
+            i < self._profile_col_limit
+            and (any(kw in h for kw in period_header_keywords) or r.strip().lower() in period_raw_set)
+            for i, (h, r) in enumerate(zip(self.display_headers, self.raw_headers, strict=True))
         ]
         self._id_like: list[bool] = [
             _matches_id_keyword(h, id_kw) or _matches_id_keyword(r, id_kw)
@@ -95,13 +104,13 @@ class RichCoverageProfiler:
         self._period_min: list[str | None] = [None] * n
         self._period_max: list[str | None] = [None] * n
         self._period_distinct: list[set[str]] = [set() for _ in range(n)]
-        self._period_overflow: list[bool] = [False] * n
+        self._period_overflow: list[bool] = [i >= self._profile_col_limit for i in range(n)]
 
         self._dim_counts: list[dict[str, int]] = [{} for _ in range(n)]
         self._dim_disabled: list[bool] = [
-            masked or is_period or is_id
-            for masked, is_period, is_id in zip(
-                self.masked_flags, self._period_candidates, self._id_like, strict=True
+            (i >= self._profile_col_limit) or masked or is_period or is_id
+            for i, (masked, is_period, is_id) in enumerate(
+                zip(self.masked_flags, self._period_candidates, self._id_like, strict=True)
             )
         ]
         self._numeric_hits: list[int] = [0] * n
@@ -122,6 +131,10 @@ class RichCoverageProfiler:
                 if w > self.width_max[i]:
                     self.width_max[i] = min(48, w)
 
+            # 宽表/超长表 OOM 防护：超出列数上限或维度采样行数上限后仅维护 O(1) 非空率计数
+            if i >= self._profile_col_limit:
+                continue
+
             is_date_val = bool(_DATE_STR_RE.match(text))
             is_year_val = bool(_YEAR_STR_RE.match(text)) and self._period_candidates[i]
             if self._period_candidates[i] and (is_date_val or is_year_val or len(text) <= 20):
@@ -140,7 +153,7 @@ class RichCoverageProfiler:
                         self._period_overflow[i] = True
                 continue
 
-            if self._dim_disabled[i]:
+            if self._dim_disabled[i] or row_idx > self._max_dim_sample_rows:
                 continue
             if _NUMERIC_TEXT_RE.match(text):
                 self._numeric_hits[i] += 1
@@ -269,27 +282,41 @@ class RichCoverageProfiler:
             "maskedColumns": [str(m) for m in masked_headers if m],
             "periodBrief": period_brief,
             "dimensionBrief": dim_brief,
+            "profiledColumnCount": self._profile_col_limit,
+            "profileTruncated": self._profile_truncated,
         }
 
 
 class StreamingCoverageProfiler:
-    """单遍流式字段覆盖率与类型推断统计器（零全量内存缓冲）。"""
+    """单遍流式字段覆盖率与类型推断统计器（零全量内存缓冲，含宽表列数与采样上限保护）。"""
 
-    def __init__(self, columns: Sequence[str]) -> None:
+    def __init__(
+        self,
+        columns: Sequence[str],
+        *,
+        max_profile_columns: int = DEFAULT_MAX_PROFILE_COLUMNS,
+        max_sample_rows: int = DEFAULT_MAX_DIM_SAMPLE_ROWS,
+    ) -> None:
         self._columns = list(columns)
+        self._profile_col_limit = min(len(self._columns), max(1, int(max_profile_columns)))
+        self._max_sample_rows = max(1, int(max_sample_rows))
+        self.profile_truncated = len(self._columns) > self._profile_col_limit
         self._total_rows = 0
         self._non_null = [0] * len(self._columns)
-        self._types: list[set[str]] = [set() for _ in self._columns]
-        self._samples: list[str] = [""] * len(self._columns)
+        self._types: list[set[str]] = [set() for _ in range(self._profile_col_limit)]
+        self._samples: list[str] = [""] * self._profile_col_limit
 
     def observe_row(self, row: Sequence[Any]) -> None:
-        """流式消费一行原始数据并实时更新列统计与示例值。"""
+        """流式消费一行原始数据并实时更新列统计与示例值（超列数上限仅记非空率）。"""
         self._total_rows += 1
+        sample_types = self._total_rows <= self._max_sample_rows
         for idx in range(len(self._columns)):
             val = row[idx] if idx < len(row) else None
             if val is None or (isinstance(val, str) and not val.strip()):
                 continue
             self._non_null[idx] += 1
+            if idx >= self._profile_col_limit or not sample_types:
+                continue
             if isinstance(val, bool):
                 self._types[idx].add("bool")
             elif isinstance(val, (int, float, Decimal)):
@@ -305,13 +332,18 @@ class StreamingCoverageProfiler:
         for idx, name in enumerate(self._columns):
             nn = self._non_null[idx]
             pct = round((nn / self._total_rows) * 100, 2) if self._total_rows > 0 else 0.0
-            tset = self._types[idx]
-            if not tset:
-                inferred = "empty"
-            elif len(tset) == 1:
-                inferred = next(iter(tset))
+            if idx >= self._profile_col_limit:
+                inferred = "unprofiled"
+                sample_val = ""
             else:
-                inferred = "mixed"
+                tset = self._types[idx]
+                if not tset:
+                    inferred = "empty"
+                elif len(tset) == 1:
+                    inferred = next(iter(tset))
+                else:
+                    inferred = "mixed"
+                sample_val = self._samples[idx]
             out.append(
                 ColumnCoverageProfile(
                     column_name=name,
@@ -319,7 +351,7 @@ class StreamingCoverageProfiler:
                     total_rows=self._total_rows,
                     coverage_pct=pct,
                     inferred_type=inferred,
-                    sample_value=self._samples[idx],
+                    sample_value=sample_val,
                 )
             )
         return tuple(out)
@@ -327,6 +359,8 @@ class StreamingCoverageProfiler:
 
 __all__ = [
     "ColumnCoverageProfile",
+    "DEFAULT_MAX_DIM_SAMPLE_ROWS",
+    "DEFAULT_MAX_PROFILE_COLUMNS",
     "RichCoverageProfiler",
     "StreamingCoverageProfiler",
     "SummaryTableSection",

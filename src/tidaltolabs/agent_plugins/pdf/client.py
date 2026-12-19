@@ -188,18 +188,26 @@ class PdfRenderClient:
         omit_empty_theme: bool = False,
         default_ext: str = "pdf",
     ) -> dict[str, Any]:
-        """构建可直接提交至 morphdoc `/api/v1/render` 的规范 JSON 载荷。"""
-        return dict(
-            self._morphdoc.build_render_payload(
-                self._prepare_request(request),
-                omit_empty_theme=omit_empty_theme,
-                default_ext=default_ext,
+        """构建可直接提交至 morphdoc `/api/v1/render` 的规范 JSON 载荷（将 `MorphdocError` 转为 `CoreError`）。"""
+        try:
+            return dict(
+                self._morphdoc.build_render_payload(
+                    self._prepare_request(request),
+                    omit_empty_theme=omit_empty_theme,
+                    default_ext=default_ext,
+                )
             )
-        )
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
 
     @staticmethod
     def _to_core_error(exc: Any) -> CoreError:
-        code = str(getattr(exc, "error_code", "MORPHDOC_ERROR")).replace("MORPHDOC_", "PDF_")
+        raw_code = getattr(exc, "error_code", None)
+        code_str = str(raw_code).strip() if raw_code is not None else ""
+        code = (code_str or "MORPHDOC_ERROR").replace("MORPHDOC_", "PDF_") or "PDF_ERROR"
         msg = str(getattr(exc, "message", str(exc)))
         status_code = int(getattr(exc, "status_code", 502))
         return CoreError(code, msg, status_code=status_code)
@@ -215,8 +223,14 @@ class PdfRenderClient:
         return self._locked_theme or req_theme or self._default_theme or "formal-report"
 
     async def health_check(self) -> bool:
-        """检查分页 PDF 渲染服务是否健康就绪（GET /health/ready）。"""
-        return bool(await self._morphdoc.health_check())
+        """检查分页 PDF 渲染服务是否健康就绪（GET /health/ready，将 `MorphdocError` 转为 `CoreError`）。"""
+        try:
+            return bool(await self._morphdoc.health_check())
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
 
     async def get_capabilities(
         self,

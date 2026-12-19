@@ -6,6 +6,8 @@ import re
 from collections.abc import Sequence
 from typing import Literal
 
+from tidaltolabs.safe_sql import iter_sql_tokens
+
 ExportGranularity = Literal["probe", "aggregate", "detail", "unknown"]
 
 DEFAULT_SQL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -58,10 +60,6 @@ DEFAULT_AGGREGATE_TABLE_HINTS: tuple[str, ...] = (
     "_rollup",
 )
 
-_SQL_LEX_STRIP_RE = re.compile(
-    r"'(?:\\.|''|[^'\\])*'|/\*.*?\*/|--[^\n]*",
-    re.DOTALL,
-)
 _AGG_FUNC_RE = re.compile(
     r"\b(?:count|sum|avg|min|max|approx_count_distinct|group_concat|"
     r"string_agg|array_agg|bitmap_union_count|hll_union_agg|percentile_approx)\s*\(",
@@ -81,13 +79,30 @@ _META_PROBE_RE = re.compile(r"^\s*(?:show|describe|desc|explain)\b", re.IGNORECA
 _TABLE_REF_RE = re.compile(r"\b(?:from|join)\s+([`\"'\w\.]+)", re.IGNORECASE)
 
 
-def _strip_sql_comments_and_literals(sql: str) -> str:
-    """单趟词法扫描：优先保留并脱敏单引号字符串字面量，再剥离 `/*...*/` 与 `--` 注释。"""
-    cleaned = _SQL_LEX_STRIP_RE.sub(
-        lambda m: "''" if m.group(0).startswith("'") else " ",
-        str(sql or ""),
-    )
-    return cleaned.strip()
+def _strip_sql_comments_and_literals(
+    sql: str,
+    *,
+    dialect: str | None = None,
+) -> str:
+    """复用 `safe_sql.iter_sql_tokens` 单趟词法脱敏字符串字面量并剥离单行/块注释。
+
+    未显式指定 `dialect` 时按宽松启发式开启 `backslash_escape=True`，
+    避免 MySQL / StarRocks / Doris 等方言中的 `\\'` 转义引号截断后误识别关键字。
+    """
+    raw = str(sql or "")
+    if not raw:
+        return ""
+    eff_dialect = dialect or "ansi"
+    bs_override: bool | None = True if dialect is None else None
+    parts: list[str] = []
+    for tok in iter_sql_tokens(raw, dialect=eff_dialect, backslash_escape=bs_override):
+        if tok.kind in {"string", "dollar_string"}:
+            parts.append("''")
+        elif tok.kind in {"line_comment", "block_comment"}:
+            parts.append(" ")
+        else:
+            parts.append(tok.text)
+    return "".join(parts).strip()
 
 
 def _find_matching_paren(text: str, open_idx: int) -> int:
@@ -213,10 +228,11 @@ def classify_sql_granularity(
     *,
     row_count: int | None = None,
     columns: Sequence[str] = (),
+    dialect: str | None = None,
 ) -> ExportGranularity:
     """基于括号深度与 CTE 作用域感知的语法分析判定 SQL 粒度（probe / aggregate / detail / unknown）。"""
     _ = columns
-    cleaned = _strip_sql_comments_and_literals(sql)
+    cleaned = _strip_sql_comments_and_literals(sql, dialect=dialect)
     if not cleaned:
         return "unknown"
 
