@@ -7,10 +7,11 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 K = TypeVar("K")
 V = TypeVar("V")
+_UNSET: Any = object()
 
 
 def read_cgroup_memory_ratio() -> float | None:
@@ -72,14 +73,15 @@ class BoundedTtlCache(Generic[K, V]):
         self._last_mem_ratio: float | None = None
         self._entries: OrderedDict[K, tuple[V, float]] = OrderedDict()
 
-    def _evict_expired(self, now: float) -> None:
+    def _evict_expired(self, now: float) -> int:
         expired_keys = [k for k, (_, exp) in self._entries.items() if exp <= now]
         for k in expired_keys:
             self._entries.pop(k, None)
+        return len(expired_keys)
 
-    def _evict_if_memory_pressure(self, now: float) -> None:
+    def _evict_if_memory_pressure(self, now: float) -> int:
         if self._high_memory_ratio is None:
-            return
+            return 0
         sampled = False
         if (
             self._last_mem_check_at is None
@@ -90,12 +92,127 @@ class BoundedTtlCache(Generic[K, V]):
             self._last_mem_check_at = now
             sampled = True
         if not sampled:
-            return
+            return 0
         ratio = self._last_mem_ratio
         if ratio is not None and ratio >= self._high_memory_ratio and len(self._entries) > 1:
-            target = max(1, len(self._entries) // 2)
-            while len(self._entries) > target:
-                self._entries.popitem(last=False)
+            return self._evict_oldest_half_locked()
+        return 0
+
+    def _evict_oldest_half_locked(self, *, batch_size: int | None = None, protect_recent: int = 0) -> int:
+        """在持锁状态下按 LRU 顺序驱逐最旧条目（可保护最近访问的 `protect_recent` 项）。"""
+        total = len(self._entries)
+        protected = max(0, int(protect_recent))
+        evictable = max(0, total - protected)
+        if evictable <= 0:
+            return 0
+        if batch_size is not None:
+            count = min(evictable, max(0, int(batch_size)))
+        else:
+            count = max(0, total - max(1, total // 2)) if total > 1 else 0
+            count = min(evictable, count)
+        removed = 0
+        while removed < count and self._entries:
+            self._entries.popitem(last=False)
+            removed += 1
+        return removed
+
+    @property
+    def max_entries(self) -> int:
+        """当前允许的最大条目上限。"""
+        with self._lock:
+            return self._max_entries
+
+    @property
+    def ttl_seconds(self) -> float:
+        """当前默认 TTL 秒数。"""
+        with self._lock:
+            return self._ttl_seconds
+
+    @property
+    def high_memory_ratio(self) -> float | None:
+        """当前容器内存高压驱逐阈值（`None` 表示禁用）。"""
+        with self._lock:
+            return self._high_memory_ratio
+
+    @property
+    def memory_check_interval_seconds(self) -> float:
+        """当前内存水位采样间隔秒数。"""
+        with self._lock:
+            return self._memory_check_interval
+
+    def configure(
+        self,
+        *,
+        max_entries: int | None = None,
+        ttl_seconds: float | None = None,
+        high_memory_ratio: float | None = _UNSET,
+        memory_check_interval_seconds: float | None = None,
+    ) -> None:
+        """运行期热更新缓存参数；若调小 `max_entries`，立即按 LRU 收缩至新上限。"""
+        with self._lock:
+            if max_entries is not None:
+                self._max_entries = max(1, int(max_entries))
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
+            if ttl_seconds is not None:
+                self._ttl_seconds = max(0.0, float(ttl_seconds))
+            if high_memory_ratio is not _UNSET:
+                self._high_memory_ratio = high_memory_ratio
+            if memory_check_interval_seconds is not None:
+                self._memory_check_interval = max(0.0, float(memory_check_interval_seconds))
+
+    def evict_expired(self, *, now: float | None = None) -> int:
+        """显式清理全部已过期条目并返回清理数量。"""
+        with self._lock:
+            return self._evict_expired(self._clock() if now is None else float(now))
+
+    def evict_under_pressure(
+        self,
+        *,
+        ratio: float | None = None,
+        batch_size: int | None = None,
+        protect_recent: int = 0,
+    ) -> int:
+        """按容器内存水位或显式 `ratio` 执行压力驱逐，并支持保护最近访问的 `protect_recent` 项。"""
+        with self._lock:
+            now = self._clock()
+            expired_removed = self._evict_expired(now)
+            if self._high_memory_ratio is None:
+                return expired_removed
+            eff_ratio = self._memory_reader() if ratio is None else ratio
+            self._last_mem_ratio = eff_ratio
+            self._last_mem_check_at = now
+            if eff_ratio is None or eff_ratio < self._high_memory_ratio:
+                return expired_removed
+            return expired_removed + self._evict_oldest_half_locked(
+                batch_size=batch_size,
+                protect_recent=protect_recent,
+            )
+
+    def stats(self) -> dict[str, int]:
+        """返回缓存容量与实时有效条目统计。"""
+        with self._lock:
+            self._evict_expired(self._clock())
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+            }
+
+    def snapshot(self) -> dict[K, V]:
+        """清理过期项后返回当前全部有效条目的浅拷贝字典。"""
+        with self._lock:
+            self._evict_expired(self._clock())
+            return {k: v for k, (v, _) in self._entries.items()}
+
+    def __contains__(self, key: object) -> bool:
+        with self._lock:
+            item = self._entries.get(key)  # type: ignore[arg-type]
+            if item is None:
+                return False
+            if item[1] <= self._clock():
+                self._entries.pop(key, None)  # type: ignore[arg-type]
+                return False
+            return True
 
     def get(self, key: K) -> V | None:
         """读取有效缓存并刷新 LRU 访问序；过期或不存在返回 `None`。"""

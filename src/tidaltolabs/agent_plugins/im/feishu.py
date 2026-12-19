@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from tidaltolabs.agent_plugins.im.sink import (
@@ -43,8 +43,8 @@ def neutralize_mention_tags(text: str) -> str:
 
 
 def neutralize_card_contents(card: Any) -> Any:
-    """递归净化整张卡片下所有 `content` 字符串字段，返回新对象且不影响 `behaviors`/`value`/`url`。"""
-    if isinstance(card, dict):
+    """递归净化卡片下所有 `content` 字符串（兼容 `Mapping`/`tuple`），不影响 `behaviors`/`value`/`url`。"""
+    if isinstance(card, Mapping):
         return {
             key: (
                 neutralize_mention_tags(value)
@@ -53,7 +53,7 @@ def neutralize_card_contents(card: Any) -> Any:
             )
             for key, value in card.items()
         }
-    if isinstance(card, list):
+    if isinstance(card, (list, tuple)):
         return [neutralize_card_contents(item) for item in card]
     return card
 
@@ -382,20 +382,33 @@ async def deliver_final_card_reply(
     title: str = "智能助手",
     header_template: str = "blue",
     max_chars: int = DEFAULT_FEISHU_CARD_MAX_CHARS,
+    neutralize_mentions: bool = False,
+    card_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> list[str]:
-    """终态卡片交付：超长无损分页，若存在过程卡则优先原地 PATCH 替换第一片，失败时降级新建。"""
+    """终态卡片交付：超长无损分页，若存在过程卡则优先原地 PATCH 替换第一片，失败时降级新建。
+
+    支持可选 `card_transform` 出站卡片后处理与 `neutralize_mentions=True` 再次执行 `<at>` 标签净化。
+    """
     parts = split_markdown_for_cards(text, max_chars=max_chars)
     total = len(parts)
     delivered_ids: list[str] = []
 
+    def _finalize_card(card: dict[str, Any]) -> dict[str, Any]:
+        out = card_transform(card) if card_transform is not None else card
+        if neutralize_mentions:
+            out = neutralize_card_contents(out)
+        return out
+
     for idx, chunk in enumerate(parts, start=1):
         chunk_title = title if total == 1 else f"{title}（{idx}/{total}）"
         if idx == 1 and process_card_message_id and patch_card_fn is not None:
-            patch_card = build_feishu_text_reply_card(
-                chunk,
-                title=chunk_title,
-                header_template=header_template,
-                update_multi=True,
+            patch_card = _finalize_card(
+                build_feishu_text_reply_card(
+                    chunk,
+                    title=chunk_title,
+                    header_template=header_template,
+                    update_multi=True,
+                )
             )
             patched = False
             try:
@@ -410,11 +423,13 @@ async def deliver_final_card_reply(
                 delivered_ids.append(process_card_message_id)
                 continue
 
-        new_card = build_feishu_text_reply_card(
-            chunk,
-            title=chunk_title,
-            header_template=header_template,
-            update_multi=False,
+        new_card = _finalize_card(
+            build_feishu_text_reply_card(
+                chunk,
+                title=chunk_title,
+                header_template=header_template,
+                update_multi=False,
+            )
         )
         msg_id = await send_card_fn(new_card)
         if msg_id:

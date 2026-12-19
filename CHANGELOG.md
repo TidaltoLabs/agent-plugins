@@ -2,6 +2,13 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-rc.2] - 2026-12-19
+
+- `im.feishu`：`neutralize_card_contents` 兼容 `Mapping`/`tuple`；`deliver_final_card_reply` 新增 `neutralize_mentions` 与 `card_transform`。
+- `gateway.cache.BoundedTtlCache`：补齐只读属性、`configure`（`_UNSET` 哨兵 + 缩容即时驱逐）、`evict_expired`、`evict_under_pressure`（先清过期 + `protect_recent` 保护热会话）、`stats`、`snapshot`、`__contains__`。
+- `report` / `pdf` 依赖下界对齐 `markdown-kit>=0.8.0,<1.0`；`_is_zero_series_echarts_spec` 优先委托 `is_all_zero_option(..., treat_empty_as_zero=True)` 并保留混合年份表头本地兜底。
+- `agent-eval`：`RemoteHttpSseEvalTransport` 与 `RemoteSseEvalRunner` 补齐 `timeout_seconds`、`response_unwrapper`、两段式/`verify`/`headers_provider` + 401 重试、`interrupted`/`expired` 终态、EOF/CRLF 冲刷、富 SSE 载荷采集与下载模板校验；`XlsxArtifactValidator` 拦截高危 `<f>` 公式并新增 `reject_formula_elements=False`、`formulaCellCount`、`rels` `posixpath.normpath` 防穿越与纯数字 `<v>` 收录。
+
 ## [1.0.0-rc.1] - 2026-12-18
 
 ### RC1 API 冻结与契约收口

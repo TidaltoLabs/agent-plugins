@@ -552,3 +552,144 @@ async def test_remote_http_sse_transport_two_stage_and_auth_refresh() -> None:
     assert ("POST", "/chat/runs", "Bearer tok_fresh_1") in seen_reqs
     assert ("GET", "/chat/runs/run_two_stage_1/stream", "Bearer tok_fresh_2") in seen_reqs
     await hc.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
+    """验证 RC2：企业信封解包、富 SSE 载荷采集、interrupted/expired 终态、模板下载与 RemoteSseEvalRunner 两段式。"""
+    from tidaltolabs.agent_eval.runner import EvalCase, RemoteSseEvalRunner
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/api/runs":
+            return httpx.Response(200, json={"code": 0, "data": {"runId": "r_env_1"}})
+        if req.method == "GET" and req.url.path == "/api/runs/r_env_1/stream":
+            sse = (
+                'event: thinking_delta\ndata: {"seq": 1, "delta": "分析中"}\n\n'
+                'event: chart\ndata: {"seq": 2, "chartId": "c1", "chartType": "bar", "title": "柱图", "option": {}}\n\n'
+                'event: custom_artifact\ndata: {"seq": 3, "artifactId": "a1", "artifactType": "card", "data": {}}\n\n'
+                'event: evidence_table\ndata: {"seq": 4, "tableId": "t1", "title": "表", '
+                '"columns": ["x"], "rows": [], "totalRows": 0}\n\n'
+                'event: evidence_meta\ndata: {"seq": 5, "citations": []}\n\n'
+                'event: async_task_created\ndata: {"seq": 6, "taskUid": "tsk_1", '
+                '"taskType": "pdf", "title": "PDF", "status": "queued"}\n\n'
+                'event: content_delta\ndata: {"seq": 7, "delta": "完成"}\n\n'
+                'event: done\ndata: {"seq": 8, "finishReason": "stop", "usage": {}}\n\n'
+            ).replace("\n", "\r\n")
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        if req.method == "GET" and req.url.path == "/api/tasks/tsk_1":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "status": "interrupted",
+                        "artifact": {"artifactUid": "art_99", "filename": "out.bin"},
+                    },
+                },
+            )
+        if req.method == "GET" and req.url.path == "/api/artifacts/art_99":
+            return httpx.Response(200, content=b"ARTIFACT_DATA")
+        return httpx.Response(404)
+
+    hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    transport = RemoteHttpSseEvalTransport(
+        "https://env.local",
+        http_client=hc,
+        start_run_path="/api/runs",
+        stream_run_path="/api/runs/{run_id}/stream",
+        task_status_path="/api/tasks/{task_uid}",
+        artifact_download_path="/api/artifacts/{artifact_uid}",
+        response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
+        timeout_seconds=15.0,
+    )
+    res = await transport.execute_case(
+        AsyncEvalCase(case_id="env_async", mode="data", turns=("hi",), expected_substrings=("完成",))
+    )
+    assert res.task_status == "interrupted"
+    assert res.artifact_bytes == b"ARTIFACT_DATA"
+    assert res.telemetry["thinkingText"] == "分析中"
+    assert len(res.telemetry["charts"]) == 1
+    assert len(res.telemetry["customArtifacts"]) == 1
+    assert len(res.telemetry["evidenceTables"]) == 1
+    assert "citations" in res.telemetry["evidenceMeta"]
+
+    # 验证 EOF 无尾空行冲刷、expired 终态、run_id_extractor 返回 None 安全拦截与 401 刷新重试
+    auth_calls = 0
+
+    def _tok_provider() -> dict[str, str]:
+        nonlocal auth_calls
+        auth_calls += 1
+        return {"Authorization": f"Bearer tok_{auth_calls}"}
+
+    def _edge_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/runs_none":
+            return httpx.Response(200, json={"code": 0, "data": {}})
+        if req.url.path == "/api/runs_401":
+            if req.headers.get("Authorization") == "Bearer tok_1":
+                return httpx.Response(401)
+            return httpx.Response(200, json={"code": 0, "data": {"runId": "r_eof"}})
+        if req.url.path == "/api/runs/r_eof/stream":
+            sse_eof = (
+                'event: async_task_created\ndata: {"seq": 1, "taskUid": "tsk_exp", '
+                '"taskType": "pdf", "title": "T", "status": "queued"}\n\n'
+                'event: done\ndata: {"seq": 2, "finishReason": "stop", "usage": {}}'
+            )
+            return httpx.Response(200, text=sse_eof, headers={"content-type": "text/event-stream"})
+        if req.url.path == "/api/tasks/tsk_exp":
+            return httpx.Response(200, json={"code": 0, "data": {"status": "expired"}})
+        return httpx.Response(404)
+
+    hc_edge = httpx.AsyncClient(transport=httpx.MockTransport(_edge_handler))
+    t_none = RemoteHttpSseEvalTransport(
+        "https://env.local",
+        http_client=hc_edge,
+        start_run_path="/api/runs_none",
+        stream_run_path="/api/runs/{run_id}/stream",
+        run_id_extractor=lambda _d: None,  # type: ignore[arg-type,return-value]
+        response_unwrapper=lambda doc: doc["data"],
+    )
+    r_none = await t_none.execute_case(AsyncEvalCase(case_id="none_id", mode="data", turns=("hi",)))
+    assert r_none.passed is False
+    assert any("run_id" in msg for msg in r_none.failure_reasons)
+
+    t_exp = RemoteHttpSseEvalTransport(
+        "https://env.local",
+        http_client=hc_edge,
+        start_run_path="/api/runs_401",
+        stream_run_path="/api/runs/{run_id}/stream",
+        task_status_path="/api/tasks/{task_uid}",
+        response_unwrapper=lambda doc: doc["data"],
+        headers_provider=_tok_provider,
+    )
+    r_exp = await t_exp.execute_case(AsyncEvalCase(case_id="exp_eof", mode="data", turns=("hi",)))
+    assert r_exp.task_status == "expired"
+    assert r_exp.finish_reason == "stop"
+    assert not any("占位符" in msg for msg in r_exp.failure_reasons)
+
+    auth_calls = 0
+    runner_401 = RemoteSseEvalRunner(
+        "https://env.local",
+        http_client=hc_edge,
+        start_run_path="/api/runs_401",
+        stream_run_path="/api/runs/{run_id}/stream",
+        response_unwrapper=lambda doc: doc["data"],
+        headers_provider=_tok_provider,
+    )
+    rep_401 = await runner_401.run([EvalCase(case_id="r401", prompt="hi", mode="data")])
+    assert rep_401.passed == 1
+    assert auth_calls >= 3
+    await hc_edge.aclose()
+
+    runner = RemoteSseEvalRunner(
+        "https://env.local",
+        http_client=hc,
+        start_run_path="/api/runs",
+        stream_run_path="/api/runs/{run_id}/stream",
+        response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
+        headers_provider=lambda: {"Authorization": "Bearer ok"},
+    )
+    rep = await runner.run([EvalCase(case_id="env_sync", prompt="hi", mode="data", expected_substrings=("完成",))])
+    assert rep.passed == 1
+    assert rep.results[0].telemetry["thinkingText"] == "分析中"
+    assert len(rep.results[0].telemetry["charts"]) == 1
+    await hc.aclose()

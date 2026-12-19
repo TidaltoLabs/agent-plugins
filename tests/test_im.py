@@ -342,3 +342,56 @@ async def test_sink_custom_resolvers_and_error_close() -> None:
     await sink.aclose(error_text="下游超时")
     assert patched[-1][1]["header"]["template"] == "red"
     assert "⚠️ 下游超时" in patched[-1][1]["body"]["elements"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_deliver_final_card_reply_transform_and_neutralize() -> None:
+    """验证 deliver_final_card_reply 的 card_transform 与 neutralize_mentions 净化生效，以及 Mapping/tuple 递归。"""
+    from types import MappingProxyType
+
+    from tidaltolabs.agent_plugins.im.feishu import neutralize_card_contents
+
+    nested = MappingProxyType(
+        {"body": MappingProxyType({"elements": ({"content": "提醒 <at id=all>所有人</at>"},)})}
+    )
+    sanitized = neutralize_card_contents(nested)
+    assert "<at" not in sanitized["body"]["elements"][0]["content"]
+    assert "＜at" in sanitized["body"]["elements"][0]["content"]
+
+    patched: list[tuple[str, dict[str, Any]]] = []
+    sent: list[dict[str, Any]] = []
+
+    async def patch_card(msg_id: str, card: dict[str, Any]) -> bool:
+        patched.append((msg_id, card))
+        return True
+
+    async def send_card(card: dict[str, Any]) -> str:
+        sent.append(card)
+        return f"m_{len(sent)}"
+
+    def inject_unsafe_tag(card: dict[str, Any]) -> dict[str, Any]:
+        # 故意在 transform 后注入 <at id=all>，验证 neutralize_mentions=True 会再次净化
+        out = dict(card)
+        out["body"] = {
+            "elements": [
+                *card["body"]["elements"],
+                {"tag": "markdown", "content": "通知 <at id=all>全部</at>"},
+            ]
+        }
+        return out
+
+    ids = await deliver_final_card_reply(
+        "第一段文本内容。" * 4,
+        send_card_fn=send_card,
+        patch_card_fn=patch_card,
+        process_card_message_id="proc_n1",
+        max_chars=24,
+        neutralize_mentions=True,
+        card_transform=inject_unsafe_tag,
+    )
+    assert ids[0] == "proc_n1"
+    assert len(patched) == 1
+    assert len(sent) >= 1
+    for card in [patched[0][1], *sent]:
+        assert "<at" not in str(card)
+        assert "＜at" in str(card)

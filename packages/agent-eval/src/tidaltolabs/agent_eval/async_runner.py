@@ -17,13 +17,18 @@ from tidaltolabs.agent_protocol import (
     AsyncTaskCreatedPayload,
     AsyncTaskRecord,
     AsyncTaskUpdatedPayload,
+    ChartArtifactPayload,
     ContentDeltaPayload,
+    CustomArtifactPayload,
     DonePayload,
     ErrorPayload,
+    EvidenceMetaPayload,
+    EvidenceTablePayload,
     HitlRequestEventPayload,
     PhaseChangedPayload,
     StepEndPayload,
     StepStartPayload,
+    ThinkingDeltaPayload,
     parse_sse_frame,
 )
 
@@ -566,6 +571,8 @@ class RemoteHttpSseEvalTransport:
         stream_run_path: str | None = None,
         run_id_extractor: Callable[[Mapping[str, Any]], str] | None = None,
         poll_interval_seconds: float = 0.05,
+        timeout_seconds: float = 60.0,
+        response_unwrapper: Callable[[Any], Any] | None = None,
         cleanup_callback: CleanupCallbackFn | None = None,
         leak_detector: LeakDetectorFn | None = None,
     ) -> None:
@@ -587,11 +594,18 @@ class RemoteHttpSseEvalTransport:
             else None
         )
         self._run_id_extractor = run_id_extractor
+        self._response_unwrapper = response_unwrapper
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=60.0, verify=verify)
+        self._client = http_client or httpx.AsyncClient(timeout=max(0.05, float(timeout_seconds)), verify=verify)
         self._poll_interval = max(0.01, float(poll_interval_seconds))
         self._cleanup_callback = cleanup_callback
         self._leak_detector = leak_detector
+
+    def _unwrap_json(self, doc: Any) -> Any:
+        """支持企业网关 `{code, data}` 信封解包（未配置解包器时原样返回）。"""
+        if self._response_unwrapper is not None:
+            return self._response_unwrapper(doc)
+        return doc
 
     async def _build_headers(self) -> dict[str, str]:
         """合并静态请求头与动态 `headers_provider` 提供的实时鉴权头。"""
@@ -647,6 +661,12 @@ class RemoteHttpSseEvalTransport:
         hitl_rounds = 0
         hitl_idx = 0
         conv_uid = case.conversation_uid or f"conv_{case.case_id}"
+        artifact_uid: str | None = None
+        captured_charts: list[dict[str, Any]] = []
+        captured_artifacts: list[dict[str, Any]] = []
+        captured_tables: list[dict[str, Any]] = []
+        captured_evidence_meta: dict[str, Any] = {}
+        thinking_chunks: list[str] = []
 
         async def _post_sse(body: dict[str, Any]) -> str | None:
             nonlocal task_uid, task_type, finish_reason, telemetry
@@ -665,12 +685,16 @@ class RemoteHttpSseEvalTransport:
                 if start_resp.status_code >= 400:
                     failures.append(f"HTTP 状态异常: {start_resp.status_code}")
                     return None
-                start_doc = start_resp.json()
-                extracted_id = (
-                    str(self._run_id_extractor(start_doc))
+                start_doc = self._unwrap_json(start_resp.json())
+                if not isinstance(start_doc, Mapping):
+                    failures.append("两段式启动端点返回格式非法")
+                    return None
+                raw_id = (
+                    self._run_id_extractor(start_doc)
                     if self._run_id_extractor is not None
-                    else str(start_doc.get("runId") or start_doc.get("run_id") or "")
+                    else (start_doc.get("runId") or start_doc.get("run_id"))
                 )
+                extracted_id = "" if raw_id is None else str(raw_id).strip()
                 if not extracted_id:
                     failures.append("两段式启动端点未返回有效的 run_id")
                     return None
@@ -684,7 +708,7 @@ class RemoteHttpSseEvalTransport:
                 stream_json = None
 
             def _consume(raw_block: str) -> None:
-                nonlocal pending_id, task_uid, task_type, finish_reason, telemetry
+                nonlocal pending_id, task_uid, task_type, task_status, finish_reason, telemetry
                 nonlocal prompt_tokens, completion_tokens, cached_tokens, llm_calls_counted
                 if raw_block.startswith(":"):
                     return
@@ -712,12 +736,28 @@ class RemoteHttpSseEvalTransport:
                         tool_results.append(
                             (step_names.get(p.step_id, p.step_id), str(p.summary or p.error_code or "ok"))
                         )
+                elif isinstance(p, ThinkingDeltaPayload):
+                    thinking_chunks.append(p.delta)
+                elif isinstance(p, ChartArtifactPayload):
+                    captured_charts.append(p.model_dump(by_alias=True, exclude_none=True))
+                elif isinstance(p, CustomArtifactPayload):
+                    captured_artifacts.append(p.model_dump(by_alias=True, exclude_none=True))
+                elif isinstance(p, EvidenceTablePayload):
+                    captured_tables.append(p.model_dump(by_alias=True, exclude_none=True))
+                elif isinstance(p, EvidenceMetaPayload):
+                    captured_evidence_meta.update(p.model_dump(by_alias=True, exclude_none=True))
                 elif isinstance(p, AsyncTaskCreatedPayload):
                     task_uid = p.task_uid
                     task_type = p.task_type
                 elif isinstance(p, AsyncTaskUpdatedPayload):
-                    if p.task_uid == task_uid and p.status in {"succeeded", "failed", "cancelled"}:
-                        pass
+                    if p.task_uid == task_uid and p.status in {
+                        "succeeded",
+                        "failed",
+                        "cancelled",
+                        "interrupted",
+                        "expired",
+                    }:
+                        task_status = p.status
                 elif isinstance(p, ErrorPayload):
                     failures.append(f"[{p.error_code}] {p.message}")
                 elif isinstance(p, DonePayload):
@@ -741,17 +781,18 @@ class RemoteHttpSseEvalTransport:
                         failures.append(f"HTTP 状态异常: {resp.status_code}")
                         return None
                     block_lines: list[str] = []
-                    async for ln in resp.aiter_lines():
+                    async for raw_ln in resp.aiter_lines():
+                        ln = raw_ln.rstrip("\r")
                         if ln.startswith(":"):
                             continue
                         if ln == "":
                             if block_lines:
-                                _consume("\n".join(block_lines))
+                                _consume("\n".join(block_lines) + "\n\n")
                                 block_lines.clear()
                         else:
                             block_lines.append(ln)
                     if block_lines:
-                        _consume("\n".join(block_lines))
+                        _consume("\n".join(block_lines) + "\n\n")
                     break
             return pending_id
 
@@ -795,13 +836,18 @@ class RemoteHttpSseEvalTransport:
                     if st_resp.status_code >= 400:
                         failures.append(f"查询任务状态失败: HTTP {st_resp.status_code}")
                         break
-                    st_doc = st_resp.json()
+                    st_doc = self._unwrap_json(st_resp.json())
+                    if not isinstance(st_doc, Mapping):
+                        failures.append("查询任务状态返回格式非法")
+                        break
                     task_status = str(st_doc.get("status") or "")
-                    if task_status in {"succeeded", "failed", "cancelled"}:
+                    if task_status in {"succeeded", "failed", "cancelled", "interrupted", "expired"}:
                         art = st_doc.get("artifact")
                         if isinstance(art, Mapping):
                             raw_sk = art.get("storageKey") if "storageKey" in art else art.get("storage_key")
                             storage_key = str(raw_sk) if raw_sk else None
+                            raw_au = art.get("artifactUid") if "artifactUid" in art else art.get("artifact_uid")
+                            artifact_uid = str(raw_au) if raw_au else None
                             raw_fn = art.get("filename")
                             artifact_filename = str(raw_fn) if raw_fn else None
                         break
@@ -810,13 +856,30 @@ class RemoteHttpSseEvalTransport:
                         break
                     await asyncio.sleep(self._poll_interval)
 
-                if storage_key:
-                    dl_url = f"{self._base_url}{self._artifact_download_path.format(storage_key=storage_key)}"
+                template_values = {
+                    "storage_key": storage_key or "",
+                    "artifact_uid": artifact_uid or "",
+                    "task_uid": task_uid or "",
+                }
+                need_storage = "{storage_key}" in self._artifact_download_path
+                need_artifact_uid = "{artifact_uid}" in self._artifact_download_path
+                need_task_uid = "{task_uid}" in self._artifact_download_path
+                can_download = (
+                    (not need_storage or bool(storage_key))
+                    and (not need_artifact_uid or bool(artifact_uid))
+                    and (not need_task_uid or bool(task_uid))
+                    and (bool(storage_key) or bool(artifact_uid))
+                )
+                if can_download:
+                    dl_path = self._artifact_download_path.format(**template_values)
+                    dl_url = f"{self._base_url}{dl_path}"
                     dl_resp = await self._request_with_auth_retry("GET", dl_url)
                     if dl_resp.status_code >= 400:
                         failures.append(f"下载产物失败: HTTP {dl_resp.status_code}")
                     else:
                         artifact_bytes = dl_resp.content
+                elif (storage_key or artifact_uid) and (need_storage or need_artifact_uid):
+                    failures.append("下载产物模板占位符缺少对应标识（storage_key / artifact_uid）")
         except Exception as exc:
             failures.append(f"远端评测异常: {type(exc).__name__}: {exc}")
 
@@ -831,6 +894,17 @@ class RemoteHttpSseEvalTransport:
             artifact_bytes=artifact_bytes,
         )
         failures.extend(common_fails)
+
+        if captured_charts:
+            telemetry.setdefault("charts", captured_charts)
+        if captured_artifacts:
+            telemetry.setdefault("customArtifacts", captured_artifacts)
+        if captured_tables:
+            telemetry.setdefault("evidenceTables", captured_tables)
+        if captured_evidence_meta:
+            telemetry.setdefault("evidenceMeta", captured_evidence_meta)
+        if thinking_chunks:
+            telemetry.setdefault("thinkingText", "".join(thinking_chunks))
 
         prelim = AsyncEvalResult(
             case_id=case.case_id,

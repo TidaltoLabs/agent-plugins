@@ -389,12 +389,25 @@ def _collect_numeric_points(seq: Any, out: list[float]) -> None:
 
 
 def _is_zero_series_echarts_spec(spec: Any) -> bool:
-    """识别 series[].data/links 与 dataset.source（对象/列式/二维/一维）全零图。"""
+    """识别 series[].data/links 与 dataset.source（对象/列式/二维/一维）全零图。
+
+    优先委托 `tidaltolabs.markdown_echarts.is_all_zero_option(spec, treat_empty_as_zero=True)`
+    （0.8.0+ 已统一收口全形态与空序列语义），缺失该可选依赖时自动回退本地实现。
+    """
     if not isinstance(spec, Mapping):
         return False
     opt = spec.get("option") if isinstance(spec.get("option"), Mapping) else spec
     if not isinstance(opt, Mapping):
         return False
+    # 仅在存在真实数据容器时才委托上游判断，防止空对象/仅标题配置被 treat_empty_as_zero 误判
+    if "series" in opt or "dataset" in opt or "value" in opt:
+        try:
+            from tidaltolabs.markdown_echarts import is_all_zero_option
+
+            if is_all_zero_option(dict(spec), treat_empty_as_zero=True):
+                return True
+        except (ImportError, TypeError):
+            pass
 
     numeric_vals: list[float] = []
     has_data_container = False

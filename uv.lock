@@ -1200,15 +1200,15 @@ requires-dist = [
     { name = "tidaltolabs-agent-runtime", marker = "extra == 'excel'", specifier = ">=1.0.0rc1,<2.0" },
     { name = "tidaltolabs-agent-runtime", marker = "extra == 'report'", specifier = ">=1.0.0rc1,<2.0" },
     { name = "tidaltolabs-agent-runtime", marker = "extra == 'scheduler'", specifier = ">=1.0.0rc1,<2.0" },
-    { name = "tidaltolabs-markdown-echarts", marker = "extra == 'all'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-markdown-echarts", marker = "extra == 'dev'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-markdown-echarts", marker = "extra == 'report'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-markdown-mermaid", marker = "extra == 'all'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-markdown-mermaid", marker = "extra == 'dev'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-markdown-mermaid", marker = "extra == 'report'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-morphdoc", marker = "extra == 'all'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-morphdoc", marker = "extra == 'dev'", specifier = ">=0.7.3,<1.0" },
-    { name = "tidaltolabs-morphdoc", marker = "extra == 'pdf'", specifier = ">=0.7.3,<1.0" },
+    { name = "tidaltolabs-markdown-echarts", marker = "extra == 'all'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-markdown-echarts", marker = "extra == 'dev'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-markdown-echarts", marker = "extra == 'report'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-markdown-mermaid", marker = "extra == 'all'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-markdown-mermaid", marker = "extra == 'dev'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-markdown-mermaid", marker = "extra == 'report'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-morphdoc", marker = "extra == 'all'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-morphdoc", marker = "extra == 'dev'", specifier = ">=0.8.0,<1.0" },
+    { name = "tidaltolabs-morphdoc", marker = "extra == 'pdf'", specifier = ">=0.8.0,<1.0" },
     { name = "tidaltolabs-safe-sql", marker = "extra == 'all'", specifier = ">=1.0.0rc1,<2.0" },
     { name = "tidaltolabs-safe-sql", marker = "extra == 'dev'", specifier = ">=1.0.0rc1,<2.0" },
     { name = "tidaltolabs-safe-sql", marker = "extra == 'excel'", specifier = ">=1.0.0rc1,<2.0" },
@@ -1245,35 +1245,35 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-markdown-echarts"
-version = "0.7.3"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3c/3c/86e9e0d421dc3d12574bb72ad8c46ed93e527d448ab49ea76032b3f5b197/tidaltolabs_markdown_echarts-0.7.3.tar.gz", hash = "sha256:9d56cc88ff891581af686064d9956a254cbcb0b9d120bc07ccf82b0b3e4a074b", size = 50713, upload-time = "2026-12-17T23:38:24.465Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/41/ed/4fb4fe6b066d1979d81af396255c812cb8d6dfba6fe764c7eb313351d348/tidaltolabs_markdown_echarts-0.8.0.tar.gz", hash = "sha256:97c02c30fb67d1f4e9f2e4c83a397c1f71240be481c43569a5ff655bf8d492b7", size = 53458, upload-time = "2026-12-19T00:37:47.679Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e4/f7/b56072fa4cc578853b66fd193426af3c4a3be16ef6763b1cddcaee8bcc2d/tidaltolabs_markdown_echarts-0.7.3-py3-none-any.whl", hash = "sha256:a646b0683240db3ae6de3fe8588abd33d2fc47416cc21dd9f1d3db95157fb716", size = 41805, upload-time = "2026-12-17T23:38:23.447Z" },
+    { url = "https://files.pythonhosted.org/packages/be/15/62b0d9652dcf8c897a89f8a1465380d533414677864dbabbb40398528192/tidaltolabs_markdown_echarts-0.8.0-py3-none-any.whl", hash = "sha256:61180e3ea553f580fcb151ea98fed91a3087e608bc0246c028873fbb94fdfe62", size = 43303, upload-time = "2026-12-19T00:37:46.422Z" },
 ]
 
 [[package]]
 name = "tidaltolabs-markdown-mermaid"
-version = "0.7.3"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2a/d3/292150a0fd77d89485af177533237f4da380464720b76ac12b6f5f0388d4/tidaltolabs_markdown_mermaid-0.7.3.tar.gz", hash = "sha256:7bd01b2a27e8dde763fbc5691d9a0eee6a3057968bd1d05a79a0ce550a841bbb", size = 21281, upload-time = "2026-12-17T23:38:40.213Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f6/d3/a11b9f0b24c3ff8acf56a7bb3a3fbbb3660546b9cdd1a7f131bbc8887e9e/tidaltolabs_markdown_mermaid-0.8.0.tar.gz", hash = "sha256:70573c728ef7ae92520a063f9e26fdbbaee01aea92352e549f04f83e6763ff6e", size = 21348, upload-time = "2026-12-19T00:37:26.264Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1e/b6/c2164195f8f09eb4fd51ea619127e13abe98f57f503962079b04a5dfbe14/tidaltolabs_markdown_mermaid-0.7.3-py3-none-any.whl", hash = "sha256:ce99a39f5485aee775445bc27a5bda4b0c3f48770215966c23cf9141111a61c9", size = 21075, upload-time = "2026-12-17T23:38:38.841Z" },
+    { url = "https://files.pythonhosted.org/packages/66/c5/95fb6df686a0a3055ae9312e5f4979eb4e730566e824fdee7a7bdd94a01c/tidaltolabs_markdown_mermaid-0.8.0-py3-none-any.whl", hash = "sha256:5fc559005b149ccd5b6b4035575eeb7a2620d3d2416ec473f25bb54880c98feb", size = 21073, upload-time = "2026-12-19T00:37:25.298Z" },
 ]
 
 [[package]]
 name = "tidaltolabs-morphdoc"
-version = "0.7.3"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ff/66/cea1d857a92e7e7c44e9a0e5453920d1ec0bde47adc1fdf50458adf08e4c/tidaltolabs_morphdoc-0.7.3.tar.gz", hash = "sha256:e52eb150653f3c32b623692958d4ca304d729cc6461d49361c32929c35424236", size = 33265, upload-time = "2026-12-17T23:39:09.391Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f8/2b/fcab0f704a6fe10416457d345d623692ab1d54f0c770fbad43746c05fe6b/tidaltolabs_morphdoc-0.8.0.tar.gz", hash = "sha256:b7aadcf0f3189aa7d554e711e19389a9339a9555f7b8984414d0cce9fc5eaf24", size = 34484, upload-time = "2026-12-19T00:37:53.445Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/34/01/c8e2367efdfeca6e0cdc4a15d66c4e90eb3d69ec4ef461c417e47ace6837/tidaltolabs_morphdoc-0.7.3-py3-none-any.whl", hash = "sha256:82e91544518fdae7e04cb1fbcb7cf3947629353330917bf96829ceea8164c749", size = 25028, upload-time = "2026-12-17T23:39:08.341Z" },
+    { url = "https://files.pythonhosted.org/packages/65/37/046057788bec57d078918c47db03a0fa1d5a5ad1ae3befc24166567cbf6c/tidaltolabs_morphdoc-0.8.0-py3-none-any.whl", hash = "sha256:4f3973cde4bad542dfb1f83b4e161104c446bb4656286cb1ebbe233cdd4eb6b3", size = 25618, upload-time = "2026-12-19T00:37:52.066Z" },
 ]
 
 [[package]]

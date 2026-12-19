@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import posixpath
 import re
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -13,6 +14,13 @@ from typing import Any, Literal
 from xml.etree import ElementTree as ET
 
 _FORMULA_DANGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+# 匹配危险 DDE 管道符及高危外联/命令执行函数（放行 SUM/AVERAGE 等常规计算公式）
+_DANGEROUS_FORMULA_RE = re.compile(
+    r"\||(?i:\b(?:cmd|powershell|wscript|cscript|mshta|rundll32|msexcel)\s*(?:[(|!'\"]|$))"
+    r"|(?i:\b(?:dde|ddeauto|rtd|exec|execute|evaluate|shell|system|webservice|hyperlink|"
+    r"importxml|importdata|importfeed|importhtml|importrange|sql\.request|filterxml|"
+    r"call|register(?:\.id)?|info|environ)\s*[(|!])"
+)
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$")
 _HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+\S", re.MULTILINE)
 _CHART_PLACEHOLDER_RE = re.compile(r"\[\[chart:([^\]\s]+)\]\]")
@@ -57,12 +65,14 @@ class XlsxArtifactValidator:
         expected_sheets: Sequence[str] = (),
         min_data_rows: int = 0,
         check_formula_injection: bool = True,
+        reject_formula_elements: bool = False,
         required_substrings: Sequence[str] = (),
         forbidden_substrings: Sequence[str] = (),
     ) -> None:
         self._expected_sheets = tuple(expected_sheets)
         self._min_data_rows = max(0, int(min_data_rows))
         self._check_formula = bool(check_formula_injection)
+        self._reject_formula_elements = bool(reject_formula_elements)
         self._required_substrings = tuple(required_substrings)
         self._forbidden_substrings = tuple(forbidden_substrings)
 
@@ -76,6 +86,7 @@ class XlsxArtifactValidator:
         sheet_names: list[str] = []
         shared_strings: list[str] = []
         total_data_rows = 0
+        formula_cell_count = 0
         formula_leaks: list[str] = []
         all_texts: list[str] = []
 
@@ -87,11 +98,38 @@ class XlsxArtifactValidator:
                     return ArtifactValidationReport(valid=False, artifact_type="xlsx", issues=tuple(issues))
 
                 wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                rels_map: dict[str, str] = {}
+                if "xl/_rels/workbook.xml.rels" in names:
+                    rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                    for rel in rels_root.iter():
+                        if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
+                            rid = rel.attrib.get("Id", "")
+                            target = rel.attrib.get("Target", "").replace("\\", "/")
+                            if rid and target:
+                                raw_target = target.lstrip("/")
+                                if not raw_target.startswith("xl/"):
+                                    raw_target = f"xl/{raw_target}"
+                                norm_target = posixpath.normpath(raw_target)
+                                # 规范化相对路径并限定在 xl/ 下，防止 ./ 漏检或 ../ 路径穿越
+                                if norm_target.startswith("xl/"):
+                                    rels_map[rid] = norm_target
+
+                sheet_targets: list[str] = []
+                seen_targets: set[str] = set()
                 for elem in wb_root.iter():
                     if elem.tag.endswith("}sheet") or elem.tag == "sheet":
                         sname = elem.attrib.get("name", "")
                         if sname:
                             sheet_names.append(sname)
+                        rel_id = ""
+                        for attr_k, attr_v in elem.attrib.items():
+                            if attr_k.endswith("}id") or attr_k == "r:id":
+                                rel_id = attr_v
+                                break
+                        mapped = rels_map.get(rel_id)
+                        if mapped and mapped in names and mapped not in seen_targets:
+                            seen_targets.add(mapped)
+                            sheet_targets.append(mapped)
 
                 if "xl/sharedStrings.xml" in names:
                     ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
@@ -101,7 +139,11 @@ class XlsxArtifactValidator:
                             shared_strings.append(text_val)
                             all_texts.append(text_val)
 
-                sheet_xml_paths = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                ordered_fallback = sorted(
+                    n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+                )
+                sheet_xml_paths = sheet_targets if sheet_targets else ordered_fallback
+                primary_sheet_path = sheet_xml_paths[0] if sheet_xml_paths else None
                 for spath in sheet_xml_paths:
                     s_root = ET.fromstring(zf.read(spath))
                     sheet_row_cnt = 0
@@ -115,6 +157,16 @@ class XlsxArtifactValidator:
                                 sheet_row_cnt += 1
                         elif row_el.tag.endswith("}c") or row_el.tag == "c":
                             ctype = row_el.attrib.get("t", "")
+                            f_el = next((ch for ch in row_el if ch.tag.endswith("}f") or ch.tag == "f"), None)
+                            if f_el is not None:
+                                formula_cell_count += 1
+                                formula_txt = "".join(f_el.itertext()).strip()
+                                if self._reject_formula_elements or (
+                                    self._check_formula
+                                    and bool(formula_txt)
+                                    and _DANGEROUS_FORMULA_RE.search(formula_txt) is not None
+                                ):
+                                    formula_leaks.append(f"={formula_txt}"[:40] if formula_txt else "<f>")
                             cell_text: str | None = None
                             if ctype == "s":
                                 v_el = next((ch for ch in row_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
@@ -133,13 +185,18 @@ class XlsxArtifactValidator:
                                     "".join(is_el.itertext()) if is_el is not None else "".join(row_el.itertext())
                                 )
                                 all_texts.append(cell_text)
+                            else:
+                                # 收录纯数字/默认类型单元格 <v> 文本供子串断言匹配
+                                v_el = next((ch for ch in row_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                                if v_el is not None and v_el.text is not None and v_el.text.strip():
+                                    all_texts.append(v_el.text.strip())
                             if (
                                 self._check_formula
                                 and cell_text is not None
                                 and cell_text.startswith(_FORMULA_DANGER_PREFIXES)
                             ):
                                 formula_leaks.append(cell_text[:40])
-                    if spath == "xl/worksheets/sheet1.xml":
+                    if primary_sheet_path is not None and spath == primary_sheet_path:
                         total_data_rows = sheet_row_cnt
         except (zipfile.BadZipFile, ET.ParseError, KeyError, UnicodeDecodeError) as exc:
             issues.append(ArtifactValidationIssue("error", "XLSX_CORRUPT_XML", f"损坏的 XLSX/XML 结构: {exc}"))
@@ -186,6 +243,7 @@ class XlsxArtifactValidator:
                 "sheetCount": len(sheet_names),
                 "sheetNames": sheet_names,
                 "primarySheetDataRows": total_data_rows,
+                "formulaCellCount": formula_cell_count,
                 "sizeBytes": len(raw),
             },
         )

@@ -4,23 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import math
+import ssl
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from tidaltolabs.agent_core import AgentRuntimeApp, TurnInput
 from tidaltolabs.agent_protocol import (
+    ChartArtifactPayload,
     ContentDeltaPayload,
+    CustomArtifactPayload,
     DonePayload,
     ErrorPayload,
+    EvidenceMetaPayload,
+    EvidenceTablePayload,
     HitlRequestEventPayload,
     PhaseChangedPayload,
     StepEndPayload,
     StepStartPayload,
+    ThinkingDeltaPayload,
     parse_sse_frame,
 )
 
@@ -656,6 +663,12 @@ class RemoteSseEvalRunner:
         stream_path: str = "/runs/stream",
         headers: Mapping[str, str] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        verify: bool | str | ssl.SSLContext = True,
+        headers_provider: Callable[[], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None = None,
+        start_run_path: str | None = None,
+        stream_run_path: str | None = None,
+        run_id_extractor: Callable[[Mapping[str, Any]], str] | None = None,
+        response_unwrapper: Callable[[Any], Any] | None = None,
         concurrency: int = 4,
         timeout_seconds: float = 60.0,
         rule_engine: EvalRuleEngine | None = None,
@@ -665,12 +678,58 @@ class RemoteSseEvalRunner:
         self._base_url = base_url.rstrip("/")
         self._stream_path = stream_path if stream_path.startswith("/") else f"/{stream_path}"
         self._headers = dict(headers or {})
+        self._headers_provider = headers_provider
+        self._verify = verify
+        self._start_run_path = (
+            (start_run_path if start_run_path.startswith("/") else f"/{start_run_path}")
+            if start_run_path
+            else None
+        )
+        self._stream_run_path = (
+            (stream_run_path if stream_run_path.startswith("/") else f"/{stream_run_path}")
+            if stream_run_path
+            else None
+        )
+        self._run_id_extractor = run_id_extractor
+        self._response_unwrapper = response_unwrapper
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds, verify=verify)
         self._concurrency = max(1, concurrency)
         self._rule_engine = rule_engine
         self._judge = judge
         self._judge_timeout_seconds = max(0.05, float(judge_timeout_seconds))
+
+    async def _build_headers(self) -> dict[str, str]:
+        """合并静态请求头与动态 `headers_provider` 提供的实时鉴权头。"""
+        merged = dict(self._headers)
+        if self._headers_provider is not None:
+            provided = self._headers_provider()
+            if inspect.isawaitable(provided):
+                provided = await provided
+            if provided:
+                merged.update({str(k): str(v) for k, v in provided.items()})
+        return merged
+
+    async def _request_with_auth_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        """发送非流式启动请求；若遇 401 且配置了 `headers_provider`，刷新鉴权头后自动重试一次。"""
+        headers = await self._build_headers()
+        resp = await self._client.request(method, url, json=json_body, headers=headers)
+        if resp.status_code == 401 and self._headers_provider is not None:
+            headers = await self._build_headers()
+            resp = await self._client.request(method, url, json=json_body, headers=headers)
+        return resp
+
+    def _unwrap_json(self, doc: Any) -> Any:
+        """支持企业网关 `{code, data}` 信封解包（未配置解包器时原样返回）。"""
+        if self._response_unwrapper is not None:
+            return self._response_unwrapper(doc)
+        return doc
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -694,6 +753,11 @@ class RemoteSseEvalRunner:
             pending_confirm: tuple[str, dict[str, Any]] | None = None
             transitions: list[dict[str, Any]] = []
             node_errors: list[dict[str, Any]] = []
+            captured_charts: list[dict[str, Any]] = []
+            captured_artifacts: list[dict[str, Any]] = []
+            captured_tables: list[dict[str, Any]] = []
+            captured_evidence_meta: dict[str, Any] = {}
+            thinking_chunks: list[str] = []
             llm_calls_counted = 0
 
             body = {
@@ -701,81 +765,190 @@ class RemoteSseEvalRunner:
                 "mode": case.mode,
                 "metadata": dict(case.metadata),
             }
+            stream_method = "POST"
             url = f"{self._base_url}{self._stream_path}"
+            stream_json: Mapping[str, Any] | None = body
             try:
-                async with self._client.stream("POST", url, json=body, headers=self._headers) as resp:
-                    if resp.status_code >= 400:
-                        msg = f"HTTP 状态异常: {resp.status_code}"
-                        node_errors.append({"node": f"HTTP_{resp.status_code}", "err": msg})
+                if self._start_run_path is not None and self._stream_run_path is not None:
+                    start_url = f"{self._base_url}{self._start_run_path}"
+                    start_resp = await self._request_with_auth_retry("POST", start_url, json_body=body)
+                    if start_resp.status_code >= 400:
+                        msg = f"HTTP 状态异常: {start_resp.status_code}"
+                        node_errors.append({"node": f"HTTP_{start_resp.status_code}", "err": msg})
                         failures.append(msg)
-                    else:
-                        block_lines: list[str] = []
+                        return await _finalize_case_result(
+                            case,
+                            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                            full_text="",
+                            finish_reason=None,
+                            events=events,
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            cached_tokens=0,
+                            failures=failures,
+                            telemetry=telemetry,
+                            tool_calls=(),
+                            tool_results=(),
+                            pending_confirm=None,
+                            transitions=(),
+                            llm_calls=0,
+                            node_errors=tuple(node_errors),
+                            rule_engine=self._rule_engine,
+                            judge=self._judge,
+                            judge_timeout_seconds=self._judge_timeout_seconds,
+                        )
+                    start_doc = self._unwrap_json(start_resp.json())
+                    raw_id = (
+                        self._run_id_extractor(start_doc)
+                        if self._run_id_extractor is not None and isinstance(start_doc, Mapping)
+                        else (
+                            (start_doc.get("runId") or start_doc.get("run_id"))
+                            if isinstance(start_doc, Mapping)
+                            else None
+                        )
+                    )
+                    extracted_id = "" if raw_id is None else str(raw_id).strip()
+                    if not extracted_id:
+                        failures.append("两段式启动端点未返回有效的 run_id")
+                        return await _finalize_case_result(
+                            case,
+                            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                            full_text="",
+                            finish_reason=None,
+                            events=events,
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            cached_tokens=0,
+                            failures=failures,
+                            telemetry=telemetry,
+                            tool_calls=(),
+                            tool_results=(),
+                            pending_confirm=None,
+                            transitions=(),
+                            llm_calls=0,
+                            node_errors=tuple(node_errors),
+                            rule_engine=self._rule_engine,
+                            judge=self._judge,
+                            judge_timeout_seconds=self._judge_timeout_seconds,
+                        )
+                    suffix = (
+                        self._stream_run_path.format(run_id=extracted_id)
+                        if "{run_id}" in self._stream_run_path
+                        else self._stream_run_path
+                    )
+                    stream_method = "GET"
+                    url = f"{self._base_url}{suffix}"
+                    stream_json = None
 
-                        def _consume_block(raw_block: str) -> None:
-                            nonlocal finish_reason, prompt_tokens, completion_tokens, cached_tokens
-                            nonlocal telemetry, pending_confirm, llm_calls_counted
-                            if raw_block.startswith(":"):
-                                return
-                            frame = parse_sse_frame(raw_block)
-                            events.append(frame.event)
-                            if isinstance(frame.payload, ContentDeltaPayload):
-                                chunks.append(frame.payload.delta)
-                            elif frame.event == "content_reset":
-                                chunks.clear()
-                            elif isinstance(frame.payload, PhaseChangedPayload):
-                                transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
-                                if (
-                                    frame.payload.to_phase in {"call_llm", "synthesis"}
-                                    and not frame.payload.is_subagent
-                                ):
-                                    llm_calls_counted += 1
-                            elif isinstance(frame.payload, HitlRequestEventPayload):
-                                pending_confirm = _extract_hitl_pending_confirm(frame.payload)
-                            elif isinstance(frame.payload, StepStartPayload):
-                                if frame.payload.hidden:
-                                    ignored_step_ids.add(frame.payload.step_id)
+                max_attempts = 2 if self._headers_provider is not None else 1
+                for attempt in range(max_attempts):
+                    req_headers = await self._build_headers()
+                    stream_kwargs: dict[str, Any] = {"headers": req_headers}
+                    if stream_json is not None:
+                        stream_kwargs["json"] = stream_json
+                    async with self._client.stream(stream_method, url, **stream_kwargs) as resp:
+                        if resp.status_code == 401 and self._headers_provider is not None and attempt == 0:
+                            continue
+                        if resp.status_code >= 400:
+                            msg = f"HTTP 状态异常: {resp.status_code}"
+                            node_errors.append({"node": f"HTTP_{resp.status_code}", "err": msg})
+                            failures.append(msg)
+                        else:
+                            block_lines: list[str] = []
+
+                            def _consume_block(raw_block: str) -> None:
+                                nonlocal finish_reason, prompt_tokens, completion_tokens, cached_tokens
+                                nonlocal telemetry, pending_confirm, llm_calls_counted
+                                if raw_block.startswith(":"):
+                                    return
+                                frame = parse_sse_frame(raw_block)
+                                events.append(frame.event)
+                                if isinstance(frame.payload, ContentDeltaPayload):
+                                    chunks.append(frame.payload.delta)
+                                elif frame.event == "content_reset":
+                                    chunks.clear()
+                                elif isinstance(frame.payload, ThinkingDeltaPayload):
+                                    thinking_chunks.append(frame.payload.delta)
+                                elif isinstance(frame.payload, ChartArtifactPayload):
+                                    captured_charts.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
+                                elif isinstance(frame.payload, CustomArtifactPayload):
+                                    captured_artifacts.append(
+                                        frame.payload.model_dump(by_alias=True, exclude_none=True)
+                                    )
+                                elif isinstance(frame.payload, EvidenceTablePayload):
+                                    captured_tables.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
+                                elif isinstance(frame.payload, EvidenceMetaPayload):
+                                    captured_evidence_meta.update(
+                                        frame.payload.model_dump(by_alias=True, exclude_none=True)
+                                    )
+                                elif isinstance(frame.payload, PhaseChangedPayload):
+                                    transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
+                                    if (
+                                        frame.payload.to_phase in {"call_llm", "synthesis"}
+                                        and not frame.payload.is_subagent
+                                    ):
+                                        llm_calls_counted += 1
+                                elif isinstance(frame.payload, HitlRequestEventPayload):
+                                    pending_confirm = _extract_hitl_pending_confirm(frame.payload)
+                                elif isinstance(frame.payload, StepStartPayload):
+                                    if frame.payload.hidden:
+                                        ignored_step_ids.add(frame.payload.step_id)
+                                    else:
+                                        step_names[frame.payload.step_id] = frame.payload.tool_name
+                                        tool_calls.append(
+                                            (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
+                                        )
+                                elif isinstance(frame.payload, StepEndPayload):
+                                    if frame.payload.step_id not in ignored_step_ids:
+                                        t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
+                                        obs_summary = (
+                                            frame.payload.summary or frame.payload.error_code or frame.payload.status
+                                        )
+                                        tool_results.append((t_name, str(obs_summary)))
+                                elif isinstance(frame.payload, DonePayload):
+                                    finish_reason = frame.payload.finish_reason
+                                    usage = frame.payload.usage or {}
+                                    prompt_tokens = int(usage.get("promptTokens") or 0)
+                                    completion_tokens = int(usage.get("completionTokens") or 0)
+                                    cached_tokens = int(usage.get("cachedTokens") or 0)
+                                    if isinstance(frame.payload.telemetry, Mapping):
+                                        telemetry = dict(frame.payload.telemetry)
+                                elif isinstance(frame.payload, ErrorPayload):
+                                    node_errors.append(
+                                        {"node": frame.payload.error_code, "err": frame.payload.message}
+                                    )
+                                    failures.append(
+                                        f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}"
+                                    )
+
+                            async for raw_line in resp.aiter_lines():
+                                line = raw_line.rstrip("\r")
+                                if not line:
+                                    if block_lines:
+                                        _consume_block("\n".join(block_lines) + "\n\n")
+                                        block_lines.clear()
+                                elif line.startswith(":"):
+                                    continue
                                 else:
-                                    step_names[frame.payload.step_id] = frame.payload.tool_name
-                                    tool_calls.append(
-                                        (frame.payload.tool_name, dict(frame.payload.args_summary or {}))
-                                    )
-                            elif isinstance(frame.payload, StepEndPayload):
-                                if frame.payload.step_id not in ignored_step_ids:
-                                    t_name = step_names.get(frame.payload.step_id, frame.payload.step_id)
-                                    obs_summary = (
-                                        frame.payload.summary or frame.payload.error_code or frame.payload.status
-                                    )
-                                    tool_results.append((t_name, str(obs_summary)))
-                            elif isinstance(frame.payload, DonePayload):
-                                finish_reason = frame.payload.finish_reason
-                                usage = frame.payload.usage or {}
-                                prompt_tokens = int(usage.get("promptTokens") or 0)
-                                completion_tokens = int(usage.get("completionTokens") or 0)
-                                cached_tokens = int(usage.get("cachedTokens") or 0)
-                                if isinstance(frame.payload.telemetry, Mapping):
-                                    telemetry = dict(frame.payload.telemetry)
-                            elif isinstance(frame.payload, ErrorPayload):
-                                node_errors.append({"node": frame.payload.error_code, "err": frame.payload.message})
-                                failures.append(
-                                    f"触发异常事件 {frame.payload.error_code}: {frame.payload.message}"
-                                )
-
-                        async for raw_line in resp.aiter_lines():
-                            line = raw_line.rstrip("\r")
-                            if not line:
-                                if block_lines:
-                                    _consume_block("\n".join(block_lines) + "\n\n")
-                                    block_lines.clear()
-                            elif line.startswith(":"):
-                                continue
-                            else:
-                                block_lines.append(line)
-                        if block_lines:
-                            _consume_block("\n".join(block_lines) + "\n\n")
-                            block_lines.clear()
+                                    block_lines.append(line)
+                            if block_lines:
+                                _consume_block("\n".join(block_lines) + "\n\n")
+                                block_lines.clear()
+                        break
             except Exception as exc:
                 node_errors.append({"node": type(exc).__name__, "err": str(exc)})
                 failures.append(f"远端 SSE 请求异常: {exc}")
+
+            if captured_charts:
+                telemetry.setdefault("charts", captured_charts)
+            if captured_artifacts:
+                telemetry.setdefault("customArtifacts", captured_artifacts)
+            if captured_tables:
+                telemetry.setdefault("evidenceTables", captured_tables)
+            if captured_evidence_meta:
+                telemetry.setdefault("evidenceMeta", captured_evidence_meta)
+            if thinking_chunks:
+                telemetry.setdefault("thinkingText", "".join(thinking_chunks))
 
             telem_llm_calls = int(telemetry.get("llmCalls") or 0)
             eff_llm_calls = max(llm_calls_counted, telem_llm_calls)

@@ -303,3 +303,49 @@ def test_in_flight_registry_mark_at_and_watermark_helpers() -> None:
     assert uid1 in wm
     assert wm.keys() == [uid1]
     assert wm.items() == [(uid1, 10)]
+
+
+def test_bounded_ttl_cache_control_plane_rc2() -> None:
+    """验证 BoundedTtlCache 热配置、_UNSET 区分 None、显式过期清理、高压保护热会话驱逐与统计快照。"""
+    from tidaltolabs.agent_plugins.gateway.cache import BoundedTtlCache
+
+    now = 100.0
+    ratio_val: float | None = 0.92
+    cache: BoundedTtlCache[str, int] = BoundedTtlCache(
+        max_entries=5,
+        ttl_seconds=10.0,
+        high_memory_ratio=0.85,
+        memory_ratio_reader=lambda: ratio_val,
+        clock=lambda: now,
+    )
+    assert cache.max_entries == 5
+    assert cache.ttl_seconds == 10.0
+    assert cache.high_memory_ratio == 0.85
+    assert cache.memory_check_interval_seconds == 0.0
+
+    # 先禁用压力检测插入 5 条
+    cache.configure(high_memory_ratio=None)
+    assert cache.high_memory_ratio is None
+    for i in range(5):
+        cache.set(f"k{i}", i)
+    assert "k0" in cache
+    assert cache.stats() == {"size": 5, "max_entries": 5}
+
+    # 未传 high_memory_ratio 时应保留 None（不被重置）
+    cache.configure(max_entries=4, ttl_seconds=20.0)
+    assert cache.high_memory_ratio is None
+    assert cache.max_entries == 4
+    assert cache.ttl_seconds == 20.0
+    assert "k0" not in cache
+    assert cache.snapshot() == {"k1": 1, "k2": 2, "k3": 3, "k4": 4}
+
+    # 重新开启高压检测，保护最近访问的 2 个热会话
+    cache.configure(high_memory_ratio=0.85)
+    evicted = cache.evict_under_pressure(ratio=0.9, batch_size=3, protect_recent=2)
+    assert evicted == 2
+    assert list(cache.snapshot().keys()) == ["k3", "k4"]
+
+    # 显式过期清理
+    now = 125.0
+    assert cache.evict_expired() == 2
+    assert cache.stats()["size"] == 0
