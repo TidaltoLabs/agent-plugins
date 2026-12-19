@@ -20,22 +20,24 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter
 
-from tidaltolabs.agent_plugins import (
+from tidaltolabs.agent_plugins.excel import (
     ChainedChunkStrategy,
     ChunkExecutionStats,
     DateRangeChunkStrategy,
     DefaultExportSqlCapturePolicy,
     ExcelExportCapability,
+    ExcelExportConfig,
     ExcelExportExecutor,
+    ExcelFormattingConfig,
+    ExcelWriteConfig,
     KeyPrefixBucketChunkStrategy,
-    PdfRenderClient,
-    PdfRenderRequest,
     StreamingDualSheetWorkbookWriter,
     SummaryTableSection,
     analyze_plain_select,
     prepare_export_sql,
     stream_chunked_export_rows,
 )
+from tidaltolabs.agent_plugins.pdf import PdfRenderClient, PdfRenderRequest
 
 
 async def test_chunker_chinese_aliases_join_subquery_and_auto_date_discovery() -> None:
@@ -49,7 +51,7 @@ async def test_chunker_chinese_aliases_join_subquery_and_auto_date_discovery() -
         "SELECT u.dt AS 业务日期, p.real_name AS 姓名 "
         "FROM fact_emp u LEFT JOIN dim_person p ON u.id = p.id "
         "WHERE u.status = 'A' AND u.dt BETWEEN '2026-01-01' AND '2026-01-05' "
-        "AND u.dt >= '2026-01-01' ORDER BY u.dt"
+        "AND u.dt >= '2026-01-01'"
     )
     prep = prepare_export_sql(sql, max_rows=50_000, strip_sample_limit=True)
     assert prep.plain_context.is_plain_select is True
@@ -87,9 +89,13 @@ async def test_chunker_chinese_aliases_join_subquery_and_auto_date_discovery() -
     assert plan.chunks[0].where_predicate == "u.dt BETWEEN '2026-01-01' AND '2026-01-02'"
     assert plan.chunks[1].where_predicate == "u.dt = '2026-01-03'"
     assert plan.chunks[2].where_predicate == "u.dt = '2026-01-05'"
-    # 原位替换第一个 BETWEEN 并把冗余 u.dt >= '2026-01-01' 折叠为 1=1，且保留中文别名与 ORDER BY
+    # 原位替换第一个 BETWEEN 并把冗余 u.dt >= '2026-01-01' 折叠为 1=1，且保留中文别名
     assert "业务日期" in plan.chunks[0].sql and "u.status = 'A'" in plan.chunks[0].sql
-    assert "1=1" in plan.chunks[0].sql and "ORDER BY u.dt" in plan.chunks[0].sql
+    assert "1=1" in plan.chunks[0].sql
+    # P0-13：含 ORDER BY 的查询必须禁止分块并显式降级为 ORDER_BY_REQUIRES_GLOBAL_SORT
+    ordered_prep = prepare_export_sql(f"{sql} ORDER BY u.dt", max_rows=50_000, strip_sample_limit=True)
+    ordered_plan = await ds.plan_chunks(ordered_prep, probe_query=_probe)
+    assert ordered_plan.chunks == () and ordered_plan.fallback_reason == "ORDER_BY_REQUIRES_GLOBAL_SORT"
 
     # 越界日期校验拦截（例如 mock 返回不在闭合区间内的日期）
     oob_plan = await ds.plan_chunks(
@@ -150,6 +156,7 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
         escape_backslash=False,
         target_rows_per_chunk=50,
         min_rows_to_chunk=10,
+        dialect="starrocks",
     )
     plan = await ks.plan_chunks(prep, probe_query=_probe_3col)
     assert "_t_probe" not in seen_sql[0]
@@ -171,7 +178,12 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
 async def test_stream_chunked_three_bug_fixes_and_stats() -> None:
     """验证 stream_chunked_export_rows 的 +1 行真实截断信号、首块 0 行保表头与首块前取消检查。"""
     prep = prepare_export_sql("SELECT id, name FROM emp WHERE status = 'ACTIVE'", max_rows=100)
-    ks = KeyPrefixBucketChunkStrategy("id", min_rows_to_chunk=1, target_rows_per_chunk=1)
+    ks = KeyPrefixBucketChunkStrategy(
+        "id",
+        min_rows_to_chunk=1,
+        target_rows_per_chunk=1,
+        dialect="starrocks",
+    )
 
     # 1. Bug 3: 首块探测或执行前检查取消
     exec_called = False
@@ -226,7 +238,12 @@ async def test_stream_chunked_three_bug_fixes_and_stats() -> None:
 
     _, exact_it = await stream_chunked_export_rows(
         prep,
-        strategy=KeyPrefixBucketChunkStrategy("id", min_rows_to_chunk=1, target_rows_per_chunk=2),
+        strategy=KeyPrefixBucketChunkStrategy(
+            "id",
+            min_rows_to_chunk=1,
+            target_rows_per_chunk=2,
+            dialect="starrocks",
+        ),
         execute_chunk_query=_exact_boundary_exec,
         max_rows=2,
     )
@@ -291,17 +308,23 @@ async def test_exporter_multisheet_auto_partitions_callables_profile_caliber_and
 
     cap = ExcelExportCapability(
         _chunked_fetcher,
-        max_rows=10,
-        sheet_max_rows=1,
-        spool_to_disk=False,
-        summary_style="rich",
-        header_resolver=lambda cols, _p, _c: (["员工号" if c == "id" else "部门" for c in cols], ["部门"]),
-        row_transformer=lambda r: [r[0], f"{r[1]}*"],
-        space_name=lambda _p, ctx: f"主题({ctx.username})",
-        scope_name_sanitizer=lambda s: s.upper(),
-        limit_meta={"sourceLimit": 2},
-        filename_builder=lambda t, _p, _c: f"{t}_自定义.xlsx",
-        progress_interval_rows=1,
+        config=ExcelExportConfig(
+            write=ExcelWriteConfig(
+                max_rows=10,
+                sheet_max_rows=1,
+                spool_to_disk=False,
+                limit_meta={"sourceLimit": 2},
+                filename_builder=lambda t, _p, _c: f"{t}_自定义.xlsx",
+                progress_interval_rows=1,
+            ),
+            formatting=ExcelFormattingConfig(
+                summary_style="rich",
+                header_resolver=lambda cols, _p, _c: (["员工号" if c == "id" else "部门" for c in cols], ["部门"]),
+                row_transformer=lambda r: [r[0], f"{r[1]}*"],
+                space_name=lambda _p, ctx: f"主题({ctx.username})",
+                scope_name_sanitizer=lambda s: s.upper(),
+            ),
+        ),
     )
     cap.install(app)
     executor = app.get_executor("excel_export")

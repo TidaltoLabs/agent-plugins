@@ -10,12 +10,12 @@ import pytest
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
-    ExitForceContinue,
     ModeSpec,
     ToolCallRequest,
     ToolResult,
     ToolSpec,
 )
+from tidaltolabs.agent_core.hooks import ExitForceContinue
 from tidaltolabs.agent_llm import (
     ChatOptions,
     LlmKitConfig,
@@ -26,18 +26,10 @@ from tidaltolabs.agent_llm import (
 )
 from tidaltolabs.agent_protocol import format_sse_frame
 
-from tidaltolabs.agent_plugins import (
+from tidaltolabs.agent_plugins.report import (
     DeepReportExecutor,
-    EvalCase,
-    EvalRuleEngine,
-    GoldenEvalRunner,
-    LlmReplyJudge,
-    RemoteSseEvalRunner,
+    ReportExecutionConfig,
     SingleReportPerTurnGateHook,
-    case_result_to_rule_turn,
-    diff_eval_baselines,
-    render_baseline_diff_markdown,
-    suite_report_to_baseline,
 )
 
 
@@ -52,6 +44,18 @@ def _make_dummy_router() -> LlmRouter:
 
 async def test_eval_runner_rules_judge_and_baseline_bridge() -> None:
     """验证 RemoteSseEvalRunner / GoldenEvalRunner 与 EvalRuleEngine / LlmReplyJudge / build_eval_baseline 打通。"""
+    from tidaltolabs.agent_eval import (
+        EvalCase,
+        EvalRuleEngine,
+        GoldenEvalRunner,
+        LlmReplyJudge,
+        RemoteSseEvalRunner,
+        case_result_to_rule_turn,
+        diff_eval_baselines,
+        render_baseline_diff_markdown,
+        suite_report_to_baseline,
+    )
+
     sse_payload = "".join(
         [
             format_sse_frame("run_started", {"seq": 1, "runId": "r1", "conversationUid": "c1", "mode": "data"}),
@@ -207,10 +211,12 @@ async def test_report_executor_and_hook_extensibility() -> None:
     )
 
     executor = DeepReportExecutor(
-        plan_prompt_builder=lambda topic, _p, _c: ("sys_plan", f"usr_plan:{topic}"),
-        draft_prompt_builder=lambda title, out, ev, _p, _c: ("sys_draft", f"{title}|{out}|{ev}"),
-        chat_options_builder=lambda stage, _p, _c: ChatOptions(temperature=0.15 if stage == "plan" else 0.45),
-        is_cancelled=lambda: asyncio.sleep(0, result=False),
+        execution=ReportExecutionConfig(
+            plan_prompt_builder=lambda topic, _p, _c: ("sys_plan", f"usr_plan:{topic}"),
+            draft_prompt_builder=lambda title, out, ev, _p, _c: ("sys_draft", f"{title}|{out}|{ev}"),
+            chat_options_builder=lambda stage, _p, _c: ChatOptions(temperature=0.15 if stage == "plan" else 0.45),
+            is_cancelled=lambda: asyncio.sleep(0, result=False),
+        )
     )
 
     async def _progress(_s: str, _pct: int, _msg: str) -> None:
@@ -221,7 +227,9 @@ async def test_report_executor_and_hook_extensibility() -> None:
     assert seen_opts == [0.15, 0.45]
 
     # 测试取消回调触发 CancelledError
-    cancelled_exec = DeepReportExecutor(is_cancelled=lambda: asyncio.sleep(0, result=True))
+    cancelled_exec = DeepReportExecutor(
+        execution=ReportExecutionConfig(is_cancelled=lambda: asyncio.sleep(0, result=True))
+    )
     with pytest.raises(asyncio.CancelledError):
         await cancelled_exec.run("t2", {"topic": "能耗分析"}, ctx, _progress)
 

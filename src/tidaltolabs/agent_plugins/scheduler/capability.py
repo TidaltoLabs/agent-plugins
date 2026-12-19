@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import (
     AgentContext,
@@ -13,9 +16,9 @@ from tidaltolabs.agent_core import (
     ToolResult,
     ToolRiskLevel,
     TurnInput,
-    TurnSpec,
     local_tool,
 )
+from tidaltolabs.agent_core.state import MAIN_TURN_PROFILE, TurnSpec
 from tidaltolabs.agent_protocol import (
     CanonicalMessage,
     ContentDeltaPayload,
@@ -32,6 +35,15 @@ from tidaltolabs.agent_runtime import (
 )
 
 from tidaltolabs.agent_plugins._version import __version__
+
+
+@runtime_checkable
+class DeletableScheduleStore(Protocol):
+    """可选删除扩展协议：底层 `ScheduleStore` 实现该方法即可启用 `schedule_delete_job`。"""
+
+    async def delete_job(self, job_uid: str, *, owner_id: str) -> bool:
+        """删除当前用户拥有的指定定时任务；不存在返回 `False`，越权应抛 `PermissionError`。"""
+        ...
 
 
 def _utc_now() -> datetime:
@@ -57,11 +69,16 @@ def build_headless_schedule_trigger(
     app: AgentRuntimeApp,
     *,
     conversations: ConversationStore | None = None,
+    conversation_strategy: Literal["per_run", "shared"] = "per_run",
 ) -> JobTriggerFn:
-    """构造可供 ScheduleRunner 消费的无头 Agent 回合触发回调，可选将巡检摘要写入会话。"""
+    """构造可供 ScheduleRunner 消费的无头 Agent 回合触发回调，支持 `per_run`/`shared` 会话策略。"""
 
     async def _trigger(job: ScheduledJobRecord) -> None:
-        conv_uid = f"sched_{job.job_uid}"
+        conv_uid = (
+            f"sched_{job.job_uid}_{uuid.uuid4().hex[:8]}"
+            if conversation_strategy == "per_run"
+            else f"sched_{job.job_uid}"
+        )
         if conversations is not None:
             existing = await conversations.get_conversation(conv_uid)
             if existing is None:
@@ -101,7 +118,11 @@ def build_headless_schedule_trigger(
                 turn=turn_in,
             )
             frame_stream = kernel.stream_spec(
-                TurnSpec(turn_input=turn_in, mode=mode_spec, allow_hitl=False),
+                TurnSpec(
+                    turn_input=turn_in,
+                    mode=mode_spec,
+                    profile=replace(MAIN_TURN_PROFILE, allow_hitl=False),
+                ),
                 ctx,
             )
         else:
@@ -113,24 +134,54 @@ def build_headless_schedule_trigger(
                 conversation_uid=conv_uid,
             )
 
-        async for frame in frame_stream:
-            if isinstance(frame.payload, ContentDeltaPayload):
-                chunks.append(frame.payload.delta)
-            elif frame.event == "content_reset":
-                chunks.clear()
-            elif isinstance(frame.payload, DonePayload):
-                if frame.payload.finish_reason in {
-                    "hitl_paused",
-                    "disambiguation_required",
-                    "refused",
-                    "cancelled",
-                    "circuit_breaker",
-                    "error",
-                }:
-                    detail = frame.payload.reason_detail or "无头定时任务未能正常完结"
-                    error_msg = f"[{frame.payload.finish_reason}] {detail}"
-            elif isinstance(frame.payload, ErrorPayload):
-                error_msg = f"[{frame.payload.error_code}] {frame.payload.message}"
+        try:
+            async with contextlib.aclosing(frame_stream) as stream:
+                async for frame in stream:
+                    if isinstance(frame.payload, ContentDeltaPayload):
+                        chunks.append(frame.payload.delta)
+                    elif frame.event == "content_reset":
+                        chunks.clear()
+                    elif isinstance(frame.payload, DonePayload):
+                        if frame.payload.finish_reason in {
+                            "hitl_paused",
+                            "disambiguation_required",
+                            "refused",
+                            "cancelled",
+                            "circuit_breaker",
+                            "error",
+                        }:
+                            detail = frame.payload.reason_detail or "无头定时任务未能正常完结"
+                            error_msg = f"[{frame.payload.finish_reason}] {detail}"
+                    elif isinstance(frame.payload, ErrorPayload):
+                        error_msg = f"[{frame.payload.error_code}] {frame.payload.message}"
+        except asyncio.CancelledError:
+            if conversations is not None:
+                await asyncio.shield(
+                    conversations.append_messages(
+                        conv_uid,
+                        [
+                            CanonicalMessage(
+                                id=f"msg_{uuid.uuid4().hex[:8]}",
+                                role="assistant",
+                                blocks=[TextBlock(text="定时任务执行已取消。")],
+                            )
+                        ],
+                    )
+                )
+            raise
+        except BaseException as exc:
+            if conversations is not None:
+                await conversations.append_messages(
+                    conv_uid,
+                    [
+                        CanonicalMessage(
+                            id=f"msg_{uuid.uuid4().hex[:8]}",
+                            role="assistant",
+                            blocks=[TextBlock(text=f"定时任务执行异常中断：{type(exc).__name__}: {exc}")],
+                        )
+                    ],
+                )
+            raise
 
         if error_msg is not None:
             if conversations is not None:
@@ -162,18 +213,76 @@ def build_headless_schedule_trigger(
     return _trigger
 
 
+def _build_schedule_record(
+    *,
+    job_uid: str,
+    name: str,
+    prompt: str,
+    mode_name: str,
+    owner_id: str,
+    principal: str | None,
+    raw_cron: str | None,
+    raw_interval: Any,
+    default_interval: int,
+    tz_name: str,
+    enabled: bool = True,
+) -> tuple[ScheduledJobRecord, str]:
+    """统一构建与校验定时任务记录及调度说明文案。"""
+    now = _utc_now()
+    if raw_cron is not None:
+        next_run = compute_next_cron_run(raw_cron, now, tz_name=tz_name)
+        rec = ScheduledJobRecord(
+            job_uid=job_uid,
+            name=name,
+            interval_seconds=None,
+            cron_expr=raw_cron,
+            timezone=tz_name,
+            next_run_at=next_run,
+            enabled=enabled,
+            mode=mode_name,
+            prompt=prompt,
+            owner_id=owner_id,
+            principal=principal,
+        )
+        return rec, f"Cron `{raw_cron}` ({tz_name})"
+
+    parsed_int = (
+        int(raw_interval)
+        if raw_interval is not None and not isinstance(raw_interval, bool)
+        else default_interval
+    )
+    if isinstance(raw_interval, bool) or parsed_int < 1:
+        raise ValueError("interval_seconds 必须为 >= 1 的整数")
+    interval = max(10, parsed_int)
+    rec = ScheduledJobRecord(
+        job_uid=job_uid,
+        name=name,
+        interval_seconds=interval,
+        timezone=tz_name,
+        next_run_at=now + timedelta(seconds=interval),
+        enabled=enabled,
+        mode=mode_name,
+        prompt=prompt,
+        owner_id=owner_id,
+        principal=principal,
+    )
+    return rec, f"间隔 {interval}s"
+
+
 class SchedulerCapability:
-    """定时任务管理积木：READ 查询 + APPROVAL_REQUIRED（自动触发 HITL 审批）创建与启停。"""
+    """定时任务管理积木：READ 查询 + APPROVAL_REQUIRED（自动触发 HITL 审批）创建、更新、启停与删除。"""
 
     def __init__(
         self,
         schedule_store: ScheduleStore,
         *,
         default_interval_seconds: int = 3600,
+        max_jobs_per_user: int = 50,
         modes: tuple[str, ...] = (),
     ) -> None:
         self._store = schedule_store
         self._default_interval = max(1, default_interval_seconds)
+        self._max_jobs_per_user = max(1, int(max_jobs_per_user))
         self._modes = frozenset(modes)
 
     @property
@@ -233,6 +342,14 @@ class SchedulerCapability:
             title="创建定时任务",
         )
         async def schedule_create_job(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            owner = str(ctx.user_id)
+            existing_jobs = await self._store.list_jobs(owner_id=owner)
+            if len(existing_jobs) >= self._max_jobs_per_user:
+                return ToolResult(
+                    ok=False,
+                    error_code="SCHEDULE_QUOTA_EXCEEDED",
+                    error_message=f"每个用户最多允许创建 {self._max_jobs_per_user} 个定时任务，请先清理无用任务。",
+                )
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 return ToolResult(
@@ -261,67 +378,112 @@ class SchedulerCapability:
             raw_cron = str(args.get("cron_expr") or "").strip() or None
             tz_name = str(args.get("timezone") or "UTC").strip() or "UTC"
             job_uid = f"job_{uuid.uuid4().hex[:10]}"
-            now = _utc_now()
-
-            if raw_cron is not None:
-                try:
-                    next_run = compute_next_cron_run(raw_cron, now, tz_name=tz_name)
-                    rec = ScheduledJobRecord(
-                        job_uid=job_uid,
-                        name=str(args.get("name") or "定时巡检"),
-                        interval_seconds=None,
-                        cron_expr=raw_cron,
-                        timezone=tz_name,
-                        next_run_at=next_run,
-                        enabled=True,
-                        mode=mode_spec.name,
-                        prompt=prompt,
-                        owner_id=str(ctx.user_id),
-                        principal=str(ctx.principal) if ctx.principal is not None else None,
-                    )
-                except Exception as exc:
-                    return ToolResult(
-                        ok=False,
-                        error_code="INVALID_SCHEDULE",
-                        error_message=f"非法 Cron 表达式或时区配置: {exc}",
-                    )
-                sched_desc = f"Cron `{raw_cron}` ({tz_name})"
-            else:
-                try:
-                    raw_interval = args.get("interval_seconds")
-                    parsed_int = (
-                        int(raw_interval)
-                        if raw_interval is not None and not isinstance(raw_interval, bool)
-                        else self._default_interval
-                    )
-                    if isinstance(raw_interval, bool) or parsed_int < 1:
-                        raise ValueError("interval_seconds 必须为 >= 1 的整数")
-                    interval = max(10, parsed_int)
-                    rec = ScheduledJobRecord(
-                        job_uid=job_uid,
-                        name=str(args.get("name") or "定时巡检"),
-                        interval_seconds=interval,
-                        timezone=tz_name,
-                        next_run_at=now + timedelta(seconds=interval),
-                        enabled=True,
-                        mode=mode_spec.name,
-                        prompt=prompt,
-                        owner_id=str(ctx.user_id),
-                        principal=str(ctx.principal) if ctx.principal is not None else None,
-                    )
-                except Exception as exc:
-                    return ToolResult(
-                        ok=False,
-                        error_code="INVALID_SCHEDULE",
-                        error_message=f"非法定时间隔或时区配置: {exc}",
-                    )
-                sched_desc = f"间隔 {interval}s"
+            try:
+                rec, sched_desc = _build_schedule_record(
+                    job_uid=job_uid,
+                    name=str(args.get("name") or "定时巡检"),
+                    prompt=prompt,
+                    mode_name=mode_spec.name,
+                    owner_id=owner,
+                    principal=str(ctx.principal) if ctx.principal is not None else None,
+                    raw_cron=raw_cron,
+                    raw_interval=args.get("interval_seconds"),
+                    default_interval=self._default_interval,
+                    tz_name=tz_name,
+                )
+            except Exception as exc:
+                return ToolResult(
+                    ok=False,
+                    error_code="INVALID_SCHEDULE",
+                    error_message=f"非法定时配置: {exc}",
+                )
 
             saved = await self._store.upsert_job(rec)
             return ToolResult(
                 ok=True,
                 data=saved.model_dump(by_alias=True, mode="json"),
                 text=f"定时任务「{saved.name}」（{saved.job_uid}，{sched_desc}）已创建并启用。",
+            )
+
+        @local_tool(
+            name="schedule_update_job",
+            description="更新当前用户已有定时任务的名称、指令或调度周期（需经用户审批确认）。",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "job_uid": {"type": "string", "description": "目标任务 UID"},
+                    "name": {"type": "string", "description": "新的任务名称"},
+                    "prompt": {"type": "string", "description": "新的触发指令"},
+                    "interval_seconds": {"type": "integer", "description": "新的固定间隔秒数"},
+                    "cron_expr": {"type": "string", "description": "新的标准 5 段 Cron 表达式"},
+                    "timezone": {"type": "string", "description": "新的时区名"},
+                },
+                "required": ["job_uid"],
+            },
+            modes=self._modes,
+            risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+            pack="automation",
+            stage="更新定时任务",
+            title="更新定时任务",
+        )
+        async def schedule_update_job(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            job_uid = str(args.get("job_uid") or "").strip()
+            owner = str(ctx.user_id)
+            jobs = await self._store.list_jobs(owner_id=owner)
+            existing = next((j for j in jobs if j.job_uid == job_uid), None)
+            if existing is None:
+                return ToolResult(
+                    ok=False,
+                    error_code="JOB_NOT_FOUND",
+                    error_message=f"未找到属于当前用户的定时任务: {job_uid}",
+                )
+            new_name = str(args.get("name") or existing.name).strip() or existing.name
+            if "prompt" in args:
+                raw_prompt = args.get("prompt")
+                new_prompt = "" if raw_prompt is None else str(raw_prompt).strip()
+            else:
+                new_prompt = existing.prompt.strip()
+            if not new_prompt:
+                return ToolResult(
+                    ok=False,
+                    error_code="INVALID_SCHEDULE",
+                    error_message="定时任务指令 prompt 不能为空。",
+                )
+            new_tz = str(args.get("timezone") or existing.timezone or "UTC").strip() or "UTC"
+            if "cron_expr" in args and args["cron_expr"] is not None:
+                new_cron = str(args["cron_expr"]).strip() or None
+                new_interval: Any = None
+            elif "interval_seconds" in args and args["interval_seconds"] is not None:
+                new_cron = None
+                new_interval = args["interval_seconds"]
+            else:
+                new_cron = existing.cron_expr
+                new_interval = existing.interval_seconds
+            try:
+                rec, sched_desc = _build_schedule_record(
+                    job_uid=existing.job_uid,
+                    name=new_name,
+                    prompt=new_prompt,
+                    mode_name=existing.mode,
+                    owner_id=owner,
+                    principal=existing.principal,
+                    raw_cron=new_cron,
+                    raw_interval=new_interval,
+                    default_interval=self._default_interval,
+                    tz_name=new_tz,
+                    enabled=existing.enabled,
+                )
+            except Exception as exc:
+                return ToolResult(
+                    ok=False,
+                    error_code="INVALID_SCHEDULE",
+                    error_message=f"非法定时配置: {exc}",
+                )
+            saved = await self._store.upsert_job(rec)
+            return ToolResult(
+                ok=True,
+                data=saved.model_dump(by_alias=True, mode="json"),
+                text=f"定时任务「{saved.name}」（{saved.job_uid}，{sched_desc}）已更新。",
             )
 
         @local_tool(
@@ -371,6 +533,53 @@ class SchedulerCapability:
                 text=f"定时任务「{updated.name}」（{updated.job_uid}）已{state_label}。",
             )
 
+        @local_tool(
+            name="schedule_delete_job",
+            description="删除当前用户的定时任务（高风险写操作，需经用户审批确认；要求存储实现 delete_job）。",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "job_uid": {"type": "string", "description": "目标任务 UID"},
+                },
+                "required": ["job_uid"],
+            },
+            modes=self._modes,
+            risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+            pack="automation",
+            stage="删除定时任务",
+            title="删除定时任务",
+        )
+        async def schedule_delete_job(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            job_uid = str(args.get("job_uid") or "").strip()
+            owner = str(ctx.user_id)
+            if not isinstance(self._store, DeletableScheduleStore):
+                return ToolResult(
+                    ok=False,
+                    error_code="DELETE_NOT_SUPPORTED",
+                    error_message="当前定时任务存储不支持物理删除操作，请改为暂停任务。",
+                )
+            try:
+                deleted = await self._store.delete_job(job_uid, owner_id=owner)
+            except PermissionError:
+                return ToolResult(
+                    ok=False,
+                    error_code="JOB_ACCESS_DENIED",
+                    error_message="无权删除其他用户的定时任务。",
+                )
+            if not deleted:
+                return ToolResult(
+                    ok=False,
+                    error_code="JOB_NOT_FOUND",
+                    error_message=f"定时任务不存在: {job_uid}",
+                )
+            return ToolResult(
+                ok=True,
+                data={"jobUid": job_uid, "deleted": True},
+                text=f"定时任务「{job_uid}」已删除。",
+            )
+
         app.register_tool(schedule_list_jobs)
         app.register_tool(schedule_create_job)
+        app.register_tool(schedule_update_job)
         app.register_tool(schedule_toggle_job)
+        app.register_tool(schedule_delete_job)

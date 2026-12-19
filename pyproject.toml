@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tidaltolabs-agent-plugins"
 version = "1.0.0"
-description = "Pluggable official capability bricks ([report], [excel], [pdf], [scheduler], [eval], [im], [gateway], [safety]) built on TidaltoLabs Agent Core."
+description = "Pluggable official capability bricks ([report], [excel], [pdf], [scheduler], [eval], im, gateway, safety, egress) built on TidaltoLabs Agent Core."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -65,9 +65,6 @@ eval = [
   "tidaltolabs-agent-eval>=1.0.0,<2.0",
   "pyyaml>=6.0",
 ]
-im = []
-gateway = []
-safety = []
 all = [
   "tidaltolabs-agent-runtime>=1.0.0,<2.0",
   "tidaltolabs-safe-sql>=1.0.0,<2.0",
@@ -94,6 +91,17 @@ dev = [
   "tidaltolabs-markdown-mermaid>=0.8.1,<1.0",
   "tidaltolabs-morphdoc>=0.8.1,<1.0",
 ]
+
+[project.entry-points."tidaltolabs.agent_plugins"]
+hitl = "tidaltolabs.agent_plugins.registry:HITL_PLUGIN"
+safety = "tidaltolabs.agent_plugins.registry:SAFETY_PLUGIN"
+gateway = "tidaltolabs.agent_plugins.registry:GATEWAY_PLUGIN"
+scheduler = "tidaltolabs.agent_plugins.registry:SCHEDULER_PLUGIN"
+egress = "tidaltolabs.agent_plugins.registry:EGRESS_PLUGIN"
+excel = "tidaltolabs.agent_plugins.registry:EXCEL_PLUGIN"
+report = "tidaltolabs.agent_plugins.registry:REPORT_PLUGIN"
+pdf = "tidaltolabs.agent_plugins.registry:PDF_PLUGIN"
+im = "tidaltolabs.agent_plugins.registry:IM_PLUGIN"
 
 [project.urls]
 Homepage = "https://github.com/TidaltoLabs/agent-plugins"

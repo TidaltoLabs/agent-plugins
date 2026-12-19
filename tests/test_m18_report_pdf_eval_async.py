@@ -25,25 +25,23 @@ from tidaltolabs.agent_runtime import (
     InMemoryConversationStore,
     InMemoryTaskLedgerStore,
 )
+from tidaltolabs.agent_runtime.hitl_store import InMemoryHitlDraftStore
 
-from tidaltolabs.agent_plugins import (
-    AsyncEvalCase,
-    AsyncMultiTurnEvalRunner,
-    DeepReportExecutor,
+from tidaltolabs.agent_plugins.excel import (
     ExcelExportCapability,
-    InMemoryHitlDraftStore,
-    InProcessRuntimeEvalTransport,
-    MarkdownReportValidator,
-    PdfArtifactValidator,
-    PdfRenderClient,
-    PdfRenderRequest,
-    PreviewHtmlValidator,
-    RemoteHttpSseEvalTransport,
+    ExcelExportConfig,
+    ExcelHitlConfig,
+    ExcelWriteConfig,
+)
+from tidaltolabs.agent_plugins.pdf import PdfRenderClient, PdfRenderRequest
+from tidaltolabs.agent_plugins.report import (
+    DeepReportExecutor,
     ReportCapability,
+    ReportExecutionConfig,
+    ReportHitlConfig,
     ReportOutlineDraft,
+    ReportPipelineConfig,
     ReportPlanHitlSpec,
-    XlsxArtifactValidator,
-    load_async_eval_cases,
     post_process_report_markdown,
 )
 
@@ -213,10 +211,14 @@ async def test_report_outline_zero_llm_revise_and_custom_replan() -> None:
         locked_output_format="pdf",
     )
     cap = ReportCapability(
-        require_confirmation=True,
-        draft_store=store,
-        confirm_spec=spec,
-        outline_planner=_outline_planner,
+        config=ReportPipelineConfig(
+            hitl=ReportHitlConfig(
+                require_confirmation=True,
+                draft_store=store,
+                confirm_spec=spec,
+                outline_planner=_outline_planner,
+            ),
+        ),
         executor=DeepReportExecutor(),
     )
     app.register_capability(cap)
@@ -343,6 +345,8 @@ async def test_pdf_client_d15_theme_priority_deepcopy_and_loopback_strip() -> No
     assert seen_payloads[-1]["exportConfig"] == {"watermark": {"text": "内部", "opacity": 0.5}, "toc": True}
     assert seen_payloads[-1]["echartsAutoPolish"] is True
     # 经过 morphdoc-py v0.1.1 strip_loopback_assets=True 后应零环回泄漏
+    from tidaltolabs.agent_eval import PreviewHtmlValidator
+
     html_report = PreviewHtmlValidator().validate(preview.html)
     assert html_report.valid is True, html_report.issues
 
@@ -364,6 +368,13 @@ async def test_pdf_client_d15_theme_priority_deepcopy_and_loopback_strip() -> No
 
 def test_four_zero_dep_artifact_validators() -> None:
     """验证 Xlsx / Markdown / PDF / PreviewHtml 四类零额外依赖体检器的正反判定能力。"""
+    from tidaltolabs.agent_eval import (
+        MarkdownReportValidator,
+        PdfArtifactValidator,
+        PreviewHtmlValidator,
+        XlsxArtifactValidator,
+    )
+
     # 1. XlsxArtifactValidator 检出未转义公式注入与合法转义通过
     def _make_mini_xlsx(cell_str: str) -> bytes:
         bio = io.BytesIO()
@@ -405,6 +416,15 @@ def test_four_zero_dep_artifact_validators() -> None:
 
 async def test_async_eval_runner_inprocess_remote_sse_timeout_and_yaml_loader(tmp_path: Path) -> None:
     """验证进程内/远端SSE 双传输多轮+HITL异步评测、YAML 用例加载、超时与泄漏检测。"""
+    from tidaltolabs.agent_eval import (
+        AsyncEvalCase,
+        AsyncMultiTurnEvalRunner,
+        InProcessRuntimeEvalTransport,
+        PdfArtifactValidator,
+        RemoteHttpSseEvalTransport,
+        XlsxArtifactValidator,
+        load_async_eval_cases,
+    )
 
     # 1. YAML 加载器测试
     yml = tmp_path / "case_excel.yaml"
@@ -435,8 +455,10 @@ async def test_async_eval_runner_inprocess_remote_sse_timeout_and_yaml_loader(tm
 
     cap = ExcelExportCapability(
         lambda _p, _c: asyncio.sleep(0, result=(["姓名", "金额"], [["张三", "=evil()"], ["李四", 200]])),
-        require_confirmation=True,
-        temp_dir=spool_dir,
+        config=ExcelExportConfig(
+            write=ExcelWriteConfig(temp_dir=spool_dir),
+            hitl=ExcelHitlConfig(require_confirmation=True),
+        ),
     )
     app.register_capability(cap)
     mgr = AsyncJobManager(task_ledger=ledger, conversations=convs, artifacts=artifacts)
@@ -594,7 +616,7 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
 
     # 1. DeepReportExecutor.default_theme=None 时让位于 PdfRenderClient.default_theme (D15)
     pdf_brand = PdfRenderClient("http://morphdoc.local", http_client=http_c, default_theme="corp-brand")
-    exec_brand = DeepReportExecutor(pdf_client=pdf_brand)
+    exec_brand = DeepReportExecutor(execution=ReportExecutionConfig(pdf_client=pdf_brand))
     art_brand = await exec_brand.run(
         "tsk_brand",
         {"title": "品牌主题", "topic": "测试", "locked_outline": "1. 摘要", "output_format": "pdf"},
@@ -611,7 +633,9 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
         default_theme="corp-brand",
         locked_theme="locked-policy",
     )
-    exec_locked = DeepReportExecutor(pdf_client=pdf_locked, default_theme="exec-theme")
+    exec_locked = DeepReportExecutor(
+        execution=ReportExecutionConfig(pdf_client=pdf_locked, default_theme="exec-theme")
+    )
     art_locked = await exec_locked.run(
         "tsk_locked",
         {
@@ -638,11 +662,15 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
     cap_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     cap_app.register_capability(
         ReportCapability(
-            require_confirmation=True,
-            max_revisions=2,
-            confirm_spec=ReportPlanHitlSpec(
-                extra_fields=(HitlFormField(name="dept", label="部门", field_type="text"),),
-            ),
+            config=ReportPipelineConfig(
+                hitl=ReportHitlConfig(
+                    require_confirmation=True,
+                    max_revisions=2,
+                    confirm_spec=ReportPlanHitlSpec(
+                        extra_fields=(HitlFormField(name="dept", label="部门", field_type="text"),),
+                    ),
+                )
+            )
         )
     )
     f_cap1 = [
@@ -689,6 +717,12 @@ async def test_m18_review_regressions_theme_validation_and_limits(monkeypatch: A
     assert captured_morphdoc_kwargs[1]["strip_loopback_assets"] is False
 
     # 5. Artifact Validators 边界检测（Markdown / PreviewHtml / Xlsx）
+    from tidaltolabs.agent_eval import (
+        MarkdownReportValidator,
+        PreviewHtmlValidator,
+        XlsxArtifactValidator,
+    )
+
     md_bad = MarkdownReportValidator().validate("# 标题\n<!-- [已过滤不安全代码块] -->\n")
     assert md_bad.valid is False
 

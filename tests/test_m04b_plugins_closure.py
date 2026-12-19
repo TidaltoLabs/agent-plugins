@@ -24,6 +24,18 @@ from tidaltolabs.agent_core import (
     TurnInput,
     local_tool,
 )
+from tidaltolabs.agent_eval import (
+    CoverageGuard,
+    DecisionTraceCollector,
+    EvalCase,
+    EvalRuleEngine,
+    GoldenEvalRunner,
+    KernelBoundaryGuard,
+    LlmReplyJudge,
+    RemoteSseEvalRunner,
+    case_result_to_rule_turn,
+    summarize_trace_events,
+)
 from tidaltolabs.agent_eval.judge import JudgeResult
 from tidaltolabs.agent_llm import LlmError, LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import (
@@ -36,18 +48,6 @@ from tidaltolabs.agent_protocol import (
 )
 from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
 
-from tidaltolabs.agent_plugins.eval import (
-    CoverageGuard,
-    DecisionTraceCollector,
-    EvalCase,
-    EvalRuleEngine,
-    GoldenEvalRunner,
-    KernelBoundaryGuard,
-    LlmReplyJudge,
-    RemoteSseEvalRunner,
-    case_result_to_rule_turn,
-    summarize_trace_events,
-)
 from tidaltolabs.agent_plugins.excel import ExcelExportCapability
 from tidaltolabs.agent_plugins.gateway import (
     BoundedTtlCache,
@@ -62,7 +62,7 @@ from tidaltolabs.agent_plugins.im import (
     ThrottledCardStreamSink,
 )
 from tidaltolabs.agent_plugins.pdf import PdfExportExecutor, PdfRenderClient
-from tidaltolabs.agent_plugins.report import ReportCapability
+from tidaltolabs.agent_plugins.report import ReportCapability, ReportExecutionConfig, ReportPipelineConfig
 from tidaltolabs.agent_plugins.safety import (
     AhoCorasickMatcher,
     SemanticSafetyRechecker,
@@ -275,7 +275,7 @@ async def test_eval_trace_compat_runners_coverage_and_boundary_guard(tmp_path: p
     from tidaltolabs.agent_protocol import TransitionRecord
 
     sub_ctx = SimpleNamespace(run_id="r_sub_ctx", subagent_id="sub_from_ctx", metadata={})
-    sub_spec = SimpleNamespace(is_subagent=True)
+    sub_spec = SimpleNamespace(profile=SimpleNamespace(is_subagent=True))
     await collector.on_transition(
         TransitionRecord(from_phase="reconcile", to_phase="call_llm", step=1, reason="sub_step"),
         SimpleNamespace(ctx=sub_ctx, spec=sub_spec),  # type: ignore[arg-type]
@@ -542,9 +542,12 @@ async def test_gateway_concurrent_charge_lru_cache_drain_and_reconciler(caplog: 
         _ = [f async for f in app_block.run_turn(TurnInput(message="m2"), user_id="u_rec", run_id="r2")]
     await app_block.aclose()
 
-    # 模式 B：block_on_over_limit=False + 降级 context_window_override
+    # 模式 B：block_on_over_limit=False + 降级 context_window_override（使用独立 router 避免复用已关闭实例）
     observed_transitions: list[PhaseChangedPayload] = []
-    app_downgrade = AgentRuntimeApp(llm=router)
+    router_downgrade = _mock_router(
+        lambda _r: httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+    )
+    app_downgrade = AgentRuntimeApp(llm=router_downgrade)
     app_downgrade.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app_downgrade.register_reconciler(
         GatewayQuotaReconciler(
@@ -632,13 +635,25 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
     )
     app_no_fast = AgentRuntimeApp(llm=ok_router)
     app_no_fast.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    app_no_fast.register_capability(ReportCapability(evidence_collector=collector, pdf_client=pdf_client))
+    app_no_fast.register_capability(
+        ReportCapability(
+            config=ReportPipelineConfig(
+                execution=ReportExecutionConfig(evidence_collector=collector, pdf_client=pdf_client)
+            )
+        )
+    )
     # 默认 enable_fast_route=False，关键词不旁路进异步队列
     no_fast_frames = [f async for f in app_no_fast.run_turn(TurnInput(message="生成专项报告"), user_id="u1")]
     assert all(f.event != "async_task_created" for f in no_fast_frames)
     await app_no_fast.aclose()
 
-    app.register_capability(ReportCapability(evidence_collector=collector, pdf_client=pdf_client))
+    app.register_capability(
+        ReportCapability(
+            config=ReportPipelineConfig(
+                execution=ReportExecutionConfig(evidence_collector=collector, pdf_client=pdf_client)
+            )
+        )
+    )
 
     rpt_exec = app.get_executor("deep_report")
     assert rpt_exec is not None
@@ -792,7 +807,7 @@ async def test_m04b_review_fixes_safety_batches_cache_eval_and_versions(tmp_path
     batch_ev = asyncio.Event()
 
     async def _slow_batch_handler(b: Any) -> None:
-        await batch_ev.wait()
+        await asyncio.wait_for(batch_ev.wait(), timeout=5.0)
         drained_batches.append(b.session_key)
 
     batcher = SessionDebounceBatcher[str](handler=_slow_batch_handler, delay_resolver=1.0)
@@ -926,11 +941,11 @@ async def test_b6_plugins_rc_fixes() -> None:
         ToolCallRequest,
         ToolResult,
     )
+    from tidaltolabs.agent_eval.models import _extract_hitl_pending_confirm
     from tidaltolabs.agent_eval.runner import (
         EvalCaseResult,
         EvalSuiteReport,
         RemoteSseEvalRunner,
-        _extract_hitl_pending_confirm,
         case_result_to_rule_turn,
     )
     from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
@@ -947,7 +962,11 @@ async def test_b6_plugins_rc_fixes() -> None:
     from tidaltolabs.agent_plugins.gateway import DailyTurnQuotaGuard, GatewayQuotaReconciler, InMemoryQuotaStore
     from tidaltolabs.agent_plugins.im import ThrottledCardStreamSink
     from tidaltolabs.agent_plugins.pdf import PdfCapability, PdfExportExecutor, PdfRenderClient
-    from tidaltolabs.agent_plugins.report import ReportCapability, ReportFastRouteHook, SingleReportPerTurnGateHook
+    from tidaltolabs.agent_plugins.report import (
+        ReportCapability,
+        ReportFastRouteHook,
+        SingleReportPerTurnGateHook,
+    )
     from tidaltolabs.agent_plugins.safety import AhoCorasickMatcher, SafetyCheckResult, TwoStageSafetyGuardHook
     from tidaltolabs.agent_plugins.scheduler import build_headless_schedule_trigger
 

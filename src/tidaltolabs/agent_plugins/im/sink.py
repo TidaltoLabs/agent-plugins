@@ -21,6 +21,8 @@ from tidaltolabs.agent_protocol import (
 
 logger = logging.getLogger(__name__)
 
+_STEP_STATUS_SEVERITY: dict[str, int] = {"error": 4, "blocked": 3, "warn": 2, "ok": 1, "running": 0}
+
 CardT_co = TypeVar("CardT_co", covariant=True)
 
 SendCardFn = Callable[[Any], Awaitable[str | None]]
@@ -110,6 +112,7 @@ class ThrottledCardStreamSink:
         self._goal_index_by_title: dict[str, int] = {}
         self._step_to_goal_index: dict[str, int] = {}
         self._active_step_ids_by_goal: dict[int, set[str]] = {}
+        self._worst_status_by_goal: dict[int, str] = {}
         self._hidden_step_ids: set[str] = set()
         self._preview_parts: list[str] = []
         self._preview_len: int = 0
@@ -327,7 +330,10 @@ class ThrottledCardStreamSink:
                 goal_idx = self._goal_index_by_title[title]
                 entry = self._steps[goal_idx]
                 entry.count += 1
-                entry.status = "running"
+                # 若此前已有 error/blocked/warn，不让二次重试的 running 抹掉最严重告警
+                worst = self._worst_status_by_goal.get(goal_idx, "running")
+                if _STEP_STATUS_SEVERITY.get(worst, 0) < 2:
+                    entry.status = "running"
             else:
                 goal_idx = len(self._steps)
                 self._goal_index_by_title[title] = goal_idx
@@ -362,14 +368,16 @@ class ThrottledCardStreamSink:
                 step_view = self._steps[end_goal_idx]
                 if payload.summary:
                     step_view.summary = payload.summary
-                # 并发步骤归并状态：始终保留最严重等级（error > blocked > warn > ok），末步完成才收敛 running
-                severity = {"error": 4, "blocked": 3, "warn": 2, "ok": 1, "running": 0}
-                prev_sev = severity.get(step_view.status, 0)
-                curr_sev = severity.get(status, 0)
-                if curr_sev >= prev_sev and (not active_ids or curr_sev >= 2):
-                    step_view.status = status
-                elif not active_ids and prev_sev <= 1:
-                    step_view.status = status
+                # 并发步骤归并状态：通过 _worst_status_by_goal 永久保留最严重等级（error > blocked > warn > ok）
+                prev_worst = self._worst_status_by_goal.get(end_goal_idx, "running")
+                prev_sev = _STEP_STATUS_SEVERITY.get(prev_worst, 0)
+                curr_sev = _STEP_STATUS_SEVERITY.get(status, 0)
+                if curr_sev >= prev_sev:
+                    self._worst_status_by_goal[end_goal_idx] = status
+                eff_worst = self._worst_status_by_goal.get(end_goal_idx, status)
+                eff_sev = _STEP_STATUS_SEVERITY.get(eff_worst, 0)
+                if eff_sev >= 2 or not active_ids:
+                    step_view.status = eff_worst
             await self._maybe_patch()
             return
 
@@ -415,6 +423,8 @@ class ThrottledCardStreamSink:
             self._cancel_timer()
             await self._await_inflight_create()
             self._closed = True
+            if self.card_message_id is not None:
+                await self._maybe_patch(force=True)
             return
 
     async def aclose(self, *, error_text: str | None = None) -> None:

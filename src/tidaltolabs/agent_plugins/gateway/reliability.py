@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar
@@ -29,21 +31,37 @@ class InFlightRegistry:
         self,
         *,
         stale_after_seconds: float = 600.0,
+        max_entries: int = 10_000,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._stale_after = max(0.0, float(stale_after_seconds))
+        self._max_entries = max(1, int(max_entries))
         self._clock = clock or time.monotonic
-        self._entries: dict[str, float] = {}
+        self._entries: OrderedDict[str, float] = OrderedDict()
+
+    @property
+    def max_entries(self) -> int:
+        """返回在途登记簿最大保留条目上限。"""
+        return self._max_entries
 
     @property
     def stale_after_seconds(self) -> float:
         """返回当前配置的在途条目标记陈旧过期秒数。"""
         return self._stale_after
 
-    def configure(self, *, stale_after_seconds: float | None = None) -> None:
+    def configure(
+        self,
+        *,
+        stale_after_seconds: float | None = None,
+        max_entries: int | None = None,
+    ) -> None:
         """运行期动态调整 `InFlightRegistry` 配置参数。"""
         if stale_after_seconds is not None:
             self._stale_after = max(0.0, float(stale_after_seconds))
+        if max_entries is not None:
+            self._max_entries = max(1, int(max_entries))
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def clear(self) -> None:
         """清空全部在途条目标记。"""
@@ -54,10 +72,16 @@ class InFlightRegistry:
         return dict(self._entries)
 
     def mark(self, *entry_ids: str, at: float | None = None) -> None:
-        """登记一个或多个条目的处理开始时间戳（支持传入确定性时间 `at` 用于测试）。"""
+        """登记一个或多个条目的处理开始时间戳（支持 LRU 有界淘汰并先清理陈旧条目）。"""
         now = float(at) if at is not None else self._clock()
         for entry_id in entry_ids:
+            if entry_id in self._entries:
+                self._entries.move_to_end(entry_id)
             self._entries[entry_id] = now
+        if len(self._entries) > self._max_entries:
+            self.prune_stale()
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def release(self, *entry_ids: str) -> None:
         """注销已完成（已 ACK 或确定失败留 PEL 待重试）的条目。"""
@@ -191,10 +215,23 @@ class SessionDebounceBatcher(Generic[ItemT]):
 
         self._pending: dict[str, _PendingBatchState[ItemT]] = {}
         self._active_tasks: set[asyncio.Task[None]] = set()
-        self._lock = asyncio.Lock()
+        self._meta_lock = threading.Lock()
+        self._loop_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         self._draining = False
         self._permanently_drained = False
         self._drain_count = 0
+
+    def _get_lock(self) -> asyncio.Lock:
+        """按运行中事件循环隔离异步锁，避免跨事件循环复用抛 RuntimeError。"""
+        loop = asyncio.get_running_loop()
+        with self._meta_lock:
+            lock = self._loop_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._loop_locks[loop] = lock
+            for stale in [lp for lp in list(self._loop_locks) if lp.is_closed()]:
+                self._loop_locks.pop(stale, None)
+            return lock
 
     async def _resolve_delay(self, session_key: str) -> float:
         if callable(self._delay_resolver):
@@ -233,7 +270,7 @@ class SessionDebounceBatcher(Generic[ItemT]):
         except asyncio.CancelledError:
             return
         current_task = asyncio.current_task()
-        async with self._lock:
+        async with self._get_lock():
             state = self._pending.get(session_key)
             if state is None or state.timer is not current_task:
                 return
@@ -243,7 +280,7 @@ class SessionDebounceBatcher(Generic[ItemT]):
     async def schedule(self, session_key: str, item: ItemT, *, entry_id: str | None = None) -> None:
         """将新消息追加进会话去抖窗口，取消旧计时器并按动态延迟重排。"""
         delay = await self._resolve_delay(session_key)
-        async with self._lock:
+        async with self._get_lock():
             if self._draining:
                 raise RuntimeError("SessionDebounceBatcher 已进入排空状态，拒绝接收新消息。")
             if self._in_flight is not None and entry_id is not None:
@@ -277,7 +314,7 @@ class SessionDebounceBatcher(Generic[ItemT]):
         permanent: bool = False,
     ) -> int:
         """优雅排空：支持并发 drain 计数保护，并将待处理批次纳入 `timeout_seconds` 超时监管。"""
-        async with self._lock:
+        async with self._get_lock():
             self._drain_count += 1
             self._draining = True
             if permanent:
@@ -315,7 +352,7 @@ class SessionDebounceBatcher(Generic[ItemT]):
 
             return len(drain_tasks)
         finally:
-            async with self._lock:
+            async with self._get_lock():
                 self._drain_count = max(0, self._drain_count - 1)
                 if not self._permanently_drained and self._drain_count == 0:
                     self._draining = False

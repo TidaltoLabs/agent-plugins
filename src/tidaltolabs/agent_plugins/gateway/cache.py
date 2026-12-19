@@ -79,6 +79,7 @@ class BoundedTtlCache(Generic[K, V]):
         self._lock = threading.RLock()
         self._last_mem_check_at: float | None = None
         self._last_mem_ratio: float | None = None
+        self._writes_since_prune = 0
         self._entries: OrderedDict[K, tuple[V, float]] = OrderedDict()
 
     def _evict_expired(self, now: float) -> int:
@@ -259,10 +260,16 @@ class BoundedTtlCache(Generic[K, V]):
             return val
 
     def set(self, key: K, value: V, *, ttl_seconds: float | None = None) -> None:
-        """写入或刷新缓存条目，按 TTL 与最大条目数/内存高水位执行驱逐。"""
+        """写入或刷新缓存条目，惰性分摊清理过期项并按最大条目数/内存高水位执行驱逐。"""
         with self._lock:
             now = self._clock()
-            self._evict_expired(now)
+            self._writes_since_prune += 1
+            if (
+                len(self._entries) >= self._max_entries
+                or self._writes_since_prune >= max(32, self._max_entries // 4)
+            ):
+                self._evict_expired(now)
+                self._writes_since_prune = 0
             self._evict_if_memory_pressure(now)
             if ttl_seconds is None:
                 expires_at = now + self._ttl_seconds if self._ttl_seconds > 0 else float("inf")

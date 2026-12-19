@@ -298,7 +298,7 @@ async def test_boundary_guard_and_trace_collector(tmp_path: Path) -> None:
     assert len(summary) == 2
 
     sub_ctx = SimpleNamespace(run_id="r_sub_ctx", subagent_id="sub_from_ctx", metadata={})
-    sub_spec = SimpleNamespace(is_subagent=True)
+    sub_spec = SimpleNamespace(profile=SimpleNamespace(is_subagent=True))
     await collector.on_transition(
         TransitionRecord(from_phase="reconcile", to_phase="call_llm", step=1, reason="sub_step"),
         SimpleNamespace(ctx=sub_ctx, spec=sub_spec),  # type: ignore[arg-type]

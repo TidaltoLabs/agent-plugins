@@ -13,7 +13,42 @@ from pathlib import Path
 from typing import Any, Literal
 from xml.etree import ElementTree as ET
 
-_FORMULA_DANGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_DANGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_FORMULA_LEADING_WHITESPACE = " \t\r\n\x0b\x0c\u00a0\u3000\ufeff\u200b"
+_ZIP_READ_CHUNK_BYTES = 65536
+_ZIP_MIN_RATIO_CHECK_BYTES = 1024
+
+
+class _ZipBombError(Exception):
+    """ZIP 条目数或真实解压字节数超出安全阈值时抛出的内部异常。"""
+
+
+def _is_formula_injection_text(text: str) -> bool:
+    """判断单元格文本是否以公式危险前缀或「前导空白 + 危险前缀」开头。"""
+    if not text:
+        return False
+    return text.startswith(_FORMULA_DANGER_PREFIXES) or text.lstrip(_FORMULA_LEADING_WHITESPACE).startswith(
+        _FORMULA_DANGER_PREFIXES
+    )
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, member_name: str, remaining_bytes: int) -> bytes:
+    """分块流式读取 ZIP 成员并严格封顶真实解压字节，防范伪造 header 的 Zip Bomb。"""
+    if remaining_bytes < 0:
+        raise _ZipBombError(f"解压字节累计超过上限，拒读成员 {member_name}")
+    chunks: list[bytes] = []
+    read_total = 0
+    with zf.open(member_name, "r") as fp:
+        while True:
+            allow = min(_ZIP_READ_CHUNK_BYTES, remaining_bytes - read_total + 1)
+            chunk = fp.read(allow)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > remaining_bytes:
+                raise _ZipBombError(f"成员 {member_name} 真实解压字节超过剩余安全预算")
+            chunks.append(chunk)
+    return b"".join(chunks)
 # 匹配危险 DDE 管道符及高危外联/命令执行函数（放行 SUM/AVERAGE 等常规计算公式）
 _DANGEROUS_FORMULA_RE = re.compile(
     r"\||(?i:\b(?:cmd|powershell|wscript|cscript|mshta|rundll32|msexcel)\s*(?:[(|!'\"]|$))"
@@ -68,6 +103,9 @@ class XlsxArtifactValidator:
         reject_formula_elements: bool = False,
         required_substrings: Sequence[str] = (),
         forbidden_substrings: Sequence[str] = (),
+        max_entries: int = 500,
+        max_uncompressed_bytes: int = 100 * 1024 * 1024,
+        max_compression_ratio: float = 100.0,
     ) -> None:
         self._expected_sheets = tuple(expected_sheets)
         self._min_data_rows = max(0, int(min_data_rows))
@@ -75,6 +113,9 @@ class XlsxArtifactValidator:
         self._reject_formula_elements = bool(reject_formula_elements)
         self._required_substrings = tuple(required_substrings)
         self._forbidden_substrings = tuple(forbidden_substrings)
+        self._max_entries = max(1, int(max_entries))
+        self._max_uncompressed_bytes = max(1, int(max_uncompressed_bytes))
+        self._max_compression_ratio = max(1.0, float(max_compression_ratio))
 
     def validate(self, artifact: bytes | Path | str) -> ArtifactValidationReport:
         issues: list[ArtifactValidationIssue] = []
@@ -92,15 +133,48 @@ class XlsxArtifactValidator:
 
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                names = set(zf.namelist())
+                infos = zf.infolist()
+                if len(infos) > self._max_entries:
+                    raise _ZipBombError(f"ZIP 条目数超出上限: {len(infos)} > {self._max_entries}")
+                declared_bytes = sum(max(0, info.file_size) for info in infos)
+                if declared_bytes > self._max_uncompressed_bytes:
+                    raise _ZipBombError(
+                        f"ZIP 声称解压总大小超出上限: {declared_bytes} > {self._max_uncompressed_bytes}"
+                    )
+                for info in infos:
+                    if info.file_size >= _ZIP_MIN_RATIO_CHECK_BYTES:
+                        declared_ratio = info.file_size / max(info.compress_size, 1)
+                        if declared_ratio > self._max_compression_ratio:
+                            raise _ZipBombError(
+                                f"成员 {info.filename} 声称压缩比超出上限: "
+                                f"{declared_ratio:.1f} > {self._max_compression_ratio:.1f}"
+                            )
+                names = {info.filename for info in infos}
                 if "xl/workbook.xml" not in names:
                     issues.append(ArtifactValidationIssue("error", "XLSX_MISSING_WORKBOOK", "缺少 xl/workbook.xml"))
                     return ArtifactValidationReport(valid=False, artifact_type="xlsx", issues=tuple(issues))
 
-                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                read_bytes_total = 0
+
+                def _read_xml_bounded(member_name: str) -> ET.Element:
+                    nonlocal read_bytes_total
+                    remaining = self._max_uncompressed_bytes - read_bytes_total
+                    info = zf.getinfo(member_name)
+                    data = _read_zip_member_bounded(zf, member_name, remaining)
+                    if len(data) >= _ZIP_MIN_RATIO_CHECK_BYTES:
+                        actual_ratio = len(data) / max(info.compress_size, 1)
+                        if actual_ratio > self._max_compression_ratio:
+                            raise _ZipBombError(
+                                f"成员 {member_name} 实际压缩比超出上限: "
+                                f"{actual_ratio:.1f} > {self._max_compression_ratio:.1f}"
+                            )
+                    read_bytes_total += len(data)
+                    return ET.fromstring(data)
+
+                wb_root = _read_xml_bounded("xl/workbook.xml")
                 rels_map: dict[str, str] = {}
                 if "xl/_rels/workbook.xml.rels" in names:
-                    rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                    rels_root = _read_xml_bounded("xl/_rels/workbook.xml.rels")
                     for rel in rels_root.iter():
                         if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
                             rid = rel.attrib.get("Id", "")
@@ -132,7 +206,7 @@ class XlsxArtifactValidator:
                             sheet_targets.append(mapped)
 
                 if "xl/sharedStrings.xml" in names:
-                    ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    ss_root = _read_xml_bounded("xl/sharedStrings.xml")
                     for si in ss_root.iter():
                         if si.tag.endswith("}si") or si.tag == "si":
                             text_val = "".join(si.itertext())
@@ -145,7 +219,7 @@ class XlsxArtifactValidator:
                 sheet_xml_paths = sheet_targets if sheet_targets else ordered_fallback
                 primary_sheet_path = sheet_xml_paths[0] if sheet_xml_paths else None
                 for spath in sheet_xml_paths:
-                    s_root = ET.fromstring(zf.read(spath))
+                    s_root = _read_xml_bounded(spath)
                     sheet_row_cnt = 0
                     row_ordinal = 0
                     for row_el in s_root.iter():
@@ -193,11 +267,14 @@ class XlsxArtifactValidator:
                             if (
                                 self._check_formula
                                 and cell_text is not None
-                                and cell_text.startswith(_FORMULA_DANGER_PREFIXES)
+                                and _is_formula_injection_text(cell_text)
                             ):
                                 formula_leaks.append(cell_text[:40])
                     if primary_sheet_path is not None and spath == primary_sheet_path:
                         total_data_rows = sheet_row_cnt
+        except _ZipBombError as exc:
+            issues.append(ArtifactValidationIssue("error", "XLSX_ZIP_BOMB", f"拦截疑似 Zip Bomb 产物: {exc}"))
+            return ArtifactValidationReport(valid=False, artifact_type="xlsx", issues=tuple(issues))
         except (zipfile.BadZipFile, ET.ParseError, KeyError, UnicodeDecodeError) as exc:
             issues.append(ArtifactValidationIssue("error", "XLSX_CORRUPT_XML", f"损坏的 XLSX/XML 结构: {exc}"))
             return ArtifactValidationReport(valid=False, artifact_type="xlsx", issues=tuple(issues))

@@ -1,4 +1,4 @@
-"""常驻网关准入控制：幂等用户级自然日配额闸与跨事件循环安全全局并发闸。"""
+"""常驻网关准入控制：双池 LRU 幂等用户级自然日配额闸与跨事件循环安全全局并发闸。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -69,71 +69,109 @@ class AsyncQuotaStore(Protocol):
 
 
 class InMemoryQuotaStore:
-    """零依赖异步内存配额存储，支持单调时钟 TTL、LRU 有界淘汰与并发安全原子扣减。"""
+    """零依赖异步内存配额存储：分离 `_counters`/`_markers` 双 LRU 池并按事件循环隔离锁。"""
 
     def __init__(
         self,
         *,
         max_entries: int = 10_000,
+        max_counters: int | None = None,
+        max_markers: int | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._max_entries = max(1, int(max_entries))
+        base_cap = max(1, int(max_entries))
+        self._max_counters = max(1, int(max_counters)) if max_counters is not None else base_cap
+        self._max_markers = max(1, int(max_markers)) if max_markers is not None else base_cap
         self._clock = clock or time.monotonic
-        self._lock = asyncio.Lock()
-        self._data: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._meta_lock = threading.Lock()
+        self._loop_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+        self._counters: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._markers: OrderedDict[str, tuple[str, float]] = OrderedDict()
 
-    def _get_live(self, key: str) -> str | None:
-        entry = self._data.get(key)
+    def _get_lock(self) -> asyncio.Lock:
+        """按当前运行中事件循环获取专属异步锁，并自动清理已关闭循环的旧锁。"""
+        loop = asyncio.get_running_loop()
+        with self._meta_lock:
+            lock = self._loop_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._loop_locks[loop] = lock
+            for stale in [lp for lp in list(self._loop_locks) if lp.is_closed()]:
+                self._loop_locks.pop(stale, None)
+            return lock
+
+    @staticmethod
+    def _is_marker_key(key: str) -> bool:
+        return ":turn_charged:" in key
+
+    def _pool_for_key(self, key: str) -> tuple[OrderedDict[str, tuple[str, float]], int]:
+        if self._is_marker_key(key):
+            return self._markers, self._max_markers
+        return self._counters, self._max_counters
+
+    def _get_from_pool(self, pool: OrderedDict[str, tuple[str, float]], key: str) -> str | None:
+        entry = pool.get(key)
         if entry is None:
             return None
         value, expires_at = entry
         if self._clock() >= expires_at:
-            self._data.pop(key, None)
+            pool.pop(key, None)
             return None
-        self._data.move_to_end(key)
+        pool.move_to_end(key)
         return value
 
-    def _put_live(self, key: str, value: str, *, ttl_seconds: int) -> None:
-        self._data[key] = (value, self._clock() + max(1, int(ttl_seconds)))
-        self._data.move_to_end(key)
-        while len(self._data) > self._max_entries:
-            self._data.popitem(last=False)
+    def _put_in_pool(
+        self,
+        pool: OrderedDict[str, tuple[str, float]],
+        max_cap: int,
+        key: str,
+        value: str,
+        *,
+        ttl_seconds: int,
+    ) -> None:
+        pool[key] = (value, self._clock() + max(1, int(ttl_seconds)))
+        pool.move_to_end(key)
+        while len(pool) > max_cap:
+            pool.popitem(last=False)
 
     async def set_if_absent(self, key: str, value: str, *, ttl_seconds: int) -> bool:
-        async with self._lock:
-            if self._get_live(key) is not None:
+        pool, max_cap = self._pool_for_key(key)
+        async with self._get_lock():
+            if self._get_from_pool(pool, key) is not None:
                 return False
-            self._put_live(key, value, ttl_seconds=ttl_seconds)
+            self._put_in_pool(pool, max_cap, key, value, ttl_seconds=ttl_seconds)
             return True
 
     async def set_value(self, key: str, value: str, *, ttl_seconds: int) -> None:
-        async with self._lock:
-            self._put_live(key, value, ttl_seconds=ttl_seconds)
+        pool, max_cap = self._pool_for_key(key)
+        async with self._get_lock():
+            self._put_in_pool(pool, max_cap, key, value, ttl_seconds=ttl_seconds)
 
     async def get_value(self, key: str) -> str | None:
-        async with self._lock:
-            return self._get_live(key)
+        pool, _ = self._pool_for_key(key)
+        async with self._get_lock():
+            return self._get_from_pool(pool, key)
 
     async def incr_with_ttl(self, key: str, *, ttl_seconds: int) -> int:
-        async with self._lock:
-            raw = self._get_live(key)
+        async with self._get_lock():
+            raw = self._get_from_pool(self._counters, key)
             next_val = (int(raw) if raw is not None else 0) + 1
-            self._put_live(key, str(next_val), ttl_seconds=ttl_seconds)
+            self._put_in_pool(self._counters, self._max_counters, key, str(next_val), ttl_seconds=ttl_seconds)
             return next_val
 
     async def charge_once(self, counter_key: str, marker_key: str, *, ttl_seconds: int) -> tuple[int, bool]:
-        """在单把异步锁内完成幂等判重 + 递增 + 标记写入，消除并发双计。"""
-        async with self._lock:
-            existing = self._get_live(marker_key)
+        """在当前事件循环异步锁内完成幂等判重 + 计数器递增 + 标记写入（双池互不挤出）。"""
+        async with self._get_lock():
+            existing = self._get_from_pool(self._markers, marker_key)
             if existing is not None:
                 if existing in ("", "0"):
-                    cur = self._get_live(counter_key)
+                    cur = self._get_from_pool(self._counters, counter_key)
                     return (int(cur) if cur is not None else 0), False
                 return int(existing), False
-            raw_cnt = self._get_live(counter_key)
+            raw_cnt = self._get_from_pool(self._counters, counter_key)
             next_val = (int(raw_cnt) if raw_cnt is not None else 0) + 1
-            self._put_live(counter_key, str(next_val), ttl_seconds=ttl_seconds)
-            self._put_live(marker_key, str(next_val), ttl_seconds=ttl_seconds)
+            self._put_in_pool(self._counters, self._max_counters, counter_key, str(next_val), ttl_seconds=ttl_seconds)
+            self._put_in_pool(self._markers, self._max_markers, marker_key, str(next_val), ttl_seconds=ttl_seconds)
             return next_val, True
 
 
@@ -187,7 +225,7 @@ class RedisQuotaStoreAdapter:
 
 
 class DailyTurnQuotaGuard:
-    """按「用户 × 指定时区自然日」执行幂等批次配额拦截；存储故障时 100% Fail-Open 放行。"""
+    """按「用户 × 指定时区自然日」执行幂等批次配额拦截；支持 `fail_open`/`fail_closed` 故障策略。"""
 
     def __init__(
         self,
@@ -198,6 +236,7 @@ class DailyTurnQuotaGuard:
         key_prefix: str = "agent",
         ttl_seconds: int = _DEFAULT_COUNTER_TTL_SECONDS,
         preserve_first_over_on_replay: bool = False,
+        failure_policy: Literal["fail_open", "fail_closed"] = "fail_open",
     ) -> None:
         self._store = store
         self._daily_limit = int(daily_limit)
@@ -205,6 +244,7 @@ class DailyTurnQuotaGuard:
         self._key_prefix = key_prefix.strip(":") or "agent"
         self._ttl_seconds = max(60, int(ttl_seconds))
         self._preserve_first_over_on_replay = bool(preserve_first_over_on_replay)
+        self.failure_policy: Literal["fail_open", "fail_closed"] = failure_policy
 
     def counter_key(self, user_id: str, now: datetime | None = None) -> str:
         """生成自然日计数键（含 Redis Cluster `{user_id}` hash tag）。"""
@@ -223,12 +263,16 @@ class DailyTurnQuotaGuard:
         *,
         charge_id: str | None = None,
         now: datetime | None = None,
+        failure_policy: Literal["fail_open", "fail_closed"] | None = None,
     ) -> QuotaDecision:
-        """对单次受理工单批次扣减配额；`daily_limit <= 0` 不限流；`charge_id` 幂等防重放多扣。"""
+        """对单次受理工单批次扣减配额；`fail_closed` 时存储异常向上抛出供上层真实阻断。"""
         limit = self._daily_limit
         if limit <= 0:
             return QuotaDecision(over=False, count=0, limit=0, first_over=False)
 
+        eff_policy: Literal["fail_open", "fail_closed"] = (
+            failure_policy if failure_policy is not None else self.failure_policy
+        )
         uid = str(user_id)
         c_key = self.counter_key(uid, now)
         try:
@@ -243,6 +287,9 @@ class DailyTurnQuotaGuard:
                 )
             count = await self._store.incr_with_ttl(c_key, ttl_seconds=self._ttl_seconds)
         except Exception:
+            if eff_policy == "fail_closed":
+                logger.warning("[gateway_admission] 每日对话配额存储异常，按 fail_closed 向上抛出", exc_info=True)
+                raise
             logger.warning("[gateway_admission] 每日对话配额存储异常，Fail-Open 放行", exc_info=True)
             return QuotaDecision(over=False, count=0, limit=limit, first_over=False)
 
@@ -269,7 +316,6 @@ class LoopAwareConcurrencyGate:
             if sem is None:
                 sem = asyncio.Semaphore(self._max_concurrent)
                 self._semaphores[loop] = sem
-            # 仅清理已关闭的历史事件循环，绝不误删其他存活事件循环正在使用的信号量
             for stale in [lp for lp in list(self._semaphores) if lp.is_closed()]:
                 self._semaphores.pop(stale, None)
             return sem

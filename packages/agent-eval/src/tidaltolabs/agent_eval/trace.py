@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -9,9 +10,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tidaltolabs.agent_core import TurnState
-from tidaltolabs.agent_protocol import TransitionRecord
+from tidaltolabs.agent_protocol import TERMINAL_TURN_PHASES, TransitionRecord
 
 from tidaltolabs.agent_eval.rules import EvalTraceView
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -36,14 +39,40 @@ class DecisionTraceCollector:
         self._max_runs = max(1, int(max_runs))
         self._max_events = max(1, int(max_events_per_run))
         self._runs: OrderedDict[str, list[TraceEvent]] = OrderedDict()
+        # 已进入终态或显式标记完成的 run 集合，容量超限时优先淘汰它们以避免误杀并发在途 run
+        self._completed_runs: set[str] = set()
+
+    def mark_completed(self, run_id: str) -> None:
+        """显式将指定 `run_id` 标记为已完成，使其在缓冲超限时可被优先淘汰。"""
+        if run_id in self._runs:
+            self._completed_runs.add(run_id)
+
+    def _evict_if_needed(self, protect_run_id: str) -> None:
+        """当缓冲 run 数超过上限时，优先淘汰最旧已完成 run；若全为在途活跃 run 再兜底淘汰最旧非当前 run。"""
+        while len(self._runs) > self._max_runs:
+            evict_id = next(
+                (rid for rid in self._runs if rid != protect_run_id and rid in self._completed_runs),
+                None,
+            )
+            if evict_id is None:
+                evict_id = next((rid for rid in self._runs if rid != protect_run_id), None)
+                if evict_id is not None:
+                    logger.warning(
+                        "[agent-eval] 追踪缓冲已满且全为在途 run（max_runs=%d），被迫淘汰最旧在途 run_id=%s",
+                        self._max_runs,
+                        evict_id,
+                    )
+            if evict_id is None:
+                break
+            self._runs.pop(evict_id, None)
+            self._completed_runs.discard(evict_id)
 
     def _ensure_run_list(self, run_id: str) -> list[TraceEvent]:
         buf = self._runs.get(run_id)
         if buf is None:
             buf = []
             self._runs[run_id] = buf
-            while len(self._runs) > self._max_runs:
-                self._runs.popitem(last=False)
+            self._evict_if_needed(run_id)
         else:
             self._runs.move_to_end(run_id)
         return buf
@@ -71,16 +100,19 @@ class DecisionTraceCollector:
     async def on_transition(self, record: TransitionRecord, state: TurnState) -> None:
         """实现 `agent_core.TransitionListener` 契约：自动采集内核阶段跃迁及子代理标识。"""
         subagent_id = state.ctx.subagent_id or None
+        run_id = state.ctx.run_id
         self.emit(
-            state.ctx.run_id,
+            run_id,
             "phase_transition",
             fromPhase=record.from_phase,
             toPhase=record.to_phase,
             reason=record.reason,
             step=record.step,
-            isSubagent=state.spec.is_subagent,
+            isSubagent=state.spec.profile.is_subagent,
             subagentId=subagent_id,
         )
+        if record.to_phase in TERMINAL_TURN_PHASES:
+            self.mark_completed(run_id)
 
     def get_events(
         self,
@@ -156,8 +188,10 @@ class DecisionTraceCollector:
         """清理指定 `run_id` 或全部运行缓存。"""
         if run_id is None:
             self._runs.clear()
+            self._completed_runs.clear()
         else:
             self._runs.pop(run_id, None)
+            self._completed_runs.discard(run_id)
 
 
 _RESERVED_TRACE_KEYS = frozenset({"event", "fields", "count", "timestampMs"})

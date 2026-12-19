@@ -10,18 +10,24 @@ import pytest
 from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     CoreError,
-    ExitForceContinue,
     ModeSpec,
     TurnInput,
 )
+from tidaltolabs.agent_core.hooks import ExitForceContinue
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskCreatedPayload
 
-from tidaltolabs.agent_plugins import (
+from tidaltolabs.agent_plugins.pdf import (
+    DEFAULT_MARGINS,
     PdfCapability,
     PdfRenderClient,
     PdfRenderRequest,
+    normalize_pdf_filename,
+)
+from tidaltolabs.agent_plugins.report import (
     ReportCapability,
+    ReportExecutionConfig,
+    ReportPipelineConfig,
     SingleReportPerTurnGateHook,
     sanitize_report_markdown,
 )
@@ -73,8 +79,6 @@ async def test_sanitize_report_markdown_echarts_and_mermaid() -> None:
 
 async def test_pdf_client_and_capability_end_to_end() -> None:
     """验证 PdfRenderClient（morphdoc-server v0.5.0 契约）、PdfCapability 与异常处理。"""
-    from tidaltolabs.agent_plugins import DEFAULT_MARGINS, normalize_pdf_filename
-
     assert normalize_pdf_filename("各单位月报_202612.md") == "各单位月报_202612.pdf"
     assert normalize_pdf_filename(None, "周度/巡检:报告") == "周度_巡检_报告.pdf"
 
@@ -263,7 +267,12 @@ async def test_report_capability_four_stages_fast_route_and_gate() -> None:
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app.register_capability(
-        ReportCapability(evidence_collector=collector, pdf_client=pdf_client, enable_fast_route=True)
+        ReportCapability(
+            config=ReportPipelineConfig(
+                execution=ReportExecutionConfig(evidence_collector=collector, pdf_client=pdf_client),
+                enable_fast_route=True,
+            )
+        )
     )
 
     # 1. 快车道路由命中 "生成专项报告" 直接下发 async_task_created

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Literal
 
-from tidaltolabs.agent_core import CoreError, ReconcileResult, TurnState
+from tidaltolabs.agent_core import CoreError, TurnState
+from tidaltolabs.agent_core.state import ReconcileResult
 
 from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard
+
+_TURN_CHARGE_ID_EXTRA_KEY = "_gateway_quota_charge_id"
 
 
 class GatewayQuotaReconciler:
@@ -38,12 +42,21 @@ class GatewayQuotaReconciler:
         )
 
     async def reconcile(self, state: TurnState) -> ReconcileResult | None:
-        """每轮首次（以 run_id 为幂等键）执行配额核验，超限时阻断或缩小上下文预算窗口。"""
-        if state.spec.is_subagent:
+        """每轮首次执行配额核验（无 `run_id` 时生成单轮幂等键存 `ctx.extras`），超限时阻断或缩小窗口。"""
+        if state.spec.profile.is_subagent:
             return None
+        charge_id = state.ctx.run_id
+        if not charge_id:
+            existing_id = state.ctx.extras.get(_TURN_CHARGE_ID_EXTRA_KEY)
+            if isinstance(existing_id, str) and existing_id:
+                charge_id = existing_id
+            else:
+                charge_id = f"turn_{uuid.uuid4().hex}"
+                state.ctx.extras[_TURN_CHARGE_ID_EXTRA_KEY] = charge_id
         decision = await self._guard.charge(
             str(state.ctx.user_id),
-            charge_id=state.ctx.run_id or None,
+            charge_id=charge_id,
+            failure_policy=self.failure_policy,
         )
         state.ctx.extras["quota_decision"] = decision
         if not decision.over:
@@ -56,9 +69,9 @@ class GatewayQuotaReconciler:
             )
         if (
             self._over_limit_context_window is not None
-            and state.context_window_override != self._over_limit_context_window
+            and state.compaction.context_window_override != self._over_limit_context_window
         ):
-            state.context_window_override = self._over_limit_context_window
+            state.compaction.context_window_override = self._over_limit_context_window
             return ReconcileResult(
                 changed=True,
                 reason=f"配额超限（{decision.count}/{decision.limit}），已触发上下文窗口优雅降级",

@@ -11,9 +11,11 @@ from openpyxl import load_workbook
 from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, CoreError, ModeSpec
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter
 
-from tidaltolabs.agent_plugins import (
+from tidaltolabs.agent_plugins.excel import (
     ExcelExportCapability,
+    ExcelExportConfig,
     ExcelExportExecutor,
+    ExcelWriteConfig,
     display_width,
     normalize_excel_cell,
     sanitize_export_filename,
@@ -66,7 +68,9 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
 
     rt_app = AgentRuntimeApp(llm=LlmRouter(LlmKitConfig()))
     rt_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    rt_app.register_capability(ExcelExportCapability(fetcher, max_rows=3))
+    rt_app.register_capability(
+        ExcelExportCapability(fetcher, config=ExcelExportConfig(write=ExcelWriteConfig(max_rows=3)))
+    )
 
     assert rt_app.registry.get("delegate_excel_export") is not None
     executor = rt_app.get_executor("excel_export")
@@ -109,7 +113,7 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
     assert res.summary_payload["columnProfiles"][2]["inferredType"] == "number"
 
     # 验证独立 StreamingCoverageProfiler 空值与混合类型统计
-    from tidaltolabs.agent_plugins import StreamingCoverageProfiler
+    from tidaltolabs.agent_plugins.excel import StreamingCoverageProfiler
 
     profiler = StreamingCoverageProfiler(["部门", "评分"])
     profiler.observe_row(["研发", 95])
@@ -132,7 +136,7 @@ def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
     """验证 RichCoverageProfiler、StreamingDualSheetWorkbookWriter 与时间戳文件名生成。"""
     from datetime import datetime, timedelta, timezone
 
-    from tidaltolabs.agent_plugins import (
+    from tidaltolabs.agent_plugins.excel import (
         RichCoverageProfiler,
         StreamingDualSheetWorkbookWriter,
         build_timestamped_export_filename,

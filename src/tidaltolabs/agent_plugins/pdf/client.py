@@ -254,13 +254,19 @@ class PdfRenderClient:
         fallback_themes: Sequence[Mapping[str, Any]] | None = None,
         timeout_seconds: float = 5.0,
     ) -> list[ReportThemeSummary]:
-        """获取可用排版主题摘要列表（委托 `MorphdocClient.list_theme_summaries`）。"""
-        res = await self._morphdoc.list_theme_summaries(
-            allowed_theme_ids=allowed_theme_ids,
-            fallback_themes=fallback_themes,
-            timeout_seconds=timeout_seconds,
-        )
-        return list(res)
+        """获取可用排版主题摘要列表（委托 `MorphdocClient.list_theme_summaries`，异常统一转为 `CoreError`）。"""
+        try:
+            res = await self._morphdoc.list_theme_summaries(
+                allowed_theme_ids=allowed_theme_ids,
+                fallback_themes=fallback_themes,
+                timeout_seconds=timeout_seconds,
+            )
+            return list(res)
+        except Exception as exc:
+            converted = self._maybe_convert_error(exc)
+            if converted is not None:
+                raise converted from exc
+            raise
 
     async def render_preview_html(
         self,
@@ -472,23 +478,28 @@ class PdfCapability:
                 if hasattr(self._client, "resolve_effective_theme")
                 else (req_theme or "formal-report")
             )
+            raw_md = str(args.get("markdown") or "")
             exec_payload = {
                 **dict(args),
                 "taskUid": task_uid,
                 "taskKind": "pdf_export",
                 "title": doc_title,
-                "markdown": str(args.get("markdown") or ""),
+                "markdown": raw_md,
                 "theme": resolved_theme,
             }
             if ctx.dispatch_payload_store is not None:
                 await ctx.dispatch_payload_store.stash(task_uid, exec_payload)
-                summary_payload = {
-                    k: v
-                    for k, v in exec_payload.items()
-                    if k not in {"markdown"}
-                }
-            else:
-                summary_payload = dict(args)
+            # P0-14：无论有无 stash store，公开摘要与 ToolResult.data 均递归脱敏并剥离原始 markdown 改记 markdownLength
+            from tidaltolabs.agent_plugins.hitl_confirm import DEFAULT_PROTECTED_ARG_KEYS, strip_protected_dict_keys
+
+            sanitized_exec = strip_protected_dict_keys(
+                exec_payload,
+                frozenset(DEFAULT_PROTECTED_ARG_KEYS) | {"markdown"},
+            )
+            summary_payload = {
+                **sanitized_exec,
+                "markdownLength": len(raw_md),
+            }
             return ToolResult(
                 ok=True,
                 text="已登记 PDF 排版导出任务。",
@@ -496,7 +507,7 @@ class PdfCapability:
                     "taskUid": task_uid,
                     "taskKind": "pdf_export",
                     "title": doc_title,
-                    "markdown": str(args.get("markdown") or ""),
+                    "markdownLength": len(raw_md),
                     "theme": resolved_theme,
                 },
                 extra_events=[

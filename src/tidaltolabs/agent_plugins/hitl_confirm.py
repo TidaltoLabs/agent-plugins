@@ -6,31 +6,37 @@ import inspect
 import json
 import logging
 import re
-import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from tidaltolabs.agent_core import (
-    AgentContext,
+from tidaltolabs.agent_core import AgentContext, ModeSpec, ToolCallRequest, ToolSpec, TurnInput
+from tidaltolabs.agent_core.hooks import (
     BeforeToolVerdict,
-    ModeSpec,
     RouteContinue,
     RouteDirectAnswer,
     RouteDispatchAsync,
     RouteHitlPause,
     RouteVerdict,
-    ToolCallRequest,
     ToolPauseHitl,
     ToolProceed,
     ToolShortCircuitErr,
-    ToolSpec,
-    TurnInput,
 )
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
 from tidaltolabs.agent_plugins._version import __version__
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
+
+try:
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft as _HitlDraft
+except ImportError as exc:  # pragma: no cover - 仅当未安装 agent-runtime 时触发指引
+    raise ImportError(
+        f"tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>={__version__},<2.0；"
+        "请安装 tidaltolabs-agent-runtime 或带 runtime 的 extra（如 [report]/[excel]/[scheduler]）。"
+    ) from exc
 
 logger = logging.getLogger(__name__)
 
@@ -42,23 +48,6 @@ _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 DEFAULT_PROTECTED_ARG_KEYS: frozenset[str] = frozenset(
     {"sql", "export_ticket", "ticket_id", "space_code", "datasource_id"}
 )
-
-
-# 兼容性冻结策略：HITL 草案存储原语（HitlDraft / HitlDraftStore / InMemoryHitlDraftStore / RedisHitlDraftStore）
-# 已下沉至 `tidaltolabs.agent_runtime.hitl_store`，此处的重导出将在 `1.x` 主版本周期内保持零报错静默兼容，
-# 推荐新代码直接从 `tidaltolabs.agent_runtime.hitl_store` 导入，本转发最早于 `2.0.0` 移除。
-try:
-    from tidaltolabs.agent_runtime.hitl_store import (
-        HitlDraft,
-        HitlDraftStore,
-        InMemoryHitlDraftStore,
-        RedisHitlDraftStore,
-    )
-except ImportError as exc:  # pragma: no cover - 仅当未安装 agent-runtime 时触发指引
-    raise ImportError(
-        f"tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>={__version__},<2.0；"
-        "请安装 tidaltolabs-agent-runtime 或带 runtime 的 extra（如 [report]/[excel]/[scheduler]）。"
-    ) from exc
 
 
 @dataclass(frozen=True)
@@ -84,27 +73,27 @@ class DraftInspectionResult:
     metadata_patch: dict[str, Any] = field(default_factory=dict)
 
 
-DraftRequestBuilderFn = Callable[[HitlDraft, AgentContext], HitlRequestPayload | Awaitable[HitlRequestPayload]]
+DraftRequestBuilderFn = Callable[[_HitlDraft, AgentContext], HitlRequestPayload | Awaitable[HitlRequestPayload]]
 DraftDispatchPayloadFn = Callable[
-    [HitlDraft, dict[str, Any], AgentContext],
+    [_HitlDraft, dict[str, Any], AgentContext],
     dict[str, Any] | Awaitable[dict[str, Any]],
 ]
-DraftImmediateReplyFn = Callable[[HitlDraft, dict[str, Any]], str]
+DraftImmediateReplyFn = Callable[[_HitlDraft, dict[str, Any]], str]
 AmbiguityDetectorFn = Callable[[ToolCallRequest, AgentContext], bool | Awaitable[bool]]
 DraftInspectorFn = Callable[
-    [HitlDraft, ToolCallRequest, AgentContext],
+    [_HitlDraft, ToolCallRequest, AgentContext],
     DraftInspectionResult | Awaitable[DraftInspectionResult],
 ]
 DraftEnricherFn = Callable[
-    [HitlDraft, ToolCallRequest, AgentContext],
-    HitlDraft | Mapping[str, Any] | None | Awaitable[HitlDraft | Mapping[str, Any] | None],
+    [_HitlDraft, ToolCallRequest, AgentContext],
+    _HitlDraft | Mapping[str, Any] | None | Awaitable[_HitlDraft | Mapping[str, Any] | None],
 ]
 ReviseHandlerFn = Callable[
-    [HitlDraft, dict[str, Any], str, AgentContext],
+    [_HitlDraft, dict[str, Any], str, AgentContext],
     RouteVerdict | None | Awaitable[RouteVerdict | None],
 ]
 BeforeConfirmGuardFn = Callable[
-    [HitlDraft, dict[str, Any], AgentContext],
+    [_HitlDraft, dict[str, Any], AgentContext],
     RouteVerdict | None | Awaitable[RouteVerdict | None],
 ]
 
@@ -120,29 +109,63 @@ def _camel_to_snake(key: str) -> str:
     return re.sub(r"([A-Z])", lambda m: f"_{m.group(1).lower()}", key).lstrip("_")
 
 
+_MAX_SANITIZE_DEPTH = 64
+
+
 def _expand_protected_keys(protected_keys: Collection[str]) -> frozenset[str]:
+    """双向展开 snake_case / camelCase 保护键集合并统一 `casefold()` 归一化比较。"""
     expanded: set[str] = set()
     for raw in protected_keys:
         k = str(raw).strip()
         if not k:
             continue
-        expanded.add(k)
-        expanded.add(_snake_to_camel(k))
-        expanded.add(_camel_to_snake(k))
+        expanded.add(k.casefold())
+        expanded.add(_snake_to_camel(k).casefold())
+        expanded.add(_camel_to_snake(k).casefold())
     return frozenset(expanded)
 
 
-def _strip_keys_recursive(obj: Any, blocked: frozenset[str]) -> Any:
+def _strip_keys_recursive(
+    obj: Any,
+    blocked: frozenset[str],
+    *,
+    max_depth: int = _MAX_SANITIZE_DEPTH,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> Any:
+    """递归剥离任意嵌套映射/序列中的受保护键（含大小写无关匹配、环检测与深度保护）。"""
+    if _depth > max_depth:
+        logger.warning("[agent_plugins.hitl] 递归脱敏超过最大深度 %d，已安全截断", max_depth)
+        return "[REDACTED_DEPTH]"
     if isinstance(obj, Mapping):
-        return {
-            str(k): _strip_keys_recursive(v, blocked)
-            for k, v in obj.items()
-            if str(k) not in blocked
-        }
-    if isinstance(obj, list):
-        return [_strip_keys_recursive(it, blocked) for it in obj]
-    if isinstance(obj, tuple):
-        return [_strip_keys_recursive(it, blocked) for it in obj]
+        oid = id(obj)
+        seen = _seen if _seen is not None else set()
+        if oid in seen:
+            logger.warning("[agent_plugins.hitl] 递归脱敏检测到映射循环引用，已安全截断")
+            return "[REDACTED_CYCLE]"
+        seen.add(oid)
+        try:
+            return {
+                str(k): _strip_keys_recursive(v, blocked, max_depth=max_depth, _depth=_depth + 1, _seen=seen)
+                for k, v in obj.items()
+                if str(k).casefold() not in blocked
+            }
+        finally:
+            seen.discard(oid)
+    if isinstance(obj, (list, tuple)):
+        oid = id(obj)
+        seen = _seen if _seen is not None else set()
+        if oid in seen:
+            logger.warning("[agent_plugins.hitl] 递归脱敏检测到序列循环引用，已安全截断")
+            return "[REDACTED_CYCLE]"
+        seen.add(oid)
+        try:
+            return [
+                _strip_keys_recursive(it, blocked, max_depth=max_depth, _depth=_depth + 1, _seen=seen)
+                for it in obj
+            ]
+        finally:
+            seen.discard(oid)
     return obj
 
 
@@ -150,13 +173,13 @@ def sanitize_hitl_request_payload(
     payload: HitlRequestPayload,
     protected_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS,
 ) -> HitlRequestPayload:
-    """纯函数：自动双向展开 snake/camel 保护键，递归剥离 `initial_values`、`metadata` 与 `fields` 中的敏感键。"""
+    """纯函数：自动双向展开 snake/camel 保护键并按大小写无关递归剥离 `initial_values`/`metadata`/`fields`。"""
     blocked = _expand_protected_keys(protected_keys)
     if not blocked:
         return payload
     cleaned_initial = _strip_keys_recursive(dict(payload.initial_values or {}), blocked)
     cleaned_meta = _strip_keys_recursive(dict(payload.metadata or {}), blocked)
-    cleaned_fields = [f for f in payload.fields if f.name not in blocked]
+    cleaned_fields = [f for f in payload.fields if f.name.casefold() not in blocked]
     return payload.model_copy(
         update={
             "initial_values": cleaned_initial,
@@ -174,7 +197,7 @@ def strip_protected_dict_keys(
     blocked = _expand_protected_keys(protected_keys)
     if not blocked:
         return dict(data)
-    res: Any = _strip_keys_recursive(dict(data), blocked)
+    res: Any = _strip_keys_recursive(data, blocked)
     return dict(res) if isinstance(res, Mapping) else {}
 
 
@@ -186,6 +209,22 @@ def _extract_user_values(payload: Mapping[str, Any] | None) -> dict[str, Any]:
     if isinstance(nested, Mapping):
         return dict(nested)
     return {k: v for k, v in payload.items() if k not in {"selectedOptionIds", "selected_option_ids"}}
+
+
+def _resolve_action(res: Any) -> tuple[Literal["confirm", "revise", "cancel"], bool, str]:
+    """统一解析 HITL 回执动作、是否修订与自定义意见文本。"""
+    # 显式 action/selected_option_id 优先于 HitlResolution 默认的 approved=False
+    if res.action == "cancel" or res.selected_option_id == "cancel":
+        eff_action: Literal["confirm", "revise", "cancel"] = "cancel"
+    elif res.action == "revise" or res.selected_option_id == "revise":
+        eff_action = "revise"
+    elif res.approved is False:
+        eff_action = "cancel"
+    else:
+        eff_action = res.action or "confirm"
+    custom_text = (res.custom_input or "").strip()
+    is_revise = eff_action == "revise" or (eff_action == "confirm" and bool(custom_text))
+    return eff_action, is_revise, custom_text
 
 
 class MultiRoundHitlConfirmHook:
@@ -239,7 +278,7 @@ class MultiRoundHitlConfirmHook:
         self._draft_enricher = draft_enricher
         self._on_revise = on_revise
         self._on_before_confirm = on_before_confirm
-        self._max_revisions = max(1, int(max_revisions))
+        self._max_revisions = max(0, int(max_revisions))
         self._ttl_seconds = max(60, int(ttl_seconds))
         self._modes = frozenset(str(m) for m in modes) if modes is not None else None
         self._default_custom_label = default_custom_input_label
@@ -270,6 +309,38 @@ class MultiRoundHitlConfirmHook:
         if callable(self._expose_tool_name_in_metadata):
             return bool(self._expose_tool_name_in_metadata(ctx))
         return bool(self._expose_tool_name_in_metadata)
+
+    def _enforce_pause_request(
+        self,
+        request: HitlRequestPayload,
+        ctx: AgentContext,
+        *,
+        allow_custom_input: bool = True,
+    ) -> HitlRequestPayload:
+        """统一对暂停确认卡执行递归脱敏、toolName 显隐控制与 C17 自定义输入兜底。"""
+        cleaned = sanitize_hitl_request_payload(request, self._protected_keys)
+        pause_meta = dict(cleaned.metadata or {})
+        if not self._should_expose_tool_name(ctx):
+            pause_meta.pop("toolName", None)
+        return cleaned.model_copy(
+            update={
+                "allow_custom_input": allow_custom_input,
+                "metadata": pause_meta,
+                "custom_input_label": cleaned.custom_input_label or self._default_custom_label,
+                "custom_input_placeholder": (
+                    cleaned.custom_input_placeholder or self._default_custom_placeholder
+                ),
+            }
+        )
+
+    def _sanitize_nested_values(
+        self,
+        values: Mapping[str, Any],
+        blocked_keys: frozenset[str],
+    ) -> dict[str, Any]:
+        """递归剥离用户输入表单中的受保护键及系统保留键（含深层嵌套 dict/list）。"""
+        cleaned = _strip_keys_recursive(dict(values), blocked_keys)
+        return dict(cleaned) if isinstance(cleaned, Mapping) else {}
 
     async def verify_resolution(
         self,
@@ -305,21 +376,11 @@ class MultiRoundHitlConfirmHook:
                 reason_code="OWNERSHIP_MISMATCH",
                 draft=peek,
             )
-        eff_action: Literal["confirm", "revise", "cancel"] = (
-            "cancel"
-            if (res.action == "cancel" or res.approved is False or res.selected_option_id == "cancel")
-            else ("revise" if res.action == "revise" else "confirm")
-        )
-        custom_text = (res.custom_input or "").strip()
-        is_revise = (
-            eff_action == "revise"
-            or res.selected_option_id == "revise"
-            or (eff_action == "confirm" and bool(custom_text))
-        )
+        eff_action, is_revise, _ = _resolve_action(res)
         final_action: Literal["confirm", "revise", "cancel"] = (
             "cancel" if eff_action == "cancel" else ("revise" if is_revise else "confirm")
         )
-        if is_revise and peek.round_num >= peek.max_revisions:
+        if eff_action != "cancel" and is_revise and peek.round_num >= peek.max_revisions:
             return HitlResolutionVerification(
                 matched=True,
                 valid=False,
@@ -347,7 +408,6 @@ class MultiRoundHitlConfirmHook:
         except ValueError:
             return RouteContinue()
         if peek is None:
-            # 仅精确匹配本插件 draft_id 规范时才回报过期提示，避免前缀碰撞误拦截其他插件草案
             if self._is_own_draft_id(res.request_id):
                 return RouteDirectAnswer(
                     content="该确认草案已过期或已被处理，请重新发起请求以生成最新确认方案。"
@@ -355,6 +415,24 @@ class MultiRoundHitlConfirmHook:
             return RouteContinue()
         if peek.task_kind != self._task_kind:
             return RouteContinue()
+
+        eff_action, is_revise, custom_text = _resolve_action(res)
+
+        # P0-14 修复：将 max_revisions 上限检查前移至 consume() 之前，
+        # 属主匹配且已达上限时直接拒绝修订：不消费、不回写、不续命 TTL，彻底消除并发 confirm+revise 丢草案竞态。
+        if eff_action != "cancel" and is_revise:
+            owner_matches = (
+                str(peek.user_id) == str(ctx.user_id)
+                and peek.conversation_uid == str(ctx.conversation_uid or "")
+                and peek.mode == str(mode.name)
+            )
+            if owner_matches and peek.round_num >= peek.max_revisions:
+                return RouteDirectAnswer(
+                    content=(
+                        f"已达到最大修订轮次上限（{peek.max_revisions} 轮），无法继续修订。"
+                        "请基于当前确认卡直接点击「确认」执行（勿再填写修改意见），或点击「取消」重新发起。"
+                    )
+                )
 
         draft = await self._draft_store.consume(
             res.request_id,
@@ -367,13 +445,6 @@ class MultiRoundHitlConfirmHook:
                 content="无权操作该确认草案，或草案已在其他请求中被消费，请重新发起。"
             )
 
-        # 解析最终动作：显式 cancel、approved is False 或选中 cancel 选项均视作取消；缺省 action 按 confirm 处理
-        eff_action = (
-            "cancel"
-            if (res.action == "cancel" or res.approved is False or res.selected_option_id == "cancel")
-            else (res.action or "confirm")
-        )
-        custom_text = (res.custom_input or "").strip()
         user_values = _extract_user_values(res.payload)
 
         if eff_action == "cancel":
@@ -381,51 +452,19 @@ class MultiRoundHitlConfirmHook:
             suffix = f"（备注：{custom_text}）" if custom_text else ""
             return RouteDirectAnswer(content=f"已取消「{label}」操作，未提交任何后台任务{suffix}。")
 
-        # 显式选择 revise，或在 confirm 动作下同时填写了非空自定义修订意见，均进入多轮修订，绝不静默丢弃用户意见
-        is_revise = (
-            eff_action == "revise"
-            or res.selected_option_id == "revise"
-            or (eff_action == "confirm" and bool(custom_text))
-        )
+        blocked_keys = _expand_protected_keys(self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS)
+        sanitized_values = self._sanitize_nested_values(user_values, blocked_keys)
+
         if is_revise:
-            if draft.round_num >= draft.max_revisions:
-                # 已达最大修订上限：安全回存原草案（保留完整 protected_payload），禁止绕过最终确认擅自发车
-                remaining_ttl = max(60, int(draft.expires_at - time.time())) if draft.expires_at else self._ttl_seconds
-                await self._draft_store.save(draft, ttl_seconds=remaining_ttl)
-                return RouteDirectAnswer(
-                    content=(
-                        f"已达到最大修订轮次上限（{draft.max_revisions} 轮），无法继续修订。"
-                        "请基于当前确认卡直接点击「确认」执行（勿再填写修改意见），或点击「取消」重新发起。"
-                    )
-                )
             next_round = draft.round_num + 1
-            blocked_keys = self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS
-            sanitized_revise_values = {k: v for k, v in user_values.items() if k not in blocked_keys}
             if self._on_revise is not None:
-                revise_verdict = self._on_revise(draft, sanitized_revise_values, custom_text, ctx)
+                revise_verdict = self._on_revise(draft, sanitized_values, custom_text, ctx)
                 if inspect.isawaitable(revise_verdict):
                     revise_verdict = await revise_verdict
                 if revise_verdict is not None:
-                    # on_revise 直接接管裁决（如 0-LLM 原地重发卡片或直接回复），清除前序跨轮指针防串态
                     ctx.extras.pop(self._prev_draft_extra_key(), None)
                     if isinstance(revise_verdict, RouteHitlPause):
-                        cleaned_pause = sanitize_hitl_request_payload(revise_verdict.request, self._protected_keys)
-                        pause_meta = dict(cleaned_pause.metadata or {})
-                        if not self._should_expose_tool_name(ctx):
-                            pause_meta.pop("toolName", None)
-                        enforced_pause_req = cleaned_pause.model_copy(
-                            update={
-                                "allow_custom_input": True,
-                                "metadata": pause_meta,
-                                "custom_input_label": (
-                                    cleaned_pause.custom_input_label or self._default_custom_label
-                                ),
-                                "custom_input_placeholder": (
-                                    cleaned_pause.custom_input_placeholder or self._default_custom_placeholder
-                                ),
-                            }
-                        )
-                        return RouteHitlPause(request=enforced_pause_req)
+                        return RouteHitlPause(request=self._enforce_pause_request(revise_verdict.request, ctx))
                     return revise_verdict
             ctx.extras[self._prev_draft_extra_key()] = draft
             directive_parts = [
@@ -433,8 +472,8 @@ class MultiRoundHitlConfirmHook:
                 f"第 {draft.round_num} 轮确认后的修订请求。",
                 f"原草案公开参数：{json.dumps(draft.public_args, ensure_ascii=False)}",
             ]
-            if sanitized_revise_values:
-                directive_parts.append(f"用户表单修改项：{json.dumps(sanitized_revise_values, ensure_ascii=False)}")
+            if sanitized_values:
+                directive_parts.append(f"用户表单修改项：{json.dumps(sanitized_values, ensure_ascii=False)}")
             if custom_text:
                 directive_parts.append(f"用户自定义修改意见：{custom_text}")
             directive_parts.append(
@@ -443,26 +482,23 @@ class MultiRoundHitlConfirmHook:
             return RouteContinue(user_directives=["\n".join(directive_parts)])
 
         # 确认签批直通发车（0 次多余 LLM 推理）：剔除受保护字段与系统保留键，绝不被前端回写篡改
-        blocked_keys = self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS
-        sanitized_user_values = {k: v for k, v in user_values.items() if k not in blocked_keys}
         if self._dispatch_payload_builder is not None:
-            built = self._dispatch_payload_builder(draft, sanitized_user_values, ctx)
+            built = self._dispatch_payload_builder(draft, sanitized_values, ctx)
             if inspect.isawaitable(built):
                 built = await built
             dispatch_payload = dict(built)
-            # 二次兜底锁定受保护字段不被回写破坏
             for pk, pv in draft.protected_payload.items():
                 dispatch_payload[pk] = pv
         else:
             dispatch_payload = {
                 **draft.public_args,
-                **sanitized_user_values,
+                **sanitized_values,
                 **draft.protected_payload,
             }
         dispatch_payload.setdefault("taskUid", f"{self._task_kind[:3]}_{uuid.uuid4().hex[:10]}")
         dispatch_payload.setdefault("title", draft.title or f"{self._task_kind}任务")
 
-        # 确认派发前守卫扩展点（草案已 CAS 消费；如返回非空 RouteVerdict 则强制兜底 C17/C18 后直接接管裁决）
+        # 确认派发前守卫扩展点
         if self._on_before_confirm is not None:
             guard_verdict = self._on_before_confirm(draft, dispatch_payload, ctx)
             if inspect.isawaitable(guard_verdict):
@@ -482,19 +518,7 @@ class MultiRoundHitlConfirmHook:
                         summary_payload=safe_summary,
                     )
                 if isinstance(guard_verdict, RouteHitlPause):
-                    enforced_pause_req = guard_verdict.request.model_copy(
-                        update={
-                            "allow_custom_input": True,
-                            "custom_input_label": (
-                                guard_verdict.request.custom_input_label or self._default_custom_label
-                            ),
-                            "custom_input_placeholder": (
-                                guard_verdict.request.custom_input_placeholder
-                                or self._default_custom_placeholder
-                            ),
-                        }
-                    )
-                    return RouteHitlPause(request=enforced_pause_req)
+                    return RouteHitlPause(request=self._enforce_pause_request(guard_verdict.request, ctx))
                 return guard_verdict
 
         if self._on_confirmed_dispatch is not None:
@@ -505,7 +529,6 @@ class MultiRoundHitlConfirmHook:
             if self._immediate_reply_builder is not None
             else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
         )
-        # 遵循 C18：公开摘要必须递归剥离全部受保护内部字段，严禁经 SSE/账本回传浏览器
         public_summary = strip_protected_dict_keys(dispatch_payload, self._protected_keys)
         return RouteDispatchAsync(
             task_kind=draft.task_kind,
@@ -530,7 +553,6 @@ class MultiRoundHitlConfirmHook:
         ):
             return ToolProceed()
 
-        # 子代理上下文（depth > 0）严禁落库 HITL 草案，防止保留工具前缀时误调产生孤儿草案
         if ctx.depth > 0:
             return ToolShortCircuitErr(
                 error_code="HITL_FORBIDDEN_IN_SUBAGENT",
@@ -546,25 +568,25 @@ class MultiRoundHitlConfirmHook:
             if not ambiguous:
                 return ToolProceed()
 
-        # 仅只读获取前序修订草案，待预检/落库/构卡全部成功后再移除，防止异常导致修订态丢失
         prev_draft = ctx.extras.get(self._prev_draft_extra_key())
-        round_num = (prev_draft.round_num + 1) if isinstance(prev_draft, HitlDraft) else 1
+        round_num = (prev_draft.round_num + 1) if isinstance(prev_draft, _HitlDraft) else 1
 
         raw_args = dict(call.arguments or {})
         public_args: dict[str, Any] = {}
         protected_payload: dict[str, Any] = (
-            dict(prev_draft.protected_payload) if isinstance(prev_draft, HitlDraft) else {}
+            dict(prev_draft.protected_payload) if isinstance(prev_draft, _HitlDraft) else {}
         )
         for k, v in raw_args.items():
-            if k in self._protected_keys:
+            if str(k).casefold() in self._protected_keys:
                 protected_payload[k] = v
             else:
-                public_args[k] = v
+                # 递归剥离嵌套受保护键（含 snake/camel 双向展开）
+                public_args[k] = _strip_keys_recursive(v, self._protected_keys)
 
         draft_id = f"hitl_{self._task_kind}_{uuid.uuid4().hex[:12]}"
         title = str(public_args.get("title") or public_args.get("topic") or call.name)
         draft_meta: dict[str, Any] = {"callId": call.call_id}
-        draft = HitlDraft(
+        draft = _HitlDraft(
             draft_id=draft_id,
             task_kind=self._task_kind,
             tool_name=call.name,
@@ -579,7 +601,6 @@ class MultiRoundHitlConfirmHook:
             metadata=draft_meta,
         )
 
-        # LT 草案前置预检：不通过时直接返回 ToolShortCircuitErr 驱动模型自纠偏，不落库不弹卡且保留 prev_draft
         if self._draft_inspector is not None:
             insp = self._draft_inspector(draft, call, ctx)
             if inspect.isawaitable(insp):
@@ -595,7 +616,7 @@ class MultiRoundHitlConfirmHook:
                 draft_meta["inspectionWarnings"] = [str(w) for w in insp.warnings if str(w).strip()]
             if insp.metadata_patch:
                 draft_meta.update(dict(insp.metadata_patch))
-            draft = HitlDraft(
+            draft = _HitlDraft(
                 draft_id=draft.draft_id,
                 task_kind=draft.task_kind,
                 tool_name=draft.tool_name,
@@ -614,20 +635,24 @@ class MultiRoundHitlConfirmHook:
             enriched = self._draft_enricher(draft, call, ctx)
             if inspect.isawaitable(enriched):
                 enriched = await enriched
-            if isinstance(enriched, HitlDraft):
+            if isinstance(enriched, _HitlDraft):
                 draft = enriched
             elif isinstance(enriched, Mapping):
                 upd_pub = dict(draft.public_args)
                 if isinstance(enriched.get("public_args"), Mapping):
-                    upd_pub.update(dict(enriched["public_args"]))
+                    cleaned_patch = _strip_keys_recursive(dict(enriched["public_args"]), self._protected_keys)
+                    if isinstance(cleaned_patch, Mapping):
+                        upd_pub.update(dict(cleaned_patch))
                 upd_prot = dict(draft.protected_payload)
                 if isinstance(enriched.get("protected_payload"), Mapping):
                     upd_prot.update(dict(enriched["protected_payload"]))
                 upd_meta = dict(draft.metadata)
                 if isinstance(enriched.get("metadata"), Mapping):
-                    upd_meta.update(dict(enriched["metadata"]))
+                    cleaned_meta = _strip_keys_recursive(dict(enriched["metadata"]), self._protected_keys)
+                    if isinstance(cleaned_meta, Mapping):
+                        upd_meta.update(dict(cleaned_meta))
                 upd_title = str(enriched.get("title") or draft.title)
-                draft = HitlDraft(
+                draft = _HitlDraft(
                     draft_id=draft.draft_id,
                     task_kind=draft.task_kind,
                     tool_name=draft.tool_name,
@@ -654,7 +679,6 @@ class MultiRoundHitlConfirmHook:
             await self._draft_store.delete(saved.draft_id)
             raise
 
-        # 强制守卫 C17：必须开启自定义输入出口并绑定服务端 draft_id
         merged_meta = dict(req_res.metadata or {})
         merged_meta.setdefault("taskKind", saved.task_kind)
         if self._should_expose_tool_name(ctx):
@@ -674,18 +698,16 @@ class MultiRoundHitlConfirmHook:
         if revisions_exhausted:
             eff_options = [opt for opt in eff_options if opt.id != "revise"]
 
-        enforced_req = sanitize_hitl_request_payload(
+        enforced_req = self._enforce_pause_request(
             req_res.model_copy(
                 update={
                     "request_id": saved.draft_id,
                     "options": eff_options,
-                    "allow_custom_input": True,
-                    "custom_input_label": req_res.custom_input_label or self._default_custom_label,
-                    "custom_input_placeholder": req_res.custom_input_placeholder or self._default_custom_placeholder,
                     "metadata": merged_meta,
                 }
             ),
-            self._protected_keys,
+            ctx,
+            allow_custom_input=not revisions_exhausted,
         )
         ctx.extras.pop(self._prev_draft_extra_key(), None)
         return ToolPauseHitl(request=enforced_req)
@@ -701,12 +723,9 @@ __all__ = [
     "DraftInspectionResult",
     "DraftInspectorFn",
     "DraftRequestBuilderFn",
-    "HitlDraft",
-    "HitlDraftStore",
     "HitlResolutionVerification",
-    "InMemoryHitlDraftStore",
     "MultiRoundHitlConfirmHook",
-    "RedisHitlDraftStore",
     "ReviseHandlerFn",
     "sanitize_hitl_request_payload",
+    "strip_protected_dict_keys",
 ]

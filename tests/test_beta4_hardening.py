@@ -20,6 +20,14 @@ from tidaltolabs.agent_core import (
     ModeSpec,
     TurnInput,
 )
+from tidaltolabs.agent_eval import (
+    DecisionTelemetryProbe,
+    DecisionTraceCollector,
+    EvalCaseResult,
+    EvalSuiteReport,
+    KernelBoundaryGuard,
+    suite_report_to_baseline,
+)
 from tidaltolabs.agent_eval.compare import diff_eval_baselines
 from tidaltolabs.agent_llm import (
     LlmError,
@@ -30,27 +38,34 @@ from tidaltolabs.agent_llm import (
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import HitlRequestEventPayload
+from tidaltolabs.agent_runtime.hitl_store import InMemoryHitlDraftStore
 
-from tidaltolabs.agent_plugins import (
-    AhoCorasickMatcher,
-    DecisionTelemetryProbe,
-    DecisionTraceCollector,
-    DeepReportExecutor,
-    EvalCaseResult,
-    EvalSuiteReport,
+from tidaltolabs.agent_plugins.excel import (
     ExcelExportCapability,
+    ExcelExportConfig,
     ExcelExportExecutor,
-    InMemoryHitlDraftStore,
-    KernelBoundaryGuard,
-    LoopAwareConcurrencyGate,
-    ReportCapability,
-    SemanticSafetyRechecker,
+    ExcelHitlConfig,
+    ExcelWriteConfig,
     StreamingDualSheetWorkbookWriter,
-    TurnClaimHeartbeat,
-    TwoStageSafetyGuardHook,
     normalize_excel_cell,
+)
+from tidaltolabs.agent_plugins.gateway import (
+    LoopAwareConcurrencyGate,
+    TurnClaimHeartbeat,
+)
+from tidaltolabs.agent_plugins.report import (
+    DeepReportExecutor,
+    ReportCapability,
+    ReportExecutionConfig,
+    ReportHitlConfig,
+    ReportPipelineConfig,
+    ReportPostProcessConfig,
     sanitize_report_markdown,
-    suite_report_to_baseline,
+)
+from tidaltolabs.agent_plugins.safety import (
+    AhoCorasickMatcher,
+    SemanticSafetyRechecker,
+    TwoStageSafetyGuardHook,
 )
 
 
@@ -124,9 +139,13 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
     app.register_mode(ModeSpec(name="data", system_prompt="sys"))
     ExcelExportCapability(
         _fetcher,
-        require_confirmation=True,
-        draft_store=draft_store,
-        max_revisions=3,
+        config=ExcelExportConfig(
+            hitl=ExcelHitlConfig(
+                require_confirmation=True,
+                draft_store=draft_store,
+                max_revisions=3,
+            )
+        ),
     ).install(app)
 
     # 第 1 轮：模型调导出工具 -> 触发 HITL 确认卡（必须含 allow_custom_input=True 且不泄露 sql）
@@ -305,11 +324,15 @@ async def test_report_locked_outline_stage_split_commonmark_fence_and_capability
         return None
 
     executor = DeepReportExecutor(
-        plan_fallback_on_error=True,
-        draft_fallback_on_error=False,
-        fallback_outline_builder=lambda topic, _p, _c: f"1. 自定义兜底章节({topic})",
-        post_process_markdown=lambda md, _p, _c: f"{md}\n\n> 已后处理归一化",
-        invalid_fence_policy="drop",
+        execution=ReportExecutionConfig(
+            plan_fallback_on_error=True,
+            draft_fallback_on_error=False,
+            fallback_outline_builder=lambda topic, _p, _c: f"1. 自定义兜底章节({topic})",
+        ),
+        post_process=ReportPostProcessConfig(
+            post_process_markdown=lambda md, _p, _c: f"{md}\n\n> 已后处理归一化",
+            invalid_fence_policy="drop",
+        ),
     )
     # 2a. locked_outline 跳过 Stage A
     art_locked = await executor.run(
@@ -346,7 +369,12 @@ async def test_report_locked_outline_stage_split_commonmark_fence_and_capability
         )
 
     # 3. ReportCapability 透传 executor 与 require_confirmation
-    cap = ReportCapability(executor=executor, require_confirmation=True, draft_store=InMemoryHitlDraftStore())
+    cap = ReportCapability(
+        executor=executor,
+        config=ReportPipelineConfig(
+            hitl=ReportHitlConfig(require_confirmation=True, draft_store=InMemoryHitlDraftStore())
+        ),
+    )
     cap.install(app)
     assert app.get_executor("deep_report") is executor
 
@@ -436,7 +464,10 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
 
     app = AgentRuntimeApp(llm=_build_router(lambda _r: httpx.Response(200, json={})))
     ctx = app.create_context(user_id="u1", username="a", mode="data")
-    exec_ok = ExcelExportExecutor(_async_fetcher, max_rows=300, is_cancelled=_is_cancelled)
+    exec_ok = ExcelExportExecutor(
+        _async_fetcher,
+        write=ExcelWriteConfig(max_rows=300, is_cancelled=_is_cancelled),
+    )
     art = await exec_ok.run("xls_1", {"title": "异步流测试"}, ctx, lambda _s, _p, _m: asyncio.sleep(0))
     assert art.file_path is not None and art.delete_source_after_save is True
     art.file_path.unlink(missing_ok=True)
@@ -476,12 +507,13 @@ async def test_safety_nfd_word_boundary_dotted_i_overlap_timeout_and_modes() -> 
     hit_pos = text_with_dotted_i.index("危险词")
     assert any(s <= hit_pos < e for s, e in intervals)
 
-    # 重叠滑窗验证：超长连续区间切分后相邻切片有重叠
+    # 重叠滑窗验证：超长连续区间切分后每批严格不超 max_excerpt_chars 且相邻切片有重叠
     long_text = "x" * 1200
     batches, overflow = rechecker._extract_window_batches(long_text, ("x",), spans=[(0, 1200, "x")])
     assert overflow is False
     assert len(batches) >= 2
-    assert "[片段 @ 350.." in batches[1]
+    assert all(len(b) <= 500 for b in batches)
+    assert batches[1].startswith("[片段 @ 336..")
 
     # 超时稳定 fail_closed
     async def _slow_handler(_req: httpx.Request) -> httpx.Response:
@@ -599,10 +631,13 @@ async def test_gateway_and_eval_m08_fixes(tmp_path: pathlib.Path) -> None:
 
 async def test_hitl_security_isolation_edge_cases_and_safety_telemetry() -> None:
     """覆盖 M08 审查闭环：隔离边界、cancel 兼容、confirm+custom_input、max_revisions、taskUid 防伪造与 fail_open。"""
-    from tidaltolabs.agent_core import HitlResolution, RouteContinue, RouteDirectAnswer, RouteDispatchAsync
+    from tidaltolabs.agent_core import HitlResolution
+    from tidaltolabs.agent_core.hooks import RouteContinue, RouteDirectAnswer, RouteDispatchAsync
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
 
-    from tidaltolabs.agent_plugins.hitl_confirm import HitlDraft, MultiRoundHitlConfirmHook
-    from tidaltolabs.agent_plugins.report.pipeline import ReportFastRouteHook, build_report_confirm_request
+    from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
+    from tidaltolabs.agent_plugins.report.hitl import build_report_confirm_request
+    from tidaltolabs.agent_plugins.report.pipeline import ReportFastRouteHook
 
     # 1. P0-1: InMemoryHitlDraftStore.consume 严格校验 conversation_uid 与 mode，禁止 None/"" 绕过
     store = InMemoryHitlDraftStore()
@@ -798,13 +833,14 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
     from tidaltolabs.agent_eval.rules import EvalRuleEngine, EvalTraceView, RuleTurnResult
     from tidaltolabs.agent_protocol import HitlRequestPayload, SseEventFrame, StepEndPayload, StepStartPayload
     from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
 
-    from tidaltolabs.agent_plugins.excel.exporter import _sanitize_sheet_name
-    from tidaltolabs.agent_plugins.excel.policies import _strip_sql_comments_and_literals
+    from tidaltolabs.agent_plugins.excel.cells import sanitize_sheet_name as _sanitize_sheet_name
+    from tidaltolabs.agent_plugins.excel.granularity import _strip_sql_comments_and_literals
     from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard, InMemoryQuotaStore
     from tidaltolabs.agent_plugins.gateway.commands import CommandSpec, SlashCommandRouterHook
     from tidaltolabs.agent_plugins.gateway.reconciler import GatewayQuotaReconciler
-    from tidaltolabs.agent_plugins.hitl_confirm import HitlDraft, MultiRoundHitlConfirmHook
+    from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
     from tidaltolabs.agent_plugins.im.feishu import build_feishu_process_card
     from tidaltolabs.agent_plugins.im.sink import ThrottledCardStreamSink
     from tidaltolabs.agent_plugins.pdf.client import PdfExportExecutor
@@ -823,7 +859,14 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
     ctx = app.create_context(user_id="u1", username="alice", mode="data")
 
     # 1. safety: SemanticSafetyRechecker 总 deadline 拦截 + TwoStageSafetyGuardHook 覆盖 HITL 输入
-    rechecker = SemanticSafetyRechecker(timeout_seconds=0.1, max_excerpt_chars=500, window_radius=120)
+    # 默认 max_concurrency=4 会并行执行 3 个 0.07s 批次并在 ~0.07s 内全部完成（低于 0.1s 总超时）；
+    # 此处显式设 max_concurrency=1 以验证多批串行累计超时触发 fail_closed 与早停取消。
+    rechecker = SemanticSafetyRechecker(
+        timeout_seconds=0.1,
+        max_excerpt_chars=500,
+        window_radius=120,
+        max_concurrency=1,
+    )
 
     async def _slow_judgment(*_a: Any, **_kw: Any) -> Any:
         await asyncio.sleep(0.07)
@@ -965,7 +1008,7 @@ async def test_b6_r2_plugins_fixes(tmp_path: pathlib.Path, monkeypatch: pytest.M
     assert art_pdf.filename == "自定义成果.pdf"
 
     # 5. report: pdf_client=None 降级 + modes 过滤 + 空表单确认保留 locked_outline
-    rpt_exec = DeepReportExecutor(pdf_client=None)
+    rpt_exec = DeepReportExecutor(execution=ReportExecutionConfig(pdf_client=None))
     monkeypatch.setattr(rpt_exec, "_complete_llm", lambda *_a, **_kw: asyncio.sleep(0, result="# 报告\n正文"))
     rpt_art = await rpt_exec.run(
         "r_fb",

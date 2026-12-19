@@ -7,11 +7,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from tidaltolabs.agent_eval.runner import EvalCaseResult
+from tidaltolabs.agent_eval.models import EvalCaseResult
 
 
 def percentile_value(values: Sequence[int | float], pct: float) -> float:
-    """按最近秩算法计算给定数值序列的百分位数（空序列返回 `0.0`）。"""
+    """按标准最近秩（nearest-rank，`ceil(p/100 * N) - 1`）算法计算百分位数（空序列返回 `0.0`）。"""
     clean = sorted(
         float(v)
         for v in values

@@ -2,6 +2,27 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [Unreleased]
+
+### 破坏性变更
+- **删除兼容垫片与空 extras**：物理删除 `tidaltolabs.agent_plugins.eval` 垫片目录；移除 `hitl_confirm.py` 中对 `HitlDraft` / `HitlDraftStore` / `InMemoryHitlDraftStore` / `RedisHitlDraftStore` 的转发与重导出（统一从 `tidaltolabs.agent_runtime.hitl_store` 导入）；删除 `pyproject.toml` 中的 `im = []`、`gateway = []`、`safety = []` 三个空 extras。
+- **收窄顶层 `__init__.py` 公开面**：顶层 `tidaltolabs.agent_plugins` 从 228 符号收敛至 **19 个核心符号**（版本与发现 6 个 + 通用控制面 6 个 + 垂直交付与 Config 7 个），其余符号统一从规范子包导入。
+- **Config 对象取代散装构造参数**：`ExcelExportCapability` / `ExcelExportExecutor` 改为接收 `ExcelExportConfig`（`ExcelWriteConfig`、`ExcelFormattingConfig`、`ExcelHitlConfig`）；`ReportCapability` / `DeepReportExecutor` 改为接收 `ReportPipelineConfig`（`ReportExecutionConfig`、`ReportPostProcessConfig`、`ReportHitlConfig`）。
+- **调度无头触发默认会话策略变更**：`build_headless_schedule_trigger` 默认 `conversation_strategy="per_run"`（按次隔离会话），需要复用单会话时显式传 `conversation_strategy="shared"`。
+
+### 新增
+- **插件注册表与 `entry_points` 发现机制**：新增 `registry.py`（`PLUGIN_ENTRY_POINT_GROUP`、`PluginDescriptor`、`PluginLayer`、`discover_plugins`、`get_plugin` 及 9 个 `*_PLUGIN` 描述器），并在 `pyproject.toml` 声明 `[project.entry-points."tidaltolabs.agent_plugins"]`，全程惰性加载不预拉可选依赖。
+- **承接出口守卫与中文回退画像（`egress/`）**：从 L1 迁入 `DEFAULT_LANGUAGE_FALLBACK_REPLY`、`UNFINISHED_OPENING`、`language_ratio`、`is_english_dominant`、`looks_unfinished`、`ReplyLanguageExitGateHook`、`UnfinishedTenseExitGateHook`、`DEFAULT_BUSINESS_FALLBACK_PROFILE`、`DEFAULT_TECHNICAL_FALLBACK_PROFILE`、`DEFAULT_ZH_FALLBACK_PROFILES`、`build_bi_ops_fallback_profiles()` 及 `EgressCapability`。
+- **承接 Excel Top-N 意图策略与 7 SQL 方言抽象（`excel/intent.py`、`excel/dialects.py`）**：迁入 `ExportIntentPolicy`、`ExportLimitResult`、`strip_or_preserve_export_limit` 并对接 `safe_sql.AllowedTableSpec`；新增 `SqlDialectAdapter` 协议与 7 种内置方言实现（`Ansi`、`Postgres`、`Mysql`、`StarRocks`、`Doris`、`Sqlite`、`DuckDb`）。
+- **无环模块拆包（全 `src/` 单文件 `< 800 LOC`）**：拆解 `excel/exporter.py`、`excel/chunker.py`、`excel/policies.py`、`report/pipeline.py`，保持各子包导出 100% 完整。
+- **调度管理扩展**：`SchedulerCapability` 新增 `max_jobs_per_user=50` 配额、`schedule_update_job` 与 `schedule_delete_job`（可选 `DeletableScheduleStore` 协议）。
+
+### 修复
+- **P0-12 双边故障策略反转**：`SemanticSafetyRechecker` 与 `TwoStageSafetyGuardHook` 支持透传 `failure_policy` 并新增 `stage="fail_open"` / `guardSource="fail_open"`；`DailyTurnQuotaGuard` 支持 `failure_policy` 透传，`fail_closed` 时存储异常向上抛出供 `GatewayQuotaReconciler` 真实阻断。
+- **P0-13 Excel 分块与流式安全修复**：含顶层 `ORDER BY` 查询禁止分块并显式降级 `ORDER_BY_REQUIRES_GLOBAL_SORT`；满额后续分块改用 `LIMIT 1` 存在性探针，单流非 Top-N 改用 `limit_cap + 1` 行探针（零全表 `COUNT(*)`）；非 `PlainSelect` 无外层 `LIMIT` 自动补方言硬上限包裹；首块无列头改惰性窥探 1 行链式吐回；`sanitize_spreadsheet_cell` 补齐 `\n` 与前导空白/`\u00a0` 公式注入防护；同步 `Iterable` 改 `asyncio.to_thread` 分批拉取。
+- **P0-14 HITL 竞态与全路径递归脱敏**：`max_revisions` 检查前移至 `consume()` 之前消除并发 `confirm`+`revise` 丢草案竞态，三处统一支持 `max(0, int(max_revisions))`；修复 `on_before_confirm`、`before_tool` 嵌套 `public_args`、`route` 嵌套 `user_values`、`delegate_deep_report` 无 store 分支及 `delegate_pdf_export` 剥离原始 `markdown` 改记 `markdownLength`。修复 `_resolve_action` 中显式 `action="revise"` 被默认 `approved=False` 误判为取消的问题。
+- **P1 全面加固**：`safety` 补齐 `\u3164`/`\uffa0`、AC 自动机 `_local_output`+`_dict_link` O(N) 建图、多批并发受控 `Semaphore` + 共享 `deadline` + 早停取消、正序文本提取；`gateway` 双 LRU 池分离 counters/markers 并按事件循环隔离锁、`InFlightRegistry` 有界淘汰、空 `run_id` 单轮幂等键、`BoundedTtlCache.set` 惰性过期清理；`report` 合并单趟 `process_report_markdown_single_pass()`（`split_commonmark_blocks` 仅调 1 次）、`is_all_zero_option` 直接返回不双跑、`fix_mermaid_fences` 三策略与表格最多跨 1 空行不吞正文；`pdf.list_themes()` 异常统一转 `CoreError`；`im` `_worst_status_by_goal` 防覆盖告警及 `done` 帧强制 PATCH；`scheduler` 使用 `MAIN_TURN_PROFILE`、`aclosing` 与流中断失败占位。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：主包与 `agent-eval` 基于 `v1.0.0-rc.3` 正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖统一为 `>=1.0.0,<2.0`，保持 `markdown-kit>=0.8.1,<1.0` 与 `httpx>=0.27,<1.0`。

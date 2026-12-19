@@ -7,14 +7,8 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from tidaltolabs.agent_core import (
-    AgentContext,
-    ModeSpec,
-    RouteContinue,
-    RouteDirectAnswer,
-    RouteVerdict,
-    TurnInput,
-)
+from tidaltolabs.agent_core import AgentContext, ModeSpec, TurnInput
+from tidaltolabs.agent_core.hooks import RouteContinue, RouteDirectAnswer, RouteVerdict
 
 CommandHandler = Callable[[str, TurnInput, ModeSpec, AgentContext], str | Awaitable[str]]
 

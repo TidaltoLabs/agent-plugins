@@ -153,7 +153,7 @@ def load_cases_from_yaml_dir(cases_dir: Path) -> list[dict[str, Any]]:
         import yaml
     except ImportError as exc:
         raise RuntimeError(
-            "读取 YAML 评测用例需要安装 `tidaltolabs-agent-plugins[eval]`（缺少 PyYAML）"
+            "读取 YAML 评测用例需要 PyYAML（`pyyaml` 是 `tidaltolabs-agent-eval` 的必选依赖，请检查环境安装是否完整）"
         ) from exc
 
     cases: list[dict[str, Any]] = []
@@ -203,11 +203,19 @@ def _extract_branch_name(node: ast.Call, *, arg_index: int | None) -> str | None
 def scan_branch_calls_ast(
     root_dir: Path,
     *,
-    object_name: str = "trace",
+    object_name: str | Collection[str] = "trace",
     method_name: str = "branch",
     arg_index: int | None = None,
 ) -> tuple[dict[str, list[str]], list[str]]:
-    """通用 AST 静态扫描 `<object_name>.<method_name>` 或 `self.<object_name>.<method_name>` 分支决策点。"""
+    """通用 AST 静态扫描 `<object_name>.<method_name>` 或 `self.<object_name>.<method_name>` 分支决策点。
+
+    `object_name` 兼容单个对象名字符串与多名称集合（如 `("trace", "collector")`）。
+    """
+    target_names = (
+        frozenset({object_name})
+        if isinstance(object_name, str)
+        else frozenset(str(name) for name in object_name if name)
+    )
     found: dict[str, list[str]] = {}
     dynamic: list[str] = []
 
@@ -222,8 +230,8 @@ def scan_branch_calls_ast(
             ):
                 continue
             target = node.func.value
-            matches_target = (isinstance(target, ast.Name) and target.id == object_name) or (
-                isinstance(target, ast.Attribute) and target.attr == object_name
+            matches_target = (isinstance(target, ast.Name) and target.id in target_names) or (
+                isinstance(target, ast.Attribute) and target.attr in target_names
             )
             if matches_target:
                 where = f"{rel}:{node.lineno}"

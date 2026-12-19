@@ -11,29 +11,30 @@ import pytest
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
+    ModeSpec,
+    TurnInput,
+)
+from tidaltolabs.agent_core.hooks import (
     GuardAllow,
     GuardRefuse,
-    ModeSpec,
     RouteContinue,
     RouteDirectAnswer,
-    TurnInput,
 )
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import ContentDeltaPayload, DonePayload, ErrorPayload
 
-from tidaltolabs.agent_plugins import (
-    AhoCorasickMatcher,
+from tidaltolabs.agent_plugins.gateway import (
     BoundedTtlCache,
     CommandSpec,
-    DecisionTraceCollector,
-    KernelBoundaryGuard,
+    SlashCommandRouterHook,
+    read_cgroup_memory_ratio,
+)
+from tidaltolabs.agent_plugins.safety import (
+    AhoCorasickMatcher,
     SafetyCapability,
     SemanticSafetyRechecker,
-    SlashCommandRouterHook,
     TwoStageSafetyGuardHook,
     normalize_for_safety,
-    read_cgroup_memory_ratio,
-    summarize_trace_events,
 )
 
 
@@ -343,6 +344,8 @@ def test_bounded_ttl_cache_and_cgroup_ratio() -> None:
 
 
 async def test_decision_trace_collector_and_app_transitions() -> None:
+    from tidaltolabs.agent_eval import DecisionTraceCollector, summarize_trace_events
+
     collector = DecisionTraceCollector(max_runs=2, max_events_per_run=5)
 
     # 验证同签名相邻事件自动折叠，不同事件不折叠
@@ -375,17 +378,26 @@ async def test_decision_trace_collector_and_app_transitions() -> None:
     serialized = summarize_trace_events(tr_events)
     assert serialized and all("event" in item and "timestampMs" in item for item in serialized)
 
-    # 触发 max_runs=2 LRU 淘汰（当前已有 r1, run_tr，再写 r_new 会淘汰最早未刷新的 r1）
+    # 触发 max_runs=2 LRU 淘汰：在途 run（r1）优先受保护，已完成终态的 run_tr 先被淘汰
     collector.emit("r_new", "tick")
-    assert collector.get_events("r1") == []
-
-    collector.clear("run_tr")
     assert collector.get_events("run_tr") == []
-    collector.clear()
+    assert collector.get_events("r1") != []
+
+    # 显式标记 r1 完成后，再写入 r_new2 会优先淘汰已完成的 r1 并保留在途 r_new
+    collector.mark_completed("r1")
+    collector.emit("r_new2", "tick")
+    assert collector.get_events("r1") == []
+    assert collector.get_events("r_new") != []
+
+    collector.clear("r_new")
     assert collector.get_events("r_new") == []
+    collector.clear()
+    assert collector.get_events("r_new2") == []
 
 
 def test_kernel_boundary_guard_ast(tmp_path: pathlib.Path) -> None:
+    from tidaltolabs.agent_eval import KernelBoundaryGuard
+
     kernel_dir = tmp_path / "loop_core"
     kernel_dir.mkdir()
     # __init__.py 默认豁免

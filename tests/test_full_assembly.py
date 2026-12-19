@@ -10,9 +10,9 @@ from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     HitlResolution,
     ModeSpec,
-    RiskApprovalBeforeToolHook,
-    StandardRiskPolicy,
 )
+from tidaltolabs.agent_core.hooks import RiskApprovalBeforeToolHook
+from tidaltolabs.agent_core.policy import StandardRiskPolicy
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import (
     AsyncTaskCreatedPayload,
@@ -20,19 +20,21 @@ from tidaltolabs.agent_protocol import (
     HitlRequestEventPayload,
 )
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
+    AsyncJobManager,
     InMemoryArtifactStore,
     InMemoryAuditStore,
     InMemoryConversationStore,
     InMemoryRunBroker,
     InMemoryScheduleStore,
     InMemoryTaskLedgerStore,
+    TurnLifecycleCoordinator,
 )
 
 from tidaltolabs.agent_plugins import (
     PdfCapability,
     PdfRenderClient,
     ReportCapability,
+    ReportPipelineConfig,
     SchedulerCapability,
     __version__,
 )
@@ -96,10 +98,6 @@ def _build_scripted_llm(script: list[list[dict[str, object]]]) -> LlmRouter:
 
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     assert __version__ == "1.0.0"
-    from tidaltolabs.agent_plugins.eval import EvalCase as ShimEvalCase
-    from tidaltolabs.agent_plugins.eval import GoldenEvalRunner as ShimGoldenEvalRunner
-
-    assert ShimEvalCase is not None and ShimGoldenEvalRunner is not None
 
     pdf_http = httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -234,7 +232,7 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
         )
     )
     app.register_hook(RiskApprovalBeforeToolHook())
-    app.register_capability(ReportCapability(enable_fast_route=False))
+    app.register_capability(ReportCapability(config=ReportPipelineConfig(enable_fast_route=False)))
     app.register_capability(PdfCapability(pdf_client=pdf_client))
     app.register_capability(SchedulerCapability(schedule_store=schedule_store))
 
@@ -242,13 +240,14 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     ledger = InMemoryTaskLedgerStore()
     artifacts = InMemoryArtifactStore()
     audits = InMemoryAuditStore()
-    svc = AgentSessionService(
+    broker = InMemoryRunBroker()
+    jobs_mgr = AsyncJobManager(task_ledger=ledger, artifacts=artifacts, conversations=convs, broker=broker)
+    svc = TurnLifecycleCoordinator(
         app=app,
-        broker=InMemoryRunBroker(),
-        conversations=convs,
-        task_ledger=ledger,
-        artifacts=artifacts,
+        broker=broker,
+        history=convs,
         audits=audits,
+        jobs=jobs_mgr,
     )
 
     # 1. 验证 ReAct 工具委派报告无 TypeError、单轮仅 1 个 async_task_created 且后台交付卡片落地
@@ -258,10 +257,10 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
         mode="assistant",
         conversation_uid="conv_full",
     )
-    frames1 = [f async for f in svc.stream_run(rid1)]
+    frames1 = [f async for f in svc.stream_frames(rid1)]
     created1 = [f.payload for f in frames1 if isinstance(f.payload, AsyncTaskCreatedPayload)]
     assert len(created1) == 1
-    rpt_task = await svc.jobs.wait_for(created1[0].task_uid)
+    rpt_task = await jobs_mgr.wait_for(created1[0].task_uid)
     assert rpt_task is not None and rpt_task.status == "succeeded" and rpt_task.artifact is not None
     history = await convs.get_messages(cid)
     assert any(any(getattr(b, "type", "") == "artifact_ref" for b in m.blocks) for m in history)
@@ -273,12 +272,12 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
         mode="assistant",
         conversation_uid=cid,
     )
-    frames2 = [f async for f in svc.stream_run(rid2)]
+    frames2 = [f async for f in svc.stream_frames(rid2)]
     created2 = [f.payload for f in frames2 if isinstance(f.payload, AsyncTaskCreatedPayload)]
     assert len(created2) == 2
     assert created2[0].task_uid != created2[1].task_uid
     for p in created2:
-        rec = await svc.jobs.wait_for(p.task_uid)
+        rec = await jobs_mgr.wait_for(p.task_uid)
         assert rec is not None and rec.status == "succeeded" and rec.artifact is not None
 
     # 3. 验证 schedule_create_job 先触发 HITL 审批暂停（未落库），再携带 HitlResolution 恢复落库
@@ -288,7 +287,7 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
         mode="assistant",
         conversation_uid=cid,
     )
-    frames3 = [f async for f in svc.stream_run(rid3)]
+    frames3 = [f async for f in svc.stream_frames(rid3)]
     hitl_frames = [f.payload for f in frames3 if isinstance(f.payload, HitlRequestEventPayload)]
     assert len(hitl_frames) == 1
     assert isinstance(frames3[-1].payload, DonePayload) and frames3[-1].payload.finish_reason == "hitl_paused"
@@ -302,10 +301,15 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
         hitl_resolution=HitlResolution(
             request_id=hitl_frames[0].request_id,
             selected_option_id="approve",
+            action="confirm",
             approved=True,
+            payload={
+                "toolName": "schedule_create_job",
+                "argumentsHash": (hitl_frames[0].metadata or {}).get("argumentsHash"),
+            },
         ),
     )
-    frames4 = [f async for f in svc.stream_run(rid4)]
+    frames4 = [f async for f in svc.stream_frames(rid4)]
     assert isinstance(frames4[-1].payload, DonePayload) and frames4[-1].payload.finish_reason == "stop"
     jobs = await schedule_store.list_due_jobs(now=datetime(2099, 1, 1, tzinfo=timezone.utc))
     assert len(jobs) == 1
@@ -323,5 +327,6 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     assert any(t.tool_name == "schedule_create_job" for t in tool_audits)
 
     await svc.shutdown()
+    await jobs_mgr.shutdown()
     await app.aclose()
     await pdf_client.aclose()

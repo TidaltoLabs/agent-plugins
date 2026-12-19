@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`TidaltoLabs/agent-kit` 的 **L2 官方可插拔能力积木多包仓库**（PEP 420 原生命名空间包 `tidaltolabs.agent_plugins` + 独立评测包 `tidaltolabs.agent_eval`，当前正式版 **`1.0.0`**），围绕 `agent-core` / `agent-runtime` / `agent-llm` 提供 **8 个业务 extras** 与**通用多轮 HITL 确认骨架（`hitl_confirm`）**，顶层零 `agent-runtime` / `agent-eval` 硬依赖。
+`TidaltoLabs/agent-kit` 的 **L2 官方可插拔能力积木多包仓库**（PEP 420 原生命名空间包 `tidaltolabs.agent_plugins` + 独立评测包 `tidaltolabs.agent_eval`，当前基线 **`1.0.0`**），提供 **5 个有依赖 extras**（`report`、`excel`、`pdf`、`scheduler`、`eval`）、**零空 extras**、**9 个标准 `entry_points` 插件描述器**及**19 个顶层核心导出符号**，顶层零 `agent-runtime` / `agent-eval` 硬依赖。
 
 ## 能力积木全景图
 
@@ -12,15 +12,16 @@ flowchart TB
     RT["agent-runtime (AsyncJobManager / Redis / ScheduleStore / hitl_store)"]
     MD["tidaltolabs-morphdoc>=0.8.1,<1.0 (PDF / HTML 分页预览)"]
 
-    Core --> Hitl["hitl_confirm (通用多轮 confirm/revise/cancel，草案存储已下沉 agent_runtime.hitl_store)"]
-    Core --> Excel["[excel] 流式双 Sheet + 大表自动分片 chunker + 粒度候选防抢跑"]
-    Core --> Report["[report] 4 阶段专项报告 + CommonMark 围栏后处理 + 单轮防重"]
+    Core --> Hitl["hitl_confirm (通用多轮 confirm/revise/cancel，草案存储位于 agent_runtime.hitl_store)"]
+    Core --> Excel["[excel] 流式双 Sheet + 7 方言分块 chunker + Top-N 意图策略"]
+    Core --> Report["[report] 4 阶段专项报告 + 单趟 CommonMark 后处理 + 单轮防重"]
     Core --> Pdf["[pdf] PdfRenderClient (locked_theme + loopback 清洗)"]
     Pdf --> MD
-    Core --> Safety["[safety] 两阶段 NFKD + AhoCorasick + LLM 语义复核"]
-    Core --> Gw["[gateway] 斜杠命令 / 日配额 Reconciler / 并发闸 / 去抖心跳 / BoundedTtlCache"]
-    Core --> Im["[im] 流式延迟建卡 + 节流 PATCH + 飞书 Card 2.0 渲染与安全中和"]
-    Core --> Sch["[scheduler] ScheduledJob 审批门禁 + 无头定时触发"]
+    Core --> Safety["safety (核心内置：两阶段 NFKD + O(N) AhoCorasick + 并发语义复核)"]
+    Core --> Gw["gateway (核心内置：斜杠命令 / 日配额 Reconciler / 并发闸 / 双池 LRU / BoundedTtlCache)"]
+    Core --> Im["im (核心内置：流式延迟建卡 + 节流 PATCH + 飞书 Card 2.0 渲染与安全中和)"]
+    Core --> Egress["egress (核心内置：中文语种强约束 / 未完成将来时守卫 / 默认中文回退画像)"]
+    Core --> Sch["[scheduler] ScheduledJob 审批门禁 + 无头定时触发 + 配额/更新/删除"]
     Core --> Eval["[eval] 独立包 tidaltolabs-agent-eval (多轮/远程 SSE 评测 + 产物校验 + AST 扫描)"]
     Sch --> RT
 ```
@@ -30,15 +31,17 @@ flowchart TB
 当前正式版基线为 **`1.0.0`**（要求 Python `>=3.10`）：
 
 ```bash
-# 按业务模块按需安装
+# 核心内置模块（im / gateway / safety / egress）零额外 extra
+uv add "tidaltolabs-agent-plugins>=1.0.0,<2.0"
+
+# 按需安装含外部依赖的 extras
 uv add "tidaltolabs-agent-plugins[report,pdf]>=1.0.0,<2.0"
 uv add "tidaltolabs-agent-plugins[excel,scheduler]>=1.0.0,<2.0"
-uv add "tidaltolabs-agent-plugins[im,gateway,safety]>=1.0.0,<2.0"
 
 # 开发 / CI 阶段独立安装评测包（也可使用 [eval] extra）
 uv add --dev "tidaltolabs-agent-eval>=1.0.0,<2.0"
 
-# 一次性安装全部 8 大 extras 依赖
+# 一次性安装全部 extras 依赖
 uv add "tidaltolabs-agent-plugins[all]>=1.0.0,<2.0"
 ```
 
@@ -55,34 +58,38 @@ uv add "tidaltolabs-agent-plugins[all]>=1.0.0,<2.0"
 ## 一站式最小装配示例
 
 ```python
-from tidaltolabs.agent_core import (
-    AgentRuntimeApp,
-    ModeSpec,
-    RiskApprovalBeforeToolHook,
-    StandardRiskPolicy,
-)
-from tidaltolabs.agent_eval import DecisionTraceCollector
+from tidaltolabs.agent_core import AgentRuntimeApp, ModeSpec
+from tidaltolabs.agent_core.hooks import RiskApprovalBeforeToolHook
+from tidaltolabs.agent_core.policy import StandardRiskPolicy
 from tidaltolabs.agent_llm import LlmRouter
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
+    AsyncJobManager,
     InMemoryArtifactStore,
     InMemoryConversationStore,
     InMemoryRunBroker,
     InMemoryScheduleStore,
     InMemoryTaskLedgerStore,
+    TurnLifecycleCoordinator,
 )
 from tidaltolabs.agent_plugins import (
-    AhoCorasickMatcher,
-    CommandSpec,
+    EgressCapability,
     ExcelExportCapability,
+    ExcelExportConfig,
     PdfCapability,
     PdfRenderClient,
     ReportCapability,
+    ReportPipelineConfig,
     SafetyCapability,
     SchedulerCapability,
     SlashCommandRouterHook,
-    TwoStageSafetyGuardHook,
+    discover_plugins,
 )
+from tidaltolabs.agent_plugins.gateway import CommandSpec
+from tidaltolabs.agent_plugins.report import ReportExecutionConfig
+from tidaltolabs.agent_plugins.safety import AhoCorasickMatcher, TwoStageSafetyGuardHook
+
+# 通过 entry_points 惰性发现全部 9 个官方插件描述器
+plugins = discover_plugins()
 
 app = AgentRuntimeApp(llm=LlmRouter.from_file("llm.yaml"))
 app.register_mode(ModeSpec(name="assistant", system_prompt="你是企业智能分析助手。", risk_policy=StandardRiskPolicy()))
@@ -90,23 +97,24 @@ app.register_hook(RiskApprovalBeforeToolHook())
 app.register_hook(SlashCommandRouterHook([CommandSpec(name="ping", handler=lambda a, _t, _m, _c: f"pong:{a or 'ok'}")]))
 
 app.register_capability(SafetyCapability(TwoStageSafetyGuardHook(AhoCorasickMatcher(["违规词"]))))
-trace_collector = DecisionTraceCollector()
-app.add_transition_listener(trace_collector)
+app.register_capability(EgressCapability())
 
 pdf_client = PdfRenderClient("http://morphdoc-server:3000")
-app.register_capability(ReportCapability(pdf_client=pdf_client))
+app.register_capability(ReportCapability(config=ReportPipelineConfig(execution=ReportExecutionConfig(pdf_client=pdf_client))))
 app.register_capability(PdfCapability(pdf_client=pdf_client))
 # my_tabular_fetcher 需实现 TabularBatchFetcher 协议
-app.register_capability(ExcelExportCapability(fetcher=my_tabular_fetcher))
+app.register_capability(ExcelExportCapability(fetcher=my_tabular_fetcher, config=ExcelExportConfig()))
 app.register_capability(SchedulerCapability(schedule_store=InMemoryScheduleStore()))
 
-service = AgentSessionService(
-    app=app,
-    broker=InMemoryRunBroker(),
-    conversations=InMemoryConversationStore(),
+broker = InMemoryRunBroker()
+convs = InMemoryConversationStore()
+jobs = AsyncJobManager(
     task_ledger=InMemoryTaskLedgerStore(),
     artifacts=InMemoryArtifactStore(),
+    conversations=convs,
+    broker=broker,
 )
+coordinator = TurnLifecycleCoordinator(app=app, broker=broker, history=convs, jobs=jobs)
 ```
 
 ## 文档导航

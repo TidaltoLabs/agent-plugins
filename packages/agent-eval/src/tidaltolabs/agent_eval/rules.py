@@ -7,7 +7,37 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from tidaltolabs.agent_core import UNFINISHED_OPENING, language_ratio
+#: 本地内置等价正则与语种占比函数，避免依赖已从 agent-core 剥离的出口守卫模块
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_IDENTIFIER_RE = re.compile(
+    r"```[\s\S]*?```"
+    r"|`[^`]*`"
+    r"|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_UNFINISHED_OPENING = re.compile(
+    r"^[\s>#*\-`]*(好的|好|明白|收到|没问题|行|嗯)?[，,。！!\s]*"
+    r"(我来|我这就|我先|我将|我会|我需要|我马上|我去|让我|稍等|马上|这就|我接下来|接下来|下面我|现在(开始|就)|正在(为你|帮你|为您|帮您)|即将)"
+)
+
+
+def _language_ratio(
+    user_text: str | None,
+    reply: str | None,
+    *,
+    min_letters: int = 20,
+) -> float | None:
+    """计算中文回复占比；非中文提问或字母数不足 `min_letters` 时返回 `None`（不介入）。"""
+    if not _CJK_RE.search(user_text or ""):
+        return None
+    prose = _IDENTIFIER_RE.sub(" ", reply or "")
+    cjk = len(_CJK_RE.findall(prose))
+    latin = len(_LATIN_RE.findall(prose))
+    if cjk + latin < min_letters:
+        return None
+    return cjk / (cjk + latin)
+
 
 LEXICAL_PREFIX = "措辞："
 
@@ -309,7 +339,7 @@ class EvalRuleEngine:
 
     def _rule_reply_tense(self, want: str, tr: RuleTurnResult) -> list[str]:
         reply = tr.reply or ""
-        if want == "completed" and (UNFINISHED_OPENING.search(reply.strip()) or not _COMPLETED_RE.search(reply)):
+        if want == "completed" and (_UNFINISHED_OPENING.search(reply.strip()) or not _COMPLETED_RE.search(reply)):
             return [f"{LEXICAL_PREFIX}回复应是已完成时态，实际：{reply[:60]!r}"]
         return []
 
@@ -321,7 +351,7 @@ class EvalRuleEngine:
             min_cjk = float(want)
         elif isinstance(want, Mapping):
             min_cjk = float(want.get("min_cjk_ratio", 0.3))
-        ratio = language_ratio(tr.user_text, tr.reply)
+        ratio = _language_ratio(tr.user_text, tr.reply)
         if ratio is not None and ratio < min_cjk:
             return [f"{LEXICAL_PREFIX}用户使用中文提问，回复却以英文为主（中文占比 {ratio:.0%}）：{tr.reply[:60]!r}"]
         return []

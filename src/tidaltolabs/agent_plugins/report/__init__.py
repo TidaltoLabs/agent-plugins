@@ -1,20 +1,30 @@
 """专项深度报告积木导出入口。"""
 
-from tidaltolabs.agent_plugins.report.pipeline import (
-    DeepReportExecutor,
+from tidaltolabs.agent_plugins.report.config import (
     DraftPromptBuilderFn,
     EvidenceCollectorFn,
     FallbackOutlineBuilderFn,
     PlanPromptBuilderFn,
     PostProcessMarkdownFn,
-    ReportCapability,
     ReportChatOptionsBuilderFn,
-    ReportFastRouteHook,
+    ReportExecutionConfig,
+    ReportHitlConfig,
+    ReportPipelineConfig,
+    ReportPostProcessConfig,
+)
+from tidaltolabs.agent_plugins.report.executor import DeepReportExecutor
+from tidaltolabs.agent_plugins.report.hitl import (
     ReportOutlineDraft,
     ReportOutlinePlannerFn,
     ReportPlanHitlSpec,
-    SingleReportPerTurnGateHook,
     build_report_confirm_request,
+)
+from tidaltolabs.agent_plugins.report.hooks import (
+    ReportFastRouteHook,
+    SingleReportPerTurnGateHook,
+)
+from tidaltolabs.agent_plugins.report.pipeline import (
+    ReportCapability,
     sanitize_report_markdown,
 )
 from tidaltolabs.agent_plugins.report.postprocess import (
@@ -23,6 +33,7 @@ from tidaltolabs.agent_plugins.report.postprocess import (
     fix_mermaid_fences,
     normalize_report_headings_outside_fences,
     post_process_report_markdown,
+    process_report_markdown_single_pass,
     repair_markdown_tables_outside_fences,
     split_commonmark_blocks,
     strip_meta_boilerplate_outside_fences,
@@ -38,16 +49,21 @@ __all__ = [
     "PostProcessMarkdownFn",
     "ReportCapability",
     "ReportChatOptionsBuilderFn",
+    "ReportExecutionConfig",
     "ReportFastRouteHook",
+    "ReportHitlConfig",
     "ReportOutlineDraft",
     "ReportOutlinePlannerFn",
+    "ReportPipelineConfig",
     "ReportPlanHitlSpec",
+    "ReportPostProcessConfig",
     "SingleReportPerTurnGateHook",
     "audit_and_filter_echarts_fences",
     "build_report_confirm_request",
     "fix_mermaid_fences",
     "normalize_report_headings_outside_fences",
     "post_process_report_markdown",
+    "process_report_markdown_single_pass",
     "repair_markdown_tables_outside_fences",
     "sanitize_report_markdown",
     "split_commonmark_blocks",

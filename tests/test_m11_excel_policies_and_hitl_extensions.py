@@ -13,7 +13,6 @@ from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     HitlResolution,
     ModeSpec,
-    RouteDirectAnswer,
     SubagentArtifactCollector,
     SubagentSpec,
     ToolCallRequest,
@@ -21,6 +20,7 @@ from tidaltolabs.agent_core import (
     TurnInput,
     local_tool,
 )
+from tidaltolabs.agent_core.hooks import RouteDirectAnswer
 from tidaltolabs.agent_llm import (
     LlmKitConfig,
     LlmRouter,
@@ -29,22 +29,25 @@ from tidaltolabs.agent_llm import (
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import HitlRequestEventPayload
+from tidaltolabs.agent_runtime.hitl_store import HitlDraft, InMemoryHitlDraftStore
 
-from tidaltolabs.agent_plugins import (
+from tidaltolabs.agent_plugins.excel import (
     DefaultExportSqlCapturePolicy,
-    DraftInspectionResult,
     ExcelExportCapability,
+    ExcelExportConfig,
     ExcelExportHitlSpec,
+    ExcelHitlConfig,
     ExcelHitlGranularityInspector,
     ExportCandidate,
     ExportCandidateCaptureHook,
     GranularityAwareFastlaneGuard,
-    HitlDraft,
-    InMemoryHitlDraftStore,
-    MultiRoundHitlConfirmHook,
     build_excel_confirm_request,
     classify_sql_granularity,
     detect_detail_intent,
+)
+from tidaltolabs.agent_plugins.hitl_confirm import (
+    DraftInspectionResult,
+    MultiRoundHitlConfirmHook,
 )
 
 
@@ -383,10 +386,14 @@ async def test_hitl_draft_inspector_lt_self_correction_and_granularity_notice() 
     app.register_mode(ModeSpec(name="data", system_prompt="sys"))
     ExcelExportCapability(
         _fetcher,
-        require_confirmation=True,
-        draft_store=draft_store,
-        draft_inspector=ExcelHitlGranularityInspector(tiny_aggregate_max_rows=10, max_self_corrections=2),
-        confirm_spec=ExcelExportHitlSpec(show_granularity_notice=True),
+        config=ExcelExportConfig(
+            hitl=ExcelHitlConfig(
+                require_confirmation=True,
+                draft_store=draft_store,
+                draft_inspector=ExcelHitlGranularityInspector(tiny_aggregate_max_rows=10, max_self_corrections=2),
+                confirm_spec=ExcelExportHitlSpec(show_granularity_notice=True),
+            )
+        ),
     ).install(app)
 
     frames = [

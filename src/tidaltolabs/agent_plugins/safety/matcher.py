@@ -1,4 +1,4 @@
-"""Unicode 安全归一化与纯标准库 Aho-Corasick 多模式敏感词扫描器。"""
+"""Unicode 安全归一化与纯标准库 O(N) Aho-Corasick 多模式敏感词扫描器。"""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from collections.abc import Sequence
 #: 匹配副本剔除的不可见/干扰 Unicode 类别（保留换行/制表分隔控制符）
 _STRIPPED_CATEGORIES = frozenset({"Cf", "Mn", "Me", "Cc", "Co", "Cn"})
 _KEPT_CONTROLS = frozenset({"\t", "\n", "\r"})
-#: 不在上述类别但同样不可见或不承载语义的填充码点（如韩文半角填充符、盲文空白）
-_INVISIBLE_FILLERS = frozenset({"\u115f", "\u1160", "\u2800"})
+#: 不在上述类别但同样不可见或不承载语义的填充码点（韩文填充符 U+115F/1160/3164/FFA0、盲文空白 U+2800）
+_INVISIBLE_FILLERS = frozenset({"\u115f", "\u1160", "\u2800", "\u3164", "\uffa0"})
 
 
 def _is_ascii_word_char(ch: str) -> bool:
@@ -42,37 +42,44 @@ def normalize_for_safety(text: str) -> str:
 
 
 class AhoCorasickMatcher:
-    """标准 Aho-Corasick 自动机（纯标准库 trie + fail 指针，支持可选 ASCII 词边界防子串误杀）。"""
+    """标准 Aho-Corasick 自动机（`_local_output` + `_dict_link` 实现严格 O(N) 建图）。"""
 
     def __init__(self, words: Sequence[str], *, ascii_word_boundary: bool = False) -> None:
         self._children: list[dict[str, int]] = [{}]
         self._fail: list[int] = [0]
-        self._output: list[list[str]] = [[]]
+        # 每个节点仅存储自身精确终止的词条（避免 fail 链合并复制导致 O(N*M) 退化）
+        self._local_output: list[str | None] = [None]
+        # 字典后缀链接：指向最近的具备终止词条的 fail 祖先节点，-1 表示无
+        self._dict_link: list[int] = [-1]
         self._ascii_word_boundary = bool(ascii_word_boundary)
 
+        seen: set[str] = set()
         for raw_word in words:
             normalized = normalize_for_safety(raw_word)
-            # 跳过归一化为空的词条，避免污染根节点触发全量命中
-            if normalized:
+            if normalized and normalized not in seen:
+                seen.add(normalized)
                 self._insert(normalized)
         self._build_fail_links()
 
     def _insert(self, word: str) -> None:
         node = 0
         for ch in word:
-            if ch not in self._children[node]:
+            nxt = self._children[node].get(ch)
+            if nxt is None:
+                nxt = len(self._children)
                 self._children.append({})
                 self._fail.append(0)
-                self._output.append([])
-                self._children[node][ch] = len(self._children) - 1
-            node = self._children[node][ch]
-        if word not in self._output[node]:
-            self._output[node].append(word)
+                self._local_output.append(None)
+                self._dict_link.append(-1)
+                self._children[node][ch] = nxt
+            node = nxt
+        self._local_output[node] = word
 
     def _build_fail_links(self) -> None:
         queue: deque[int] = deque()
         for child in self._children[0].values():
             self._fail[child] = 0
+            self._dict_link[child] = -1
             queue.append(child)
 
         while queue:
@@ -83,10 +90,27 @@ class AhoCorasickMatcher:
                 while fail != 0 and ch not in self._children[fail]:
                     fail = self._fail[fail]
                 candidate = self._children[fail].get(ch, 0)
-                self._fail[child] = candidate if candidate != child else 0
-                for pat in self._output[self._fail[child]]:
-                    if pat not in self._output[child]:
-                        self._output[child].append(pat)
+                target = candidate if candidate != child else 0
+                self._fail[child] = target
+                # O(1) 构造字典后缀链接，杜绝列表复制
+                if self._local_output[target] is not None:
+                    self._dict_link[child] = target
+                else:
+                    self._dict_link[child] = self._dict_link[target]
+
+    def _iter_node_outputs(self, node: int) -> list[str]:
+        """沿 `_dict_link` 遍历当前状态全部命中词条（仅访问实际命中节点）。"""
+        hits: list[str] = []
+        own = self._local_output[node]
+        if own is not None:
+            hits.append(own)
+        link = self._dict_link[node]
+        while link != -1:
+            pat = self._local_output[link]
+            if pat is not None:
+                hits.append(pat)
+            link = self._dict_link[link]
+        return hits
 
     def scan_spans(self, text: str) -> list[tuple[int, int, str]]:
         """扫描输入文本并返回映射回原文坐标的 `(orig_start, orig_end, hit_word)` 有序命中区间列表。"""
@@ -101,7 +125,7 @@ class AhoCorasickMatcher:
             while node != 0 and ch not in self._children[node]:
                 node = self._fail[node]
             node = self._children[node].get(ch, 0)
-            for pat in self._output[node]:
+            for pat in self._iter_node_outputs(node):
                 norm_start = max(0, idx - len(pat) + 1)
                 if self._ascii_word_boundary and pat and all(_is_ascii_word_char(c) for c in pat):
                     left_ok = norm_start == 0 or not _is_ascii_word_char(normalized[norm_start - 1])

@@ -17,12 +17,14 @@ from tidaltolabs.agent_core import (
     CoreError,
     HitlResolution,
     ModeSpec,
-    RouteContinue,
-    RouteHitlPause,
     ToolCallRequest,
-    ToolPauseHitl,
     ToolResult,
     TurnInput,
+)
+from tidaltolabs.agent_core.hooks import (
+    RouteContinue,
+    RouteHitlPause,
+    ToolPauseHitl,
 )
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import HitlFormField, HitlRequestPayload
@@ -32,31 +34,36 @@ from tidaltolabs.agent_runtime import (
     InMemoryConversationStore,
     InMemoryTaskLedgerStore,
 )
+from tidaltolabs.agent_runtime.hitl_store import (
+    HitlDraft,
+    InMemoryHitlDraftStore,
+    RedisHitlDraftStore,
+)
 
-from tidaltolabs.agent_plugins import (
+from tidaltolabs.agent_plugins.excel import (
     DateRangeChunkStrategy,
     DefaultExportSqlCapturePolicy,
     ExcelExportCapability,
     ExcelExportExecutor,
     ExcelExportHitlSpec,
     ExcelHitlGranularityInspector,
+    ExcelWriteConfig,
     ExportCandidate,
     ExportCandidateCaptureHook,
     GranularityAwareFastlaneGuard,
-    HitlDraft,
-    InMemoryHitlDraftStore,
     KeyPrefixBucketChunkStrategy,
-    MultiRoundHitlConfirmHook,
-    RedisHitlDraftStore,
     StreamingDualSheetWorkbookWriter,
     SummaryTableSection,
     analyze_plain_select,
     build_excel_confirm_request,
     build_export_count_sql,
     prepare_export_sql,
-    sanitize_hitl_request_payload,
     sanitize_sheet_name,
     stream_chunked_export_rows,
+)
+from tidaltolabs.agent_plugins.hitl_confirm import (
+    MultiRoundHitlConfirmHook,
+    sanitize_hitl_request_payload,
 )
 
 
@@ -333,10 +340,11 @@ async def test_hitl_hook_enricher_zero_llm_revise_sanitize_and_verify() -> None:
 
 def test_chunker_plain_select_sql_prep_and_date_bucket_boundaries() -> None:
     """验证 PlainSelect 15 关键字、\\' 转义、DATETIME 拒收与 KeyPrefixBucket 参数化。"""
-    # \' 与 '' 转义及注释内的 UNION/LIMIT 不得误杀
+    # \' 与 '' 转义（StarRocks/MySQL 反斜杠转义方言）及注释内的 UNION/LIMIT 不得误杀
     ctx_ok = analyze_plain_select(
         "SELECT id, 'it\\'s LIMIT 10 -- comment' AS note, 'a'' UNION SELECT 1' AS note2 "
-        "FROM emp WHERE name = 'x\\' OR 1=1' LIMIT 50;"
+        "FROM emp WHERE name = 'x\\' OR 1=1' LIMIT 50;",
+        dialect="starrocks",
     )
     assert ctx_ok.is_plain_select is True
     assert ctx_ok.outer_limit == 50
@@ -440,6 +448,7 @@ async def test_chunker_strategies_streaming_retry_guard_and_schema_drift() -> No
         max_buckets=5,
         min_rows_to_chunk=10,
         target_rows_per_chunk=60,
+        dialect="starrocks",
     )
     tokens: list[int] = []
     cred_seq = iter([101, 102, 103, 104])
@@ -637,7 +646,10 @@ async def test_excel_multisheet_sanitization_policies_hitl_and_async_spool(tmp_p
     async def _fetcher(_p: dict[str, Any], _c: AgentContext) -> tuple[list[str], list[list[Any]]]:
         return ["id", "name"], [[1, "alice"], [2, "bob"]]
 
-    exec_spool = ExcelExportExecutor(_fetcher, max_rows=100, temp_dir=spool_dir)
+    exec_spool = ExcelExportExecutor(
+        _fetcher,
+        write=ExcelWriteConfig(max_rows=100, temp_dir=spool_dir),
+    )
     ledger = InMemoryTaskLedgerStore()
     convs = InMemoryConversationStore()
     await convs.create_conversation(ctx.conversation_uid or "c_xl", user_id="u1", mode="default")
@@ -766,9 +778,9 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
 
     only_null_plan = await ds_null.plan_chunks(prep_comment, probe_query=_capture_probe)
     assert "_t_probe" not in seen_probe[0]
-    assert "-- trailing comment\n GROUP BY dt" in seen_probe[0]
+    assert "WHERE active = 1 GROUP BY dt" in seen_probe[0]
     assert len(only_null_plan.chunks) == 1 and only_null_plan.chunks[0].chunk_id == "date_null"
-    assert "-- trailing comment\n) AND (dt IS NULL)" in only_null_plan.chunks[0].sql
+    assert "WHERE (active = 1) AND (dt IS NULL)" in only_null_plan.chunks[0].sql
 
     # stream_chunked_export_rows: probe 异常退回单流 + chunk_wrote_any=False 重试成功 + effective_limit 限流
     attempts = [0]
@@ -834,7 +846,7 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
     # 5. P2-6: ExcelExportExecutor spool_to_disk=False 内存模式 & spool_to_disk=True 异常不留临时文件
     mem_exec = ExcelExportExecutor(
         lambda _p, _c: asyncio.sleep(0, result=(["a", "b"], [[1, 2]])),
-        spool_to_disk=False,
+        write=ExcelWriteConfig(spool_to_disk=False),
     )
     mem_art = await mem_exec.run("m1", {"title": "内存导出"}, ctx, lambda *_a: asyncio.sleep(0))
     assert mem_art.content is not None and mem_art.file_path is None
@@ -847,8 +859,7 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
 
     err_exec = ExcelExportExecutor(
         lambda _p, _c: asyncio.sleep(0, result=(["a", "b"], _boom_rows())),
-        spool_to_disk=True,
-        temp_dir=err_dir,
+        write=ExcelWriteConfig(spool_to_disk=True, temp_dir=err_dir),
     )
     with pytest.raises(RuntimeError, match="写盘流中断"):
         await err_exec.run("e1", {"title": "异常清理"}, ctx, lambda *_a: asyncio.sleep(0))
