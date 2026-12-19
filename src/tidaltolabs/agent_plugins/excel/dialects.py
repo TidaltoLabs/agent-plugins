@@ -12,13 +12,6 @@ _SAFE_CAST_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\(\s*\d+(?:\s*,\s*\d
 _IDENT_SIMPLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SET_OP_KEYWORDS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
 _SELECT_END_KEYWORDS = frozenset({"FROM", "INTO", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH"})
-_LEX_DIALECT_ALIASES: dict[str, str] = {"pg": "postgres", "sr": "starrocks"}
-
-
-def _normalize_lex_dialect(dialect: str | None) -> str:
-    """将常见方言简称（`pg`/`sr`）归一化为 `safe_sql.dialect_lex_flags` 识别的标准名称。"""
-    raw = (dialect or "ansi").strip().lower() or "ansi"
-    return _LEX_DIALECT_ALIASES.get(raw, raw)
 
 
 def _has_embedded_semicolon(sql: str, *, escape_backslash: bool = False, dialect: str = "ansi") -> bool:

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import uuid
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import (
@@ -33,6 +33,7 @@ from tidaltolabs.agent_runtime import (
     ScheduleStore,
     compute_next_cron_run,
 )
+from tidaltolabs.agent_runtime.broker.types import utc_now as _utc_now
 
 from tidaltolabs.agent_plugins._version import __version__
 
@@ -44,10 +45,6 @@ class DeletableScheduleStore(Protocol):
     async def delete_job(self, job_uid: str, *, owner_id: str) -> bool:
         """删除当前用户拥有的指定定时任务；不存在返回 `False`，越权应抛 `PermissionError`。"""
         ...
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _parse_bool_flag(raw: Any) -> bool | None:

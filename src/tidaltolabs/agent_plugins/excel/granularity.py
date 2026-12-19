@@ -8,7 +8,7 @@ from typing import Literal
 
 from tidaltolabs.safe_sql import iter_sql_tokens
 
-from tidaltolabs.agent_plugins.excel.dialects import _normalize_lex_dialect, _skip_leading_ctes
+from tidaltolabs.agent_plugins.excel.dialects import _skip_leading_ctes
 
 ExportGranularity = Literal["probe", "aggregate", "detail", "unknown"]
 
@@ -93,7 +93,7 @@ def _strip_sql_comments_and_literals(
     raw = str(sql or "")
     if not raw:
         return ""
-    eff_dialect = _normalize_lex_dialect(dialect)
+    eff_dialect = (dialect or "ansi").strip().lower() or "ansi"
     bs_override: bool | None = True if dialect is None else None
     parts: list[str] = []
     for tok in iter_sql_tokens(raw, dialect=eff_dialect, backslash_escape=bs_override):
@@ -124,9 +124,10 @@ def _extract_main_query(cleaned_sql: str, *, dialect: str | None = None) -> str:
     """跳过前导 `WITH ... AS (...)` CTE 定义体，定位最外层主查询语句（复用 `dialects._skip_leading_ctes`）。"""
     if _WITH_PREFIX_RE.match(cleaned_sql) is None:
         return cleaned_sql
+    eff_dialect = (dialect or "ansi").strip().lower() or "ansi"
     sig_tokens = [
         tok
-        for tok in iter_sql_tokens(cleaned_sql, dialect=_normalize_lex_dialect(dialect))
+        for tok in iter_sql_tokens(cleaned_sql, dialect=eff_dialect)
         if tok.kind not in {"whitespace", "line_comment", "block_comment"}
     ]
     main_idx = _skip_leading_ctes(sig_tokens, 0)

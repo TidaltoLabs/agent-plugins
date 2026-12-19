@@ -10,8 +10,6 @@ from typing import Any, Literal
 
 from tidaltolabs.safe_sql import dialect_lex_flags, iter_sql_tokens
 
-from tidaltolabs.agent_plugins.excel.dialects import _normalize_lex_dialect
-
 _SAFE_QUAL_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DATETIME_WITH_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}")
@@ -31,10 +29,10 @@ class _DepthToken:
 
 def _resolve_lex_dialect(dialect: str | None, escape_backslash: bool | None) -> tuple[str, bool]:
     """统一解析传给 `iter_sql_tokens` 的方言名与反斜杠转义开关（复用 `safe_sql.dialect_lex_flags`）。"""
-    norm_dialect = _normalize_lex_dialect(dialect)
+    eff_dialect = (dialect or "ansi").strip().lower() or "ansi"
     if escape_backslash is not None:
-        return norm_dialect, bool(escape_backslash)
-    return norm_dialect, dialect_lex_flags(norm_dialect).backslash_escape
+        return eff_dialect, bool(escape_backslash)
+    return eff_dialect, dialect_lex_flags(eff_dialect).backslash_escape
 
 
 def _lex_sql(
