@@ -1,5 +1,7 @@
 # 多轮 HITL 确认骨架 (`hitl_confirm.py`)
 
+> **模块路径说明**：自 `v1.0.0` 起，`HitlDraft`、`HitlDraftStore`、`InMemoryHitlDraftStore` 与 `RedisHitlDraftStore` 已下沉至 **`tidaltolabs.agent_runtime.hitl_store`**，原 `tidaltolabs.agent_plugins.hitl_confirm` 路径在 `1.x` 周期保留为零报错兼容转发垫片。
+
 `hitl_confirm` 提供生产级**多轮人机协同确认闭环**，支撑 `ExcelExportCapability` 与 `ReportCapability` 的交互式预检、0-LLM 表单局部修订（`revise`）、敏感参数服务端隔离及多 Pod 并发幂等防重消费。
 
 ---

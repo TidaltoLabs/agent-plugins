@@ -798,7 +798,8 @@ class RemoteSseEvalRunner:
             stream_json: Mapping[str, Any] | None = body
             try:
                 if self._start_run_path is not None and self._stream_run_path is not None:
-                    start_url = f"{self._base_url}{self._start_run_path}"
+                    start_path = self._start_run_path.format()
+                    start_url = f"{self._base_url}{start_path}"
                     start_resp = await self._request_with_auth_retry("POST", start_url, json_body=body)
                     if start_resp.status_code >= 400:
                         msg = f"HTTP 状态异常: {start_resp.status_code}"

@@ -1,6 +1,6 @@
 # 深度专项报告、后处理与 PDF 渲染 (`report` & `pdf`)
 
-本手册覆盖 `agent-plugins[report]` 四阶段研究报告流水线、CommonMark 结构后处理，以及 `agent-plugins[pdf]` 对接 `tidaltolabs-morphdoc`（`morphdoc-py>=0.1.1`）的高保真 PDF 导出能力。
+本手册覆盖 `agent-plugins[report]` 四阶段研究报告流水线、CommonMark 结构后处理，以及 `agent-plugins[pdf]` 对接 `tidaltolabs-morphdoc`（`tidaltolabs-morphdoc>=0.8.1,<1.0`）的高保真 PDF 导出能力。
 
 ---
 
@@ -58,7 +58,7 @@ flowchart LR
 
 ## 3. PDF 排版渲染客户端 (`pdf/client.py`)
 
-`PdfRenderClient` 底层已统一基于 **`tidaltolabs-morphdoc>=0.1.1`** 封装，清理了早期自研正则与版本反射：
+`PdfRenderClient` 底层已统一基于 **`tidaltolabs-morphdoc>=0.8.1,<1.0`** 封装，清理了早期自研正则与版本反射：
 
 - **`PdfRenderClient` 构造函数**：
   - `base_url: str`, `*, api_key: str | None = None`, `http_client: httpx.AsyncClient | None = None`, `timeout_seconds: float = 60.0`, `max_concurrency: int | None = None`

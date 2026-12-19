@@ -718,6 +718,31 @@ async def test_rc2_envelope_unwrap_rich_sse_and_runner_two_stage() -> None:
     with pytest.raises(ValueError, match="stream_run_path"):
         RemoteSseEvalRunner("https://env.local", stream_run_path="/runs/{unknown}/stream")
 
+    # 校验 RemoteSseEvalRunner 对 {{literal}} 转义花括号与 RemoteHttpSseEvalTransport 对称解码
+    lit_seen: list[str] = []
+
+    def _lit_handler(req: httpx.Request) -> httpx.Response:
+        lit_seen.append(str(req.url.path))
+        if req.method == "POST":
+            return httpx.Response(200, json={"run_id": "r_lit"})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='event: done\ndata: {"seq":1,"finishReason":"stop","usage":{}}\n\n',
+        )
+
+    lit_hc = httpx.AsyncClient(transport=httpx.MockTransport(_lit_handler))
+    lit_runner = RemoteSseEvalRunner(
+        "https://env.local",
+        http_client=lit_hc,
+        start_run_path="/runs/{{v1}}",
+        stream_run_path="/runs/{run_id}/stream",
+    )
+    lit_rep = await lit_runner.run([EvalCase(case_id="lit1", prompt="hi", mode="data")])
+    await lit_hc.aclose()
+    assert lit_rep.passed == 1
+    assert lit_seen == ["/runs/{v1}", "/runs/r_lit/stream"]
+
     # 验证两段式 {conversation_uid} + {run_id} 以及 {task_uid} 下载模板均端到端生效
     seen_urls: list[str] = []
 

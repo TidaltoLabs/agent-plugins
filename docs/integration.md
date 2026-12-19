@@ -12,7 +12,7 @@ flowchart LR
     AC["agent-core (Capability / Hook / AsyncExecutionHandler)"]
     AR["agent-runtime (Redis / Store / AsyncJobManager / ScheduleRunner)"]
     AL["agent-llm (LlmRouter / run_judgment)"]
-    MK["markdown-kit (tidaltolabs-morphdoc>=0.1.1)"]
+    MK["markdown-kit (tidaltolabs-morphdoc>=0.8.1,<1.0)"]
     PL["agent-plugins (8 大 extras)"]
 
     PL -- "挂载" --> AC
@@ -40,7 +40,7 @@ flowchart LR
 
 ### 2.3 `report` + `pdf` <-> `tidaltolabs-morphdoc`
 
-- `PdfRenderClient` 已依赖 `tidaltolabs-morphdoc>=0.1.1`，默认开启 `strip_loopback_assets=True`，使用 `tidaltolabs.morphdoc.strip_loopback_assets` 状态机直接净化预览 HTML；
+- `PdfRenderClient` 已依赖 `tidaltolabs-morphdoc>=0.8.1,<1.0`，默认开启 `strip_loopback_assets=True`，使用 `tidaltolabs.morphdoc.strip_loopback_assets` 状态机直接净化预览 HTML；
 - 若业务需要固定公文规范，直接在初始化 `PdfRenderClient(base_url, locked_theme=...)` 与 `ReportPlanHitlSpec(locked_theme=..., locked_output_format=...)` 时锁死即可。
 
 ### 2.4 `safety` / `gateway` <-> `agent-llm` / `agent-runtime`

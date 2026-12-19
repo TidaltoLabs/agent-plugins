@@ -1,5 +1,7 @@
 # 定时调度与全链路自动化评测 (`scheduler` & `eval`)
 
+> **包路径说明**：自 `v1.0.0` 起，评测套件已拆分为独立包 **`tidaltolabs-agent-eval`**（导入路径 `tidaltolabs.agent_eval`，零 `agent-runtime` 硬依赖），原 `tidaltolabs.agent_plugins.eval` 在 `1.x` 周期保留为兼容转发垫片。
+
 本手册介绍无头定时执行插件以及覆盖单元规则、LLM 裁判、异步多轮产物校验、基线回归比对和 AST 架构边界扫描的 `eval` 全家桶。
 
 ---
