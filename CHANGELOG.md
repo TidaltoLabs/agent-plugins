@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0] - 2026-12-21
+
+### 正式版切正说明（GA）
+- 经两大生产业务宿主（`huanxi-menagement` 与 `big-data-project`）基于 `v1.2.0-rc.3` 联合复验并签字 **`Go for v1.2.0 GA`**，且通过 `agent-kit` `R07` 终局深度自审与三轮双路红队复审（**`PASS · 0 P0 / 0 P1`**），与 `v1.2.0-rc.3` **零业务逻辑差异**锁步切正发布正式版 `1.2.0`（全 2 包）。
+- 汇总 `v1.2.0-rc.1 ~ rc.3` 核心演进：非 runtime 19+ 模块严格零 `agent_runtime` 与零 `safe_sql` 渗漏、`SingleAsyncDispatchPerTurnHook` 跨步释放（对接 `AgentContext.step`）、`AsyncTaskDeliveryCardBridge` 并发锁/全终态互斥单调保护/延迟记忆、`excel/granularity.py` `sql_profile`、`ReportFastRouteHook` 双语 `_i18n`、`agent-eval` `revise` 修复与 `GoldenEvalRunner` `RichTelemetryBuffer`、共享黄金夹具与 `evidence.py`、正式版 Release Notes 去除 `--prerelease=allow` 与精确边界校验。
+
 ## [1.2.0-rc.3] - 2026-12-21
 
 ### 修复与加固

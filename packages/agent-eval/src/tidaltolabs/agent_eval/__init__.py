@@ -105,7 +105,7 @@ from tidaltolabs.agent_eval.trace import (
     summarize_trace_events,
 )
 
-__version__ = "1.2.0rc3"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
