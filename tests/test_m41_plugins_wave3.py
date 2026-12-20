@@ -339,7 +339,7 @@ async def test_bilingual_async_sink_safety_gateway_report_executor_and_hitl_hook
 
     # 若 TurnState 携带 prompt_catalog（agent-core>=1.2.0rc1），未显式绑定时也自动切换
     if hasattr(t_state, "prompt_catalog"):
-        t_state.prompt_catalog = _FakePromptCatalog("en")  # type: ignore[assignment]
+        t_state.prompt_catalog = _FakePromptCatalog("en")
         auto_rec = GatewayQuotaReconciler(guard, block_on_over_limit=True)
         with pytest.raises(Exception, match="Daily conversation quota reached"):
             await auto_rec.reconcile(t_state)

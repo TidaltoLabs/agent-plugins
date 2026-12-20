@@ -16,6 +16,7 @@ import pytest
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
+    DefaultZhPromptCatalog,
     HitlResolution,
     ModeSpec,
     TurnInput,
@@ -137,7 +138,7 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
         return ["订单号", "金额"], [["001", Decimal("12.34")]]
 
     draft_store = InMemoryHitlDraftStore()
-    app = AgentRuntimeApp(llm=_build_router(handler))
+    app = AgentRuntimeApp(llm=_build_router(handler), prompt_catalog=DefaultZhPromptCatalog())
     app.register_mode(ModeSpec(name="data", system_prompt="sys"))
     ExcelExportCapability(
         _fetcher,
