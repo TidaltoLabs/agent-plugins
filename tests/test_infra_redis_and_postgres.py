@@ -93,9 +93,9 @@ def _make_ctx(user_id: str = "u_owner", conversation_uid: str = "conv_1", mode: 
 @pytest.mark.asyncio
 async def test_infra_redis_quota_lua_concurrency_idempotency_and_isolation() -> None:
     """验证真 Redis 7 上 `RedisQuotaStoreAdapter` Lua 原子扣减：并发超额拦截、幂等重放不双扣与多用户/日隔离。"""
-    import redis.asyncio as aioredis
-
     url = _get_redis_url()
+    import redis.asyncio as aioredis  # type: ignore[import-not-found]
+
     prefix = f"m33e_quota_{uuid.uuid4().hex[:10]}"
     client = aioredis.from_url(url, decode_responses=False)
     try:
@@ -178,9 +178,9 @@ async def test_infra_redis_quota_lua_concurrency_idempotency_and_isolation() -> 
 @pytest.mark.asyncio
 async def test_infra_redis_hitl_lua_concurrency_ttl_and_ownership() -> None:
     """验证真 Redis 7 上 `RedisHitlDraftStore` 5-ARGV Lua 与 `MultiRoundHitlConfirmHook` 并发竞态、TTL 与属主隔离。"""
+    url = _get_redis_url()
     import redis.asyncio as aioredis
 
-    url = _get_redis_url()
     prefix = f"m33e_hitl_{uuid.uuid4().hex[:10]}:"
     client = aioredis.from_url(url, decode_responses=False)
     try:
@@ -334,9 +334,9 @@ async def test_infra_redis_hitl_lua_concurrency_ttl_and_ownership() -> None:
 @pytest.mark.asyncio
 async def test_infra_postgres_dialect_chunker_and_exists_probe() -> None:
     """验证真 PostgreSQL 16 上 `PostgresDialectAdapter` 与 `excel/chunker.py` 的全链路分块与探测。"""
-    import asyncpg  # type: ignore[import-untyped]
-
     dsn = _get_postgres_dsn()
+    import asyncpg  # type: ignore[import-not-found]
+
     schema = f"m33e_infra_{uuid.uuid4().hex[:10]}"
     table = f"{schema}.sales_orders"
     conn = await asyncpg.connect(dsn=dsn)

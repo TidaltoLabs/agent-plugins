@@ -37,7 +37,7 @@ _LEADING_WS_ST = st.text(alphabet=_LEADING_WS_FOR_FORMULA, min_size=0, max_size=
 _FORMULA_TRIGGER_ST = st.sampled_from(list(_FORMULA_TRIGGERS))
 _DANGEROUS_PREFIX_ST = st.sampled_from(list(_FORMULA_PREFIXES))
 _SQL_TEXT_FRAGMENT_ST = st.text(
-    alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters=("\x00", ";", "'", "\\", "\n", "\r")),
+    alphabet=st.characters(blacklist_categories=["Cs"], blacklist_characters=("\x00", ";", "'", "\\", "\n", "\r")),
     min_size=0,
     max_size=20,
 )
@@ -56,7 +56,7 @@ _EQ_RE = re.compile(r"dt = '(\d{4}-\d{2}-\d{2})'")
         _DANGEROUS_PREFIX_ST,
         st.tuples(_LEADING_WS_ST, _FORMULA_TRIGGER_ST).map(lambda pair: pair[0] + pair[1]),
     ),
-    body=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), min_size=0, max_size=40),
+    body=st.text(alphabet=st.characters(blacklist_categories=["Cs"]), min_size=0, max_size=40),
 )
 def test_formula_injection_always_neutralized(prefix: str, body: str) -> None:
     """任意危险触发前缀或前导空白隐藏触发符的 Unicode 文本必被前置单引号中和且保留原文。"""
@@ -78,7 +78,7 @@ def test_formula_injection_always_neutralized(prefix: str, body: str) -> None:
 
 @settings(max_examples=120, deadline=None)
 @given(
-    text=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), min_size=0, max_size=40).filter(
+    text=st.text(alphabet=st.characters(blacklist_categories=["Cs"]), min_size=0, max_size=40).filter(
         lambda s: not s.startswith(_FORMULA_PREFIXES)
         and not s.lstrip(_LEADING_WS_FOR_FORMULA).startswith(_FORMULA_TRIGGERS)
     )
@@ -248,7 +248,7 @@ def test_date_range_chunk_boundaries_monotonic_disjoint_and_complete(
     max_day = max(input_day_counts)
     total_rows = null_count + sum(input_day_counts.values())
 
-    probe_rows = [(d.isoformat(), c) for d, c in sorted(input_day_counts.items())]
+    probe_rows: list[tuple[str | None, int]] = [(d.isoformat(), c) for d, c in sorted(input_day_counts.items())]
     if null_count > 0:
         probe_rows.append((None, null_count))
 
