@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from tidaltolabs.safe_sql import iter_sql_tokens
 
-from tidaltolabs.agent_plugins.excel.dialects import _skip_leading_ctes
+from tidaltolabs.agent_plugins.excel.dialects import _skip_leading_ctes, resolve_dialect_adapter
 
 ExportGranularity = Literal["probe", "aggregate", "detail", "unknown"]
 
@@ -80,21 +80,32 @@ _META_PROBE_RE = re.compile(r"^\s*(?:show|describe|desc|explain)\b", re.IGNORECA
 _TABLE_REF_RE = re.compile(r"\b(?:from|join)\s+([`\"'\w\.]+)", re.IGNORECASE)
 
 
+def _resolve_effective_dialect(dialect: str | None, sql_profile: Any) -> str | None:
+    """按显式 `dialect` 优先、`sql_profile` 其次的顺序解析标准方言名（零 `agent_runtime` 硬依赖）。"""
+    if dialect is not None and str(dialect).strip():
+        return resolve_dialect_adapter(dialect).safe_sql_dialect
+    if sql_profile is not None:
+        return resolve_dialect_adapter(sql_profile).safe_sql_dialect
+    return None
+
+
 def _strip_sql_comments_and_literals(
     sql: str,
     *,
     dialect: str | None = None,
+    sql_profile: Any = None,
 ) -> str:
     """复用 `safe_sql.iter_sql_tokens` 单趟词法脱敏字符串字面量并剥离单行/块注释。
 
-    未显式指定 `dialect` 时按宽松启发式开启 `backslash_escape=True`，
+    未显式指定 `dialect` 与 `sql_profile` 时按宽松启发式开启 `backslash_escape=True`，
     避免 MySQL / StarRocks / Doris 等方言中的 `\\'` 转义引号截断后误识别关键字。
     """
     raw = str(sql or "")
     if not raw:
         return ""
-    eff_dialect = (dialect or "ansi").strip().lower() or "ansi"
-    bs_override: bool | None = True if dialect is None else None
+    resolved = _resolve_effective_dialect(dialect, sql_profile)
+    eff_dialect = resolved or "ansi"
+    bs_override: bool | None = True if resolved is None else None
     parts: list[str] = []
     for tok in iter_sql_tokens(raw, dialect=eff_dialect, backslash_escape=bs_override):
         if tok.kind in {"string", "dollar_string"}:
@@ -120,11 +131,17 @@ def _find_matching_paren(text: str, open_idx: int) -> int:
     return -1
 
 
-def _extract_main_query(cleaned_sql: str, *, dialect: str | None = None) -> str:
+def _extract_main_query(
+    cleaned_sql: str,
+    *,
+    dialect: str | None = None,
+    sql_profile: Any = None,
+) -> str:
     """跳过前导 `WITH ... AS (...)` CTE 定义体，定位最外层主查询语句（复用 `dialects._skip_leading_ctes`）。"""
     if _WITH_PREFIX_RE.match(cleaned_sql) is None:
         return cleaned_sql
-    eff_dialect = (dialect or "ansi").strip().lower() or "ansi"
+    resolved = _resolve_effective_dialect(dialect, sql_profile)
+    eff_dialect = resolved or "ansi"
     sig_tokens = [
         tok
         for tok in iter_sql_tokens(cleaned_sql, dialect=eff_dialect)
@@ -220,17 +237,23 @@ def classify_sql_granularity(
     row_count: int | None = None,
     columns: Sequence[str] = (),
     dialect: str | None = None,
+    sql_profile: Any = None,
 ) -> ExportGranularity:
-    """基于括号深度与 CTE 作用域感知的语法分析判定 SQL 粒度（probe / aggregate / detail / unknown）。"""
+    """基于括号深度与 CTE 作用域感知的语法分析判定 SQL 粒度（probe / aggregate / detail / unknown）。
+
+    支持通过 `dialect` 或 `sql_profile`（`SafeSqlProfile` / `SqlDialectAdapter`）解析目标方言词法规则，
+    显式 `dialect` 优先级高于 `sql_profile`。
+    """
     _ = columns
-    cleaned = _strip_sql_comments_and_literals(sql, dialect=dialect)
+    resolved_dialect = _resolve_effective_dialect(dialect, sql_profile)
+    cleaned = _strip_sql_comments_and_literals(sql, dialect=resolved_dialect)
     if not cleaned:
         return "unknown"
 
     if _META_PROBE_RE.match(cleaned):
         return "probe"
 
-    main_sql = _extract_main_query(cleaned, dialect=dialect)
+    main_sql = _extract_main_query(cleaned, dialect=resolved_dialect)
     depth0_sql = _mask_nested_parens(main_sql)
 
     sel_match = _SELECT_WORD_RE.search(depth0_sql)

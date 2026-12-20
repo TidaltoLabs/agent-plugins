@@ -2,6 +2,17 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0-rc.3] - 2026-12-21
+
+### 修复与加固
+- **`tidaltolabs-agent-plugins`【P1-12】`SingleAsyncDispatchPerTurnHook` 跨步防死锁（`dispatch.py`）**：在 `ctx.extras` 中同步记录 `inflight_step`；`before_tool` / `has_inflight` 检测到步号变化时自动清理上一步残留的过期 in-flight 占位，既保同一步内并发防重，又杜绝后续 Hook 短路或同批 `ToolPauseHitl` 跳过 `after_tool` 导致的跨步重试死锁。
+- **`tidaltolabs-agent-plugins`【P1-13】`AsyncTaskDeliveryCardBridge` 并发锁与终态单调保护（`im/delivery.py`）**：复用引用计数自动回收的 `_KeyedAsyncLockPool` 按 `task_uid` 序列化 `on_task_created` / `on_task_updated`，并加入终态单调守卫（已达 `succeeded` / `failed` / `cancelled` / `expired` 后，迟到的非终态 `queued`/`running` 或重放 `on_task_created` 不再回滚覆盖卡片）。
+- **`tidaltolabs-agent-plugins`【P2】`excel/granularity.py` 支持 `sql_profile`**：`_strip_sql_comments_and_literals`、`_extract_main_query`、`classify_sql_granularity` 增加可选 `sql_profile: Any = None` 参数并经 `resolve_dialect_adapter` 解析（显式 `dialect` 优先，保持零 `agent_runtime` 硬依赖）。
+- **`tidaltolabs-agent-plugins`【P2】`ReportFastRouteHook` 接入双语 `_i18n`（`report/hooks.py` / `_i18n.py`）**：补齐 `report.fast_route_title` / `report.fast_route_reply` 中英词条并支持 `locale` 与 `bind_prompt_catalog`，默认维持简体中文兼容，挂载英文 `AgentKitProfile` / `PromptCatalog` 后自动切英文。
+- **`tidaltolabs-agent-eval`【P2】`GoldenEvalRunner._run_one` 接入 `RichTelemetryBuffer`（`runner.py`）**：与 `RemoteSseEvalRunner._run_one` 对齐，实时观察富载荷事件帧并在 `done.telemetry` 缺失字段时以深拷贝 `setdefault` 回填。
+- **发布校验【P1-9 / P2-1】（`.github/scripts/release_check.py`）**：收紧 CHANGELOG 节标题正则边界防 `1.2.0` 误匹配 `## [1.2.0-rc.2]`；补校验 `agent_plugins/_version.py` 与 `agent_eval/__init__.py` `__version__` 锁步一致；仅预发布 tag 附加 `--prerelease=allow`。
+- **版本同步**：双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）锁步升版至 `1.2.0rc3`（内部 `eval`/`all`/`dev` 对 `tidaltolabs-agent-eval` 互引升至 `>=1.2.0rc3,<2.0`，外部上游暂维持 `>=1.2.0rc2,<2.0`）。
+
 ## [1.2.0-rc.2] - 2026-12-21
 
 ### 版本同步

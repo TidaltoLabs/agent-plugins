@@ -727,3 +727,212 @@ def test_redteam_p1_shared_renderer_isolation_ui_prebind_and_dialect_type_error(
         resolve_dialect_adapter(object())
     with pytest.raises(TypeError, match="不支持的 SQL 方言参数类型"):
         resolve_dialect_adapter(types.SimpleNamespace(dialect=123))
+
+
+@pytest.mark.asyncio
+async def test_rc3_dispatch_stale_inflight_step_release() -> None:
+    """【P1-12】同一步并发仍拦截；跳过 after_tool 进入下一步后自动清理过期占位防死锁。"""
+    import asyncio
+
+    mode = ModeSpec(name="default", description="", system_prompt="sys")
+    ctx = _make_ctx()
+    # 兼容 agent-core rc.2（未声明 step 字段）与后续版本，动态写入步号验证跨步清理
+    ctx_dyn: Any = ctx
+    ctx_dyn.step = 1
+    hook = SingleAsyncDispatchPerTurnHook(
+        config=SingleAsyncDispatchConfig(
+            task_kind="deep_report",
+            tool_names=("delegate_deep_report",),
+            modes=("default",),
+        )
+    )
+    c1 = ToolCallRequest(call_id="step1_c1", name="delegate_deep_report", arguments={})
+    c2 = ToolCallRequest(call_id="step1_c2", name="delegate_deep_report", arguments={})
+
+    # 同一步内并发调用仅放行 1 个
+    v1, v2 = await asyncio.gather(
+        hook.before_tool(c1, None, mode, ctx),
+        hook.before_tool(c2, None, mode, ctx),
+    )
+    assert sum(isinstance(v, ToolProceed) for v in (v1, v2)) == 1
+    assert sum(isinstance(v, ToolShortCircuitErr) for v in (v1, v2)) == 1
+    assert hook.has_inflight(ctx)
+    assert ctx.extras[hook._inflight_step_key] == 1
+
+    # 模拟后续 Hook 短路或同批 ToolPauseHitl 跳过 after_tool，直接进入 step=2
+    ctx_dyn.step = 2
+    assert not hook.has_inflight(ctx)
+    assert hook._inflight_key not in ctx.extras
+    assert hook._inflight_step_key not in ctx.extras
+
+    c3 = ToolCallRequest(call_id="step2_c3", name="delegate_deep_report", arguments={})
+    assert isinstance(await hook.before_tool(c3, None, mode, ctx), ToolProceed)
+    await hook.after_tool(c3, ToolResult(ok=True, text="ok", data={"taskUid": "rpt_s2"}), None, mode, ctx)
+    assert hook.is_dispatched(ctx)
+    assert hook._inflight_key not in ctx.extras
+    assert hook._inflight_step_key not in ctx.extras
+
+
+@pytest.mark.asyncio
+async def test_rc3_delivery_concurrent_lock_and_terminal_monotonic_guard() -> None:
+    """【P1-13】并发 create/update 仅发 1 张卡且锁池自动回收；终态单调保护防回滚覆盖。"""
+    import asyncio
+
+    sent: list[dict[str, Any]] = []
+    patched: list[tuple[str, dict[str, Any]]] = []
+
+    async def _send(card: Any) -> str:
+        await asyncio.sleep(0.01)
+        sent.append(card)
+        return f"card_{len(sent)}"
+
+    async def _patch(mid: str, card: Any) -> bool:
+        await asyncio.sleep(0.005)
+        patched.append((mid, card))
+        return True
+
+    bridge = AsyncTaskDeliveryCardBridge(FeishuTaskDeliveryCardRenderer(), _send, _patch)
+    r1, r2 = await asyncio.gather(
+        bridge.on_task_created({"taskUid": "t_conc", "title": "并发任务", "status": "queued"}),
+        bridge.on_task_updated({"taskUid": "t_conc", "status": "running", "progressPct": 40}),
+    )
+    assert r1 == "card_1" and r2 == "card_1"
+    assert len(sent) == 1
+    assert len(patched) == 1
+    # 锁释放后引用计数归零自动回收，避免内存膨胀
+    assert len(bridge._lock_pool._locks) == 0
+
+    # 覆盖全部终态：succeeded / failed / cancelled / expired
+    for terminal_status in ("succeeded", "failed", "cancelled", "expired"):
+        uid = f"t_{terminal_status}"
+        sent_before = len(sent)
+        patched_before = len(patched)
+        mid = await bridge.on_task_created({"taskUid": uid, "title": uid, "status": "queued"})
+        assert mid is not None
+        assert await bridge.on_task_updated({"taskUid": uid, "status": terminal_status}) == mid
+        sent_after_term = len(sent)
+        patched_after_term = len(patched)
+
+        # 迟到的非终态 queued / running 与重放 on_task_created 均不得回滚覆盖终态卡片
+        assert await bridge.on_task_updated({"taskUid": uid, "status": "queued"}) == mid
+        assert await bridge.on_task_updated({"taskUid": uid, "status": "running", "progressPct": 10}) == mid
+        assert await bridge.on_task_created({"taskUid": uid, "title": "stale", "status": "queued"}) == mid
+        assert len(sent) == sent_after_term
+        assert len(patched) == patched_after_term
+        assert sent_after_term == sent_before + 1
+        assert patched_after_term == patched_before + 1
+
+    # 同终态补充产物 URL 仍允许更新
+    assert (
+        await bridge.on_task_updated(
+            {
+                "taskUid": "t_succeeded",
+                "status": "succeeded",
+                "artifact": {"filename": "out.pdf", "downloadUrl": "https://example.com/out.pdf"},
+            }
+        )
+        == bridge.get_card_message_id("t_succeeded")
+    )
+    assert any(el.get("tag") == "button" for el in patched[-1][1]["body"]["elements"])
+
+    # 跨终态互覆拦截：succeeded 后迟到 failed / cancelled / expired 均被忽略
+    succ_mid = bridge.get_card_message_id("t_succeeded")
+    sent_snap, patched_snap = len(sent), len(patched)
+    for late_status in ("failed", "cancelled", "expired"):
+        assert await bridge.on_task_updated({"taskUid": "t_succeeded", "status": late_status}) == succ_mid
+    assert len(sent) == sent_snap and len(patched) == patched_snap
+
+    # 跨终态互覆拦截：failed 后迟到 succeeded / cancelled / expired 均被忽略
+    fail_mid = bridge.get_card_message_id("t_failed")
+    for late_status in ("succeeded", "cancelled", "expired"):
+        assert await bridge.on_task_updated({"taskUid": "t_failed", "status": late_status}) == fail_mid
+    assert len(sent) == sent_snap and len(patched) == patched_snap
+
+    # expired 后迟到 failed 同样被忽略
+    exp_mid = bridge.get_card_message_id("t_expired")
+    assert await bridge.on_task_updated({"taskUid": "t_expired", "status": "failed"}) == exp_mid
+    assert len(sent) == sent_snap and len(patched) == patched_snap
+
+    # 首次 on_task_created 带终态且 _send_card_fn 返回 None 失败时，不锁死后续重试发卡
+    fail_first = {"flag": True}
+
+    async def _send_flaky(card: Any) -> str | None:
+        if fail_first["flag"]:
+            fail_first["flag"] = False
+            return None
+        sent.append(card)
+        return f"card_{len(sent)}"
+
+    retry_bridge = AsyncTaskDeliveryCardBridge(FeishuTaskDeliveryCardRenderer(), _send_flaky, _patch)
+    first_try = await retry_bridge.on_task_created({"taskUid": "t_retry", "title": "终态重试", "status": "succeeded"})
+    assert first_try is None
+    assert retry_bridge.get_card_message_id("t_retry") is None
+    retry_mid = await retry_bridge.on_task_created({"taskUid": "t_retry", "title": "终态重试", "status": "succeeded"})
+    assert retry_mid is not None and retry_bridge.get_card_message_id("t_retry") == retry_mid
+    assert len(bridge._lock_pool._locks) == 0
+
+
+def test_rc3_granularity_sql_profile_support() -> None:
+    """【P2】classify_sql_granularity 与内部辅助支持 sql_profile，且显式 dialect 优先。"""
+    from tidaltolabs.agent_plugins.excel.granularity import (
+        _extract_main_query,
+        _strip_sql_comments_and_literals,
+        classify_sql_granularity,
+    )
+
+    assert classify_sql_granularity("SELECT id FROM t # GROUP BY x", sql_profile=_FakeSqlProfile("mysql")) == "detail"
+    assert (
+        classify_sql_granularity("SELECT $$GROUP BY x$$ AS s FROM t", sql_profile=_FakeSqlProfile("postgres"))
+        == "detail"
+    )
+    assert (
+        classify_sql_granularity("SELECT $$GROUP BY x$$ AS s FROM t", sql_profile=PostgresDialectAdapter()) == "detail"
+    )
+    # 显式 dialect 优先级高于 sql_profile
+    assert (
+        classify_sql_granularity(
+            "SELECT id FROM t # GROUP BY x",
+            dialect="mysql",
+            sql_profile=_FakeSqlProfile("postgres"),
+        )
+        == "detail"
+    )
+    assert "GROUP BY" not in _strip_sql_comments_and_literals(
+        "SELECT $$GROUP BY x$$ FROM t", sql_profile=_FakeSqlProfile("pg")
+    )
+    assert _extract_main_query(
+        "WITH c AS (SELECT 1) SELECT id FROM c",
+        sql_profile=_FakeSqlProfile("pg"),
+    ).upper().startswith("SELECT ID")
+
+
+@pytest.mark.asyncio
+async def test_rc3_report_fast_route_i18n_binding() -> None:
+    """【P2】ReportFastRouteHook 默认中文兼容，挂载英文 AgentKitProfile 自动切英文。"""
+    from tidaltolabs.agent_core.hooks import RouteDispatchAsync
+
+    from tidaltolabs.agent_plugins.report.hooks import ReportFastRouteHook
+
+    mode = ModeSpec(name="default", description="", system_prompt="sys")
+    ctx = _make_ctx()
+    turn = TurnInput(message="生成专项报告：Q4 经营复盘", mode="default")
+
+    zh_hook = ReportFastRouteHook()
+    zh_verdict = await zh_hook.route(turn, mode, ctx)
+    assert isinstance(zh_verdict, RouteDispatchAsync)
+    assert zh_verdict.payload["title"] == "生成专项报告：Q4 经营复盘专项报告"
+    assert zh_verdict.immediate_reply == "已为您发起异步深度专项报告生成任务，完成后卡片将自动呈现在对话中。"
+
+    en_hook = ReportFastRouteHook()
+    en_hook.bind_prompt_catalog(_FakeAgentKitProfile("en"))
+    en_verdict = await en_hook.route(turn, mode, _make_ctx())
+    assert isinstance(en_verdict, RouteDispatchAsync)
+    assert en_verdict.payload["title"] == "生成专项报告：Q4 经营复盘 Report"
+    assert "asynchronous deep report task" in (en_verdict.immediate_reply or "")
+
+    # 显式 locale="zh" 不被英文目录覆写
+    pinned_zh = ReportFastRouteHook(locale="zh")
+    pinned_zh.bind_prompt_catalog(_FakeAgentKitProfile("en"))
+    pinned_verdict = await pinned_zh.route(turn, mode, _make_ctx())
+    assert isinstance(pinned_verdict, RouteDispatchAsync)
+    assert pinned_verdict.payload["title"].endswith("专项报告")

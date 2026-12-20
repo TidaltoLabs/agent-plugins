@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import math
@@ -22,6 +23,7 @@ from tidaltolabs.agent_plugins._i18n import (
     get_plugin_message,
     resolve_plugin_locale,
 )
+from tidaltolabs.agent_plugins.hitl_config import _KeyedAsyncLockPool
 from tidaltolabs.agent_plugins.im.feishu import escape_feishu_markdown, neutralize_card_contents
 from tidaltolabs.agent_plugins.im.sink import PatchCardFn, SendCardFn
 
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 DeliveryCardPhase = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 CardT_co = TypeVar("CardT_co", covariant=True)
+_TERMINAL_PHASES: frozenset[DeliveryCardPhase] = frozenset({"succeeded", "failed", "cancelled"})
 
 _HEADER_TEMPLATES: dict[DeliveryCardPhase, str] = {
     "queued": "blue",
@@ -205,6 +208,7 @@ class AsyncTaskDeliveryCardBridge:
         self._locale: PluginLocale = explicit or "zh"
         self._card_ids: dict[str, str] = task_card_ids if task_card_ids is not None else {}
         self._task_meta: dict[str, dict[str, Any]] = {}
+        self._lock_pool = _KeyedAsyncLockPool()
 
     def bind_prompt_catalog(self, catalog: Any) -> None:
         """在未显式指定 `locale` 时自动跟随控制平面的 `PromptCatalog`（浅拷贝 renderer 防污染）。"""
@@ -281,6 +285,13 @@ class AsyncTaskDeliveryCardBridge:
             "metadata": dict(view.metadata),
         }
 
+    def _is_terminal_task(self, task_uid: str) -> bool:
+        """判断指定 `task_uid` 是否已到达终态（succeeded / failed / cancelled，含 expired 映射）。"""
+        prev = self._task_meta.get(task_uid)
+        if not prev:
+            return False
+        return _normalize_phase(str(prev.get("status") or "")) in _TERMINAL_PHASES
+
     def get_card_message_id(self, task_uid: str) -> str | None:
         """返回指定 `task_uid` 已关联的 IM 卡片消息 ID（不存在时返回 `None`）。"""
         return self._card_ids.get(task_uid)
@@ -289,79 +300,127 @@ class AsyncTaskDeliveryCardBridge:
         self,
         payload: AsyncTaskCreatedPayload | Mapping[str, Any],
     ) -> str | None:
-        """消费 `async_task_created` 载荷并发送初始异步任务卡片（同 `task_uid` 重复调用幂等 PATCH）。"""
+        """消费 `async_task_created` 载荷并发送初始异步任务卡片（per-`task_uid` 串行且终态单调防回滚）。"""
         try:
             data = _payload_to_mapping(payload)
             task_uid = str(data.get("taskUid") or data.get("task_uid") or "")
-            existing_id = self._card_ids.get(task_uid) if task_uid else None
-            view = self._build_view(data, prev=self._task_meta.get(task_uid) if existing_id else None)
-            self._remember_view(view)
-            card = self._renderer.render_task_card(view)
         except Exception:
             logger.warning("[im_delivery] 构建异步任务创建卡片失败（Fail-Open）", exc_info=True)
             return None
 
-        if existing_id:
-            if self._patch_card_fn is not None:
-                try:
-                    await self._patch_card_fn(existing_id, card)
-                except Exception:
-                    logger.warning(
-                        "[im_delivery] 重复创建事件 PATCH 卡片失败（Fail-Open，保持幂等不重发）："
-                        "task_uid=%s message_id=%s",
-                        view.task_uid,
-                        existing_id,
-                        exc_info=True,
-                    )
-            return existing_id
+        lock_ctx = self._lock_pool.acquire(task_uid) if task_uid else contextlib.nullcontext()
+        async with lock_ctx:
+            existing_id = self._card_ids.get(task_uid) if task_uid else None
+            if task_uid and self._is_terminal_task(task_uid):
+                logger.debug(
+                    "[im_delivery] 任务已达终态，忽略重放的创建事件以防卡片回滚：task_uid=%s",
+                    task_uid,
+                )
+                return existing_id
 
-        try:
-            msg_id = await self._send_card_fn(card)
-        except Exception:
-            logger.warning("[im_delivery] 创建异步任务卡片失败（Fail-Open）：task_uid=%s", view.task_uid, exc_info=True)
-            return None
-        if msg_id and view.task_uid:
-            self._card_ids[view.task_uid] = msg_id
-        return msg_id
+            try:
+                view = self._build_view(data, prev=self._task_meta.get(task_uid) if existing_id else None)
+                card = self._renderer.render_task_card(view)
+            except Exception:
+                logger.warning("[im_delivery] 构建异步任务创建卡片失败（Fail-Open）", exc_info=True)
+                return None
+
+            if existing_id:
+                self._remember_view(view)
+                if self._patch_card_fn is not None:
+                    try:
+                        await self._patch_card_fn(existing_id, card)
+                    except Exception:
+                        logger.warning(
+                            "[im_delivery] 重复创建事件 PATCH 卡片失败（Fail-Open，保持幂等不重发）："
+                            "task_uid=%s message_id=%s",
+                            view.task_uid,
+                            existing_id,
+                            exc_info=True,
+                        )
+                return existing_id
+
+            try:
+                msg_id = await self._send_card_fn(card)
+            except Exception:
+                logger.warning(
+                    "[im_delivery] 创建异步任务卡片失败（Fail-Open）：task_uid=%s", view.task_uid, exc_info=True
+                )
+                return None
+            if msg_id:
+                self._remember_view(view)
+                if view.task_uid:
+                    self._card_ids[view.task_uid] = msg_id
+            return msg_id
 
     async def on_task_updated(
         self,
         payload: AsyncTaskUpdatedPayload | Mapping[str, Any],
     ) -> str | None:
-        """消费 `async_task_updated` 载荷；优先原地 PATCH 既有卡片，失败或无卡时降级新发。"""
+        """消费 `async_task_updated` 载荷；按 `task_uid` 串行且终态单调保护，优先原地 PATCH 既有卡片。"""
         try:
             data = _payload_to_mapping(payload)
             task_uid = str(data.get("taskUid") or data.get("task_uid") or "")
-            view = self._build_view(data, prev=self._task_meta.get(task_uid))
-            self._remember_view(view)
-            card = self._renderer.render_task_card(view)
         except Exception:
             logger.warning("[im_delivery] 构建异步任务更新卡片失败（Fail-Open）", exc_info=True)
             return None
 
-        existing_id = self._card_ids.get(view.task_uid)
-        if existing_id and self._patch_card_fn is not None:
+        lock_ctx = self._lock_pool.acquire(task_uid) if task_uid else contextlib.nullcontext()
+        async with lock_ctx:
+            prev = self._task_meta.get(task_uid) if task_uid else None
+            if task_uid and prev:
+                prev_raw_status = str(prev.get("status") or "").strip().lower()
+                prev_phase = _normalize_phase(prev_raw_status)
+                if prev_phase in _TERMINAL_PHASES:
+                    incoming_status = str(data.get("status") or prev.get("status") or "queued")
+                    incoming_raw_status = incoming_status.strip().lower()
+                    incoming_phase = _normalize_phase(incoming_status)
+                    is_failed_expired_conflict = (
+                        prev_raw_status in {"failed", "expired"}
+                        and incoming_raw_status in {"failed", "expired"}
+                        and incoming_raw_status != prev_raw_status
+                    )
+                    if incoming_phase != prev_phase or is_failed_expired_conflict:
+                        logger.debug(
+                            "[im_delivery] 任务已达终态，忽略回滚或跨终态更新以防卡片覆盖："
+                            "task_uid=%s prev=%s incoming=%s",
+                            task_uid,
+                            prev_raw_status,
+                            incoming_raw_status,
+                        )
+                        return self._card_ids.get(task_uid)
+
             try:
-                ok = bool(await self._patch_card_fn(existing_id, card))
-                if ok:
-                    return existing_id
+                view = self._build_view(data, prev=prev)
+                self._remember_view(view)
+                card = self._renderer.render_task_card(view)
+            except Exception:
+                logger.warning("[im_delivery] 构建异步任务更新卡片失败（Fail-Open）", exc_info=True)
+                return None
+
+            existing_id = self._card_ids.get(view.task_uid)
+            if existing_id and self._patch_card_fn is not None:
+                try:
+                    ok = bool(await self._patch_card_fn(existing_id, card))
+                    if ok:
+                        return existing_id
+                except Exception:
+                    logger.warning(
+                        "[im_delivery] PATCH 异步任务卡片失败，降级新发（Fail-Open）：task_uid=%s message_id=%s",
+                        view.task_uid,
+                        existing_id,
+                        exc_info=True,
+                    )
+            try:
+                msg_id = await self._send_card_fn(card)
             except Exception:
                 logger.warning(
-                    "[im_delivery] PATCH 异步任务卡片失败，降级新发（Fail-Open）：task_uid=%s message_id=%s",
-                    view.task_uid,
-                    existing_id,
-                    exc_info=True,
+                    "[im_delivery] 发送异步任务更新卡片失败（Fail-Open）：task_uid=%s", view.task_uid, exc_info=True
                 )
-        try:
-            msg_id = await self._send_card_fn(card)
-        except Exception:
-            logger.warning(
-                "[im_delivery] 发送异步任务更新卡片失败（Fail-Open）：task_uid=%s", view.task_uid, exc_info=True
-            )
-            return None
-        if msg_id and view.task_uid:
-            self._card_ids[view.task_uid] = msg_id
-        return msg_id
+                return None
+            if msg_id and view.task_uid:
+                self._card_ids[view.task_uid] = msg_id
+            return msg_id
 
     async def on_frame(self, frame: SseEventFrame) -> str | None:
         """直接消费 `SseEventFrame`（仅处理 `async_task_created` 与 `async_task_updated`）。"""

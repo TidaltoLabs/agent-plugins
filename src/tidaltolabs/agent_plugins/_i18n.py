@@ -185,6 +185,8 @@ PLUGIN_MESSAGES: dict[PluginLocale, dict[str, str]] = {
         "report.exec.fallback_draft": "# {title}\n\n## 一、规划大纲\n{outline}\n\n## 二、事实证据\n{evidence}\n",
         "report.exec.validate_running": "正在校验图表/结构图安全性并封装交付物",
         "report.exec.pdf_fallback_reason": "未配置 PDF 渲染客户端，已自动降级为 Markdown",
+        "report.fast_route_title": "{topic}专项报告",
+        "report.fast_route_reply": "已为您发起异步深度专项报告生成任务，完成后卡片将自动呈现在对话中。",
     },
     "en": {
         # IM process card (im/sink.py)
@@ -390,6 +392,11 @@ PLUGIN_MESSAGES: dict[PluginLocale, dict[str, str]] = {
         "report.exec.fallback_draft": "# {title}\n\n## 1. Outline\n{outline}\n\n## 2. Evidence\n{evidence}\n",
         "report.exec.validate_running": "Validating chart/diagram safety and packaging artifact",
         "report.exec.pdf_fallback_reason": "PDF rendering client not configured; fell back to Markdown",
+        "report.fast_route_title": "{topic} Report",
+        "report.fast_route_reply": (
+            "Started an asynchronous deep report task for you. "
+            "The result card will appear in this conversation when ready."
+        ),
     },
 }
 

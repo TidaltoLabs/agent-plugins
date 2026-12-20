@@ -290,6 +290,7 @@ class GoldenEvalRunner:
             pending_confirm: tuple[str, dict[str, Any]] | None = None
             transitions: list[dict[str, Any]] = []
             node_errors: list[dict[str, Any]] = []
+            rich_buf = RichTelemetryBuffer()
             llm_calls_counted = 0
 
             managed_locally = suite_collector is None and self._trace_collector is None
@@ -309,6 +310,8 @@ class GoldenEvalRunner:
                         chunks.append(frame.payload.delta)
                     elif frame.event == "content_reset":
                         chunks.clear()
+                    elif rich_buf.observe(frame.payload):
+                        continue
                     elif isinstance(frame.payload, PhaseChangedPayload):
                         transitions.append(frame.payload.model_dump(by_alias=True, exclude_none=True))
                         if frame.payload.to_phase in {"call_llm", "synthesis"} and not frame.payload.is_subagent:
@@ -345,6 +348,7 @@ class GoldenEvalRunner:
                     await self._release_collector(collector, managed=managed_locally)
 
             collected_events = tuple(dict(item) for item in summarize_trace_events(collector.get_events(run_id)))
+            rich_buf.apply_defaults(telemetry)
             telem_llm_calls = int(telemetry.get("llmCalls") or 0)
             eff_llm_calls = max(llm_calls_counted, telem_llm_calls)
 

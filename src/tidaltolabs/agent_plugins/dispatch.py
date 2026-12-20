@@ -116,6 +116,7 @@ class SingleAsyncDispatchPerTurnHook:
             else (f"async_dispatched_in_turn:{self._task_kind}" if self._task_kind else "async_dispatched_in_turn")
         )
         self._inflight_key: str = f"{self._extra_key}:inflight"
+        self._inflight_step_key: str = f"{self._extra_key}:inflight_step"
         self._promise_phrases: tuple[str, ...] = tuple(str(p) for p in eff_phrases if str(p))
         self._require_dispatch = bool(eff_req_dispatch)
         self._prevent_duplicate = bool(eff_prevent_dup)
@@ -152,6 +153,27 @@ class SingleAsyncDispatchPerTurnHook:
                     return True
         return False
 
+    @staticmethod
+    def _current_step(ctx: AgentContext) -> int:
+        """提取当前步号（缺省或为 None 时视作 0）。"""
+        raw_step = getattr(ctx, "step", 0)
+        return int(raw_step) if raw_step is not None else 0
+
+    def _cleanup_stale_inflight(self, ctx: AgentContext) -> None:
+        """若记录的 in-flight 占位步号与当前步号不一致，自动清理上一步残留占位以防死锁。"""
+        if self._inflight_key not in ctx.extras:
+            ctx.extras.pop(self._inflight_step_key, None)
+            return
+        recorded_step = ctx.extras.get(self._inflight_step_key)
+        if (
+            recorded_step is None
+            or isinstance(recorded_step, bool)
+            or not isinstance(recorded_step, int)
+            or recorded_step != self._current_step(ctx)
+        ):
+            ctx.extras.pop(self._inflight_key, None)
+            ctx.extras.pop(self._inflight_step_key, None)
+
     def _inflight_call_ids(self, ctx: AgentContext) -> set[str]:
         """获取或初始化当前轮次本 Hook 的 in-flight 占位 `call_id` 集合。"""
         bucket = ctx.extras.get(self._inflight_key)
@@ -162,7 +184,8 @@ class SingleAsyncDispatchPerTurnHook:
         return updated
 
     def has_inflight(self, ctx: AgentContext) -> bool:
-        """判断当前轮次是否存在已放行但尚未完成的同类异步派发调用。"""
+        """判断当前轮次当前步是否存在已放行但尚未完成的同类异步派发调用（自动清理跨步残留）。"""
+        self._cleanup_stale_inflight(ctx)
         bucket = ctx.extras.get(self._inflight_key)
         return isinstance(bucket, (set, frozenset, list, tuple)) and len(bucket) > 0
 
@@ -223,6 +246,7 @@ class SingleAsyncDispatchPerTurnHook:
                 )
             token = str(call.call_id or "__default__")
             self._inflight_call_ids(ctx).add(token)
+            ctx.extras[self._inflight_step_key] = self._current_step(ctx)
         return ToolProceed()
 
     async def after_tool(
@@ -242,6 +266,7 @@ class SingleAsyncDispatchPerTurnHook:
                 bucket.discard(token)
                 if not bucket:
                     ctx.extras.pop(self._inflight_key, None)
+                    ctx.extras.pop(self._inflight_step_key, None)
             is_placeholder = bool(getattr(result, "is_placeholder", False))
             if result.ok and not is_placeholder:
                 raw_data = getattr(result, "data", None)

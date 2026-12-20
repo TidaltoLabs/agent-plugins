@@ -327,3 +327,49 @@ def test_redteam_p2_evidence_bool_int_strictness_buffer_copy_and_attr_error() ->
     with patch.dict(sys.modules, {"tidaltolabs.agent_protocol.fixtures": broken_mod}):
         with pytest.raises(ImportError, match="tidaltolabs-agent-protocol>=1.2.0rc1"):
             load_sse_golden_cases()
+
+
+@pytest.mark.asyncio
+async def test_rc3_golden_eval_runner_rich_telemetry_buffer() -> None:
+    """【P2】GoldenEvalRunner._run_one 接入 RichTelemetryBuffer 回填缺失富载荷且不覆写已有字段。"""
+    from tidaltolabs.agent_eval import EvalCase, GoldenEvalRunner
+
+    frames = _build_rich_frames()
+    # 替换为包含部分遥测的 done 帧，验证已有 charts 保留、其余富载荷由 buffer 回填
+    frames[-1] = SseEventFrame(
+        seq=7,
+        event="done",
+        payload=DonePayload(
+            seq=7,
+            finish_reason="stop",
+            usage={"promptTokens": 10},
+            telemetry={"charts": [{"chartId": "from_done"}]},
+        ),
+    )
+
+    class _FakeKernel:
+        def add_transition_listener(self, _listener: Any) -> None:
+            return None
+
+        def remove_transition_listener(self, _listener: Any) -> None:
+            return None
+
+    class _FakeApp:
+        kernel = _FakeKernel()
+
+        async def run_turn(self, *_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
+            for frame in frames:
+                yield frame
+
+    runner = GoldenEvalRunner(_FakeApp())  # type: ignore[arg-type]
+    report = await runner.run(
+        [EvalCase(case_id="rich_local", prompt="查询华东营收", expected_substrings=("汇总完毕",))]
+    )
+    assert report.total == 1 and report.passed == 1
+    telem = report.results[0].telemetry
+    assert telem["charts"] == [{"chartId": "from_done"}]
+    assert len(telem["customArtifacts"]) == 1
+    assert len(telem["evidenceTables"]) == 1
+    assert telem["evidenceTables"][0]["tableId"] == "tbl_sales"
+    assert telem["evidenceMeta"]["citations"] == [{"label": "营收口径"}]
+    assert telem["thinkingText"] == "先查询指标"

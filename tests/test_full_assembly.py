@@ -166,7 +166,7 @@ def _build_full_assembly_scripted_llm() -> LlmRouter:
 
 
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
-    assert __version__ == "1.2.0rc2"
+    assert __version__ == "1.2.0rc3"
 
     pdf_http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"%PDF-1.4\nmock-pdf-bytes\n"))
