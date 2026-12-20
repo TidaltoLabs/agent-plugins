@@ -16,12 +16,14 @@ from tidaltolabs.agent_core import (
     ToolSpec,
 )
 from tidaltolabs.agent_core.hooks import ExitForceContinue
+from tidaltolabs.agent_eval import RemoteEvalConfig, RemoteSseTransportConfig
 from tidaltolabs.agent_llm import (
     ChatOptions,
     LlmKitConfig,
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import format_sse_frame
@@ -102,9 +104,8 @@ async def test_eval_runner_rules_judge_and_baseline_bridge() -> None:
 
     runner = RemoteSseEvalRunner(
         "http://eval.local",
-        http_client=client,
-        rule_engine=rule_engine,
-        judge=judge,
+        transport_config=RemoteSseTransportConfig(http_client=client),
+        config=RemoteEvalConfig(rule_engine=rule_engine, judge=judge),
     )
     cases = [
         EvalCase(
@@ -199,7 +200,7 @@ async def test_report_executor_and_hook_extensibility() -> None:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-    router = LlmRouter(cfg, http_client=http_client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=http_client))
     ctx = AgentContext(
         user_id="1",
         username="u",

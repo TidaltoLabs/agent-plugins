@@ -16,6 +16,7 @@ from tidaltolabs.agent_plugins.im.feishu import (
     split_markdown_for_cards,
 )
 from tidaltolabs.agent_plugins.im.sink import (
+    CardStreamConfig,
     PatchCardFn,
     ProcessCardRenderer,
     ProcessCardState,
@@ -27,6 +28,7 @@ from tidaltolabs.agent_plugins.im.sink import (
 )
 
 __all__ = [
+    "CardStreamConfig",
     "DEFAULT_FEISHU_CARD_MAX_CHARS",
     "DEFAULT_PROCESS_PREVIEW_MAX_CHARS",
     "FeishuProcessCardRenderer",

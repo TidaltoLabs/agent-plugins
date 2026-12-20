@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from tidaltolabs.agent_core import AgentRuntimeApp, ModeSpec
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload
 from tidaltolabs.agent_runtime import InMemoryScheduleStore, ScheduledJobRecord
 from tidaltolabs.agent_runtime.hitl_store import InMemoryHitlDraftStore
@@ -28,9 +28,13 @@ from tidaltolabs.agent_plugins.excel.sql_parser import (
     prepare_export_sql,
 )
 from tidaltolabs.agent_plugins.hitl_confirm import (
+    HitlCallbacks,
+    HitlConfirmConfig,
+    HitlPolicyConfig,
     MultiRoundHitlConfirmHook,
     strip_protected_dict_keys,
 )
+from tidaltolabs.agent_plugins.pdf import PdfClientConfig
 from tidaltolabs.agent_plugins.pdf.client import PdfCapability, PdfRenderClient
 from tidaltolabs.agent_plugins.registry import (
     PLUGIN_ENTRY_POINT_GROUP,
@@ -49,14 +53,10 @@ def _mock_router(handler: Any) -> LlmRouter:
     return LlmRouter(
         LlmKitConfig(
             providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
-            models={
-                "p/m": ModelSpec(
-                    id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions"
-                )
-            },
+            models={"p/m": ModelSpec(id="p/m", provider="p", model_name="m", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
 
 
@@ -230,20 +230,24 @@ async def test_p2_chunker_aclose_and_hitl_max_rev_zero_and_enricher() -> None:
     # max_revisions=0 => allow_custom_input=False 且 draft_enricher metadata 递归脱敏
     store = InMemoryHitlDraftStore()
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("export_x",),
-        task_kind="test_p2",
-        draft_store=store,
-        max_revisions=0,
-        draft_enricher=lambda _d, _c, _ctx: {
-            "metadata": {"safe": 1, "nested": {"SQL": "SELECT secret", "ok": True}}
-        },
-        request_builder=lambda d, _ctx: HitlRequestPayload(
-            request_id=d.draft_id,
-            kind="approval",
-            prompt="确认",
-            options=[HitlOption(id="confirm", label="确认"), HitlOption(id="revise", label="修改")],
-            metadata=d.metadata,
-        ),
+        HitlConfirmConfig(
+            tool_names=("export_x",),
+            task_kind="test_p2",
+            draft_store=store,
+            request_builder=lambda d, _ctx: HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="approval",
+                prompt="确认",
+                options=[HitlOption(id="confirm", label="确认"), HitlOption(id="revise", label="修改")],
+                metadata=d.metadata,
+            ),
+            policy=HitlPolicyConfig(max_revisions=0),
+            callbacks=HitlCallbacks(
+                draft_enricher=lambda _d, _c, _ctx: {
+                    "metadata": {"safe": 1, "nested": {"SQL": "SELECT secret", "ok": True}}
+                },
+            ),
+        )
     )
     router = _mock_router(lambda _r: httpx.Response(200, json={}))
     app = AgentRuntimeApp(llm=router)
@@ -268,15 +272,17 @@ async def test_final_review_top_level_casefold_and_mysql_escape_regressions() ->
     # 1. hitl_confirm before_tool 顶层受保护键大小写无关分流（含 SQL + sql 混传）
     store = InMemoryHitlDraftStore()
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("export_x",),
-        task_kind="test_top_case",
-        draft_store=store,
-        request_builder=lambda d, _ctx: HitlRequestPayload(
-            request_id=d.draft_id,
-            kind="approval",
-            prompt="确认",
-            options=[HitlOption(id="confirm", label="确认")],
-        ),
+        HitlConfirmConfig(
+            tool_names=("export_x",),
+            task_kind="test_top_case",
+            draft_store=store,
+            request_builder=lambda d, _ctx: HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="approval",
+                prompt="确认",
+                options=[HitlOption(id="confirm", label="确认")],
+            ),
+        )
     )
     router = _mock_router(lambda _r: httpx.Response(200, json={}))
     app = AgentRuntimeApp(llm=router)
@@ -360,7 +366,9 @@ async def test_p2_pdf_recursive_sanitize_registry_isolation_and_scheduler() -> N
 
     pdf_client = PdfRenderClient(
         "http://pdf.local",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200))),
+        config=PdfClientConfig(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200)))
+        ),
     )
     PdfCapability(pdf_client).install(app)
     pdf_tool = app.registry.get("delegate_pdf_export")

@@ -100,10 +100,7 @@ def test_export_intent_policy_and_cte_union_hard_limit() -> None:
     assert stripped.stripped_preview_limit == 50
     assert "LIMIT 50" not in stripped.sql and stripped.sql.endswith(";")
 
-    cte_union = (
-        "WITH a AS (SELECT id, name FROM t1) "
-        "SELECT id, name FROM a UNION ALL SELECT id, name FROM t2"
-    )
+    cte_union = "WITH a AS (SELECT id, name FROM t1) SELECT id, name FROM a UNION ALL SELECT id, name FROM t2"
     prep = prepare_export_sql(cte_union, max_rows=500, dialect="sqlite")
     assert prep.plain_context.is_plain_select is False
     assert prep.hard_limit_wrapped is True

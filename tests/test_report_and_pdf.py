@@ -14,12 +14,13 @@ from tidaltolabs.agent_core import (
     TurnInput,
 )
 from tidaltolabs.agent_core.hooks import ExitForceContinue
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskCreatedPayload
 
 from tidaltolabs.agent_plugins.pdf import (
     DEFAULT_MARGINS,
     PdfCapability,
+    PdfClientConfig,
     PdfRenderClient,
     PdfRenderRequest,
     normalize_pdf_filename,
@@ -148,7 +149,9 @@ async def test_pdf_client_and_capability_end_to_end() -> None:
         return httpx.Response(404)
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    pdf_client = PdfRenderClient("http://pdf.local", api_key="k1", http_client=http, max_concurrency=2)
+    pdf_client = PdfRenderClient(
+        "http://pdf.local", config=PdfClientConfig(api_key="k1", http_client=http, max_concurrency=2)
+    )
     assert await pdf_client.health_check() is True
 
     themes = await pdf_client.list_themes(allowed_theme_ids=("formal-feasibility", "slate"))
@@ -184,7 +187,7 @@ async def test_pdf_client_and_capability_end_to_end() -> None:
     down_http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _r: (_ for _ in ()).throw(httpx.ConnectError("down")))
     )
-    down_client = PdfRenderClient("http://down.local", http_client=down_http)
+    down_client = PdfRenderClient("http://down.local", config=PdfClientConfig(http_client=down_http))
     assert await down_client.health_check() is False
     fb = await down_client.list_themes(fallback_themes=[{"id": "slate", "name": "Slate"}])
     assert len(fb) == 1 and fb[0].id == "slate" and fb[0].name == "Slate"
@@ -253,11 +256,11 @@ async def test_report_capability_four_stages_fast_route_and_gate() -> None:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))),
     )
     pdf_client = PdfRenderClient(
         "http://pdf.local",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(pdf_handler)),
+        config=PdfClientConfig(http_client=httpx.AsyncClient(transport=httpx.MockTransport(pdf_handler))),
     )
 
     async def collector(topic: str, payload: dict[str, Any], ctx: object) -> str:
@@ -328,11 +331,22 @@ async def test_pdf_render_client_http_limits_and_verify_passthrough() -> None:
 
     limits = httpx.Limits(max_connections=12, max_keepalive_connections=6)
     client = PdfRenderClient(
-        "https://pdf.local",
-        loop_isolated_client=True,
-        http_limits=limits,
-        verify=False,
+        "https://pdf.local", config=PdfClientConfig(loop_isolated_client=True, http_limits=limits, verify=False)
     )
     assert client._morphdoc._http_limits == limits
     assert client._morphdoc._verify is False
     await client.aclose()
+
+
+def test_pdf_render_client_morphdoc_injection_and_mutual_exclusion() -> None:
+    """验证 PdfRenderClient 支持直接注入 MorphdocClient，且全空或同时传入抛 ValueError。"""
+    from tidaltolabs.morphdoc import MorphdocClient
+
+    raw_client = MorphdocClient("http://morphdoc.local")
+    wrapped = PdfRenderClient(morphdoc_client=raw_client)
+    assert wrapped.morphdoc is raw_client
+
+    with pytest.raises(ValueError, match="必须且只能传入"):
+        PdfRenderClient()
+    with pytest.raises(ValueError, match="必须且只能传入"):
+        PdfRenderClient("http://morphdoc.local", morphdoc_client=raw_client)

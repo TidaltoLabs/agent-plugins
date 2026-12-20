@@ -14,7 +14,7 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_core.hooks import RiskApprovalBeforeToolHook
 from tidaltolabs.agent_core.policy import StandardRiskPolicy
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import (
     AsyncTaskCreatedPayload,
     DonePayload,
@@ -29,6 +29,7 @@ from tidaltolabs.agent_runtime import (
     InMemoryScheduleStore,
     InMemoryTaskLedgerStore,
     TurnLifecycleCoordinator,
+    TurnPorts,
 )
 
 from tidaltolabs.agent_plugins import (
@@ -39,6 +40,7 @@ from tidaltolabs.agent_plugins import (
     SchedulerCapability,
     __version__,
 )
+from tidaltolabs.agent_plugins.pdf import PdfClientConfig
 
 
 def _sse_response(chunks: list[dict[str, object]]) -> httpx.Response:
@@ -94,7 +96,7 @@ def _build_scripted_llm(script: list[list[dict[str, object]]]) -> LlmRouter:
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 def _tool_call_round(*calls: tuple[str, str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -164,14 +166,12 @@ def _build_full_assembly_scripted_llm() -> LlmRouter:
 
 
 async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
-    assert __version__ == "1.1.0rc1"
+    assert __version__ == "1.1.0rc2"
 
     pdf_http = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(200, content=b"%PDF-1.4\nmock-pdf-bytes\n")
-        )
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"%PDF-1.4\nmock-pdf-bytes\n"))
     )
-    pdf_client = PdfRenderClient("http://pdf.local", http_client=pdf_http)
+    pdf_client = PdfRenderClient("http://pdf.local", config=PdfClientConfig(http_client=pdf_http))
     schedule_store = InMemoryScheduleStore()
 
     app = AgentRuntimeApp(llm=_build_full_assembly_scripted_llm())
@@ -196,9 +196,7 @@ async def test_full_assembly_report_pdf_dedup_and_scheduler_hitl() -> None:
     svc = TurnLifecycleCoordinator(
         app=app,
         broker=broker,
-        history=convs,
-        audits=audits,
-        jobs=jobs_mgr,
+        ports=TurnPorts(history=convs, audits=audits, jobs=jobs_mgr),
     )
 
     # 1. 验证 ReAct 工具委派报告无 TypeError、单轮仅 1 个 async_task_created 且后台交付卡片落地

@@ -138,37 +138,55 @@ def _looks_like_packed_single_column(data: Mapping[str, Any], columns: Sequence[
     return row_count == 1
 
 
+@dataclass(frozen=True, kw_only=True)
 class DefaultExportSqlCapturePolicy:
     """默认导出候选捕获策略：区分探查/聚合/明细，并按 D18 防污染开关拦截探针覆盖。"""
 
-    def __init__(
-        self,
-        *,
-        tool_names: Collection[str] = DEFAULT_SQL_TOOL_NAMES,
-        sql_arg_keys: Sequence[str] = ("sql", "query"),
-        space_arg_keys: Sequence[str] = ("space_code", "spaceCode"),
-        datasource_arg_keys: Sequence[str] = ("datasource_id", "datasourceId"),
-        detail_table_hints: Sequence[str] = DEFAULT_DETAIL_TABLE_HINTS,
-        aggregate_table_hints: Sequence[str] = DEFAULT_AGGREGATE_TABLE_HINTS,
-        tiny_aggregate_max_rows: int = 10,
-        reject_packed_single_column: bool = True,
-        protect_range_against_narrow_probe: bool = True,
-        protect_multicolumn_against_scalar: bool = True,
-        promote_multicolumn_sample_to_detail: bool = False,
-        allow_initial_probe_fallback: bool = False,
-    ) -> None:
-        self._tool_names = frozenset(str(n) for n in tool_names if str(n))
-        self._sql_arg_keys = tuple(sql_arg_keys)
-        self._space_arg_keys = tuple(space_arg_keys)
-        self._datasource_arg_keys = tuple(datasource_arg_keys)
-        self._detail_hints = tuple(str(h).lower() for h in detail_table_hints if str(h))
-        self._agg_hints = tuple(str(h).lower() for h in aggregate_table_hints if str(h))
-        self._tiny_agg_max_rows = max(1, int(tiny_aggregate_max_rows))
-        self._reject_packed_single_column = bool(reject_packed_single_column)
-        self._protect_range_against_narrow_probe = bool(protect_range_against_narrow_probe)
-        self._protect_multicolumn_against_scalar = bool(protect_multicolumn_against_scalar)
-        self._promote_multicolumn_sample_to_detail = bool(promote_multicolumn_sample_to_detail)
-        self._allow_initial_probe_fallback = bool(allow_initial_probe_fallback)
+    tool_names: Collection[str] = DEFAULT_SQL_TOOL_NAMES
+    sql_arg_keys: Sequence[str] = ("sql", "query")
+    space_arg_keys: Sequence[str] = ("space_code", "spaceCode")
+    datasource_arg_keys: Sequence[str] = ("datasource_id", "datasourceId")
+    detail_table_hints: Sequence[str] = DEFAULT_DETAIL_TABLE_HINTS
+    aggregate_table_hints: Sequence[str] = DEFAULT_AGGREGATE_TABLE_HINTS
+    tiny_aggregate_max_rows: int = 10
+    reject_packed_single_column: bool = True
+    protect_range_against_narrow_probe: bool = True
+    protect_multicolumn_against_scalar: bool = True
+    promote_multicolumn_sample_to_detail: bool = False
+    allow_initial_probe_fallback: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_tool_names", frozenset(str(n) for n in self.tool_names if str(n)))
+        object.__setattr__(self, "_sql_arg_keys", tuple(self.sql_arg_keys))
+        object.__setattr__(self, "_space_arg_keys", tuple(self.space_arg_keys))
+        object.__setattr__(self, "_datasource_arg_keys", tuple(self.datasource_arg_keys))
+        object.__setattr__(self, "_detail_hints", tuple(str(h).lower() for h in self.detail_table_hints if str(h)))
+        object.__setattr__(self, "_agg_hints", tuple(str(h).lower() for h in self.aggregate_table_hints if str(h)))
+        object.__setattr__(self, "_tiny_agg_max_rows", max(1, int(self.tiny_aggregate_max_rows)))
+        object.__setattr__(self, "_reject_packed_single_column", bool(self.reject_packed_single_column))
+        object.__setattr__(
+            self, "_protect_range_against_narrow_probe", bool(self.protect_range_against_narrow_probe)
+        )
+        object.__setattr__(
+            self, "_protect_multicolumn_against_scalar", bool(self.protect_multicolumn_against_scalar)
+        )
+        object.__setattr__(
+            self, "_promote_multicolumn_sample_to_detail", bool(self.promote_multicolumn_sample_to_detail)
+        )
+        object.__setattr__(self, "_allow_initial_probe_fallback", bool(self.allow_initial_probe_fallback))
+
+    _tool_names: frozenset[str] = field(init=False, repr=False)
+    _sql_arg_keys: tuple[str, ...] = field(init=False, repr=False)
+    _space_arg_keys: tuple[str, ...] = field(init=False, repr=False)
+    _datasource_arg_keys: tuple[str, ...] = field(init=False, repr=False)
+    _detail_hints: tuple[str, ...] = field(init=False, repr=False)
+    _agg_hints: tuple[str, ...] = field(init=False, repr=False)
+    _tiny_agg_max_rows: int = field(init=False, repr=False)
+    _reject_packed_single_column: bool = field(init=False, repr=False)
+    _protect_range_against_narrow_probe: bool = field(init=False, repr=False)
+    _protect_multicolumn_against_scalar: bool = field(init=False, repr=False)
+    _promote_multicolumn_sample_to_detail: bool = field(init=False, repr=False)
+    _allow_initial_probe_fallback: bool = field(init=False, repr=False)
 
     def _score_candidate(
         self,

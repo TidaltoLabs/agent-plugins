@@ -16,6 +16,7 @@ from tidaltolabs.agent_plugins.excel import (
     ExcelExportConfig,
     ExcelExportExecutor,
     ExcelWriteConfig,
+    WorkbookStyleConfig,
     display_width,
     normalize_excel_cell,
     sanitize_export_filename,
@@ -59,7 +60,7 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
         _ = (payload, ctx)
         cols = ["姓名", "备注", "金额"]
         rows = [
-            ["张三", "=HYPERLINK(\"http://evil\")", 100],
+            ["张三", '=HYPERLINK("http://evil")', 100],
             ["李四", "+200", 200],
             ["王五", "常规数据", 300],
             ["赵六", "超出截断行", 400],
@@ -99,7 +100,7 @@ async def test_excel_export_streaming_truncation_and_capability() -> None:
             ws = wb["Ledger"]
             loaded_rows = list(ws.iter_rows(values_only=True))
             assert len(loaded_rows) == 4  # 1 表头 + 3 数据行
-            assert loaded_rows[1][1] == "'=HYPERLINK(\"http://evil\")"
+            assert loaded_rows[1][1] == '\'=HYPERLINK("http://evil")'
             assert loaded_rows[2][1] == "'+200"
 
             ws_prof = wb["数据覆盖率与字段画像"]
@@ -151,12 +152,12 @@ def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
         out_file,
         display_headers=["统计日期", "分厂名称", "员工编号", "考勤分", "手机号"],
         raw_headers=["dt", "factory", "emp_no", "score", "mobile"],
-        masked_headers=["mobile"],
-        title="月度在册考勤全量导出",
-        space_name="健康台账",
-        max_rows_limit=50000,
-        limit_meta={"limit_mode": "full_export_capped"},
-        escape_formulas=False,
+        write_config=ExcelWriteConfig(
+            max_rows=50000, limit_meta={"limit_mode": "full_export_capped"}, escape_formulas=False
+        ),
+        style_config=WorkbookStyleConfig(
+            masked_headers=["mobile"], title="月度在册考勤全量导出", space_name="健康台账"
+        ),
     )
     rows: list[list[Any]] = [
         ["2026-12-01", "一厂", "00102", "=SUM(A1)", "138****0001"],
@@ -198,7 +199,7 @@ def test_rich_profiler_and_dual_sheet_workbook_writer(tmp_path: Any) -> None:
         prof_buf,
         display_headers=["姓名", "分值"],
         raw_headers=["name", "score"],
-        summary_style="profile",
+        style_config=WorkbookStyleConfig(summary_style="profile"),
     )
     assert writer_prof.profiler is None
     assert writer_prof.write_rows([["张三", 98], ["李四", None]]) == 2

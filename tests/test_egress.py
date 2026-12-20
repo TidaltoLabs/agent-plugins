@@ -9,7 +9,7 @@ import httpx
 from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, ModeSpec
 from tidaltolabs.agent_core.hooks import ExitAccept, ExitForceContinue
 from tidaltolabs.agent_core.output_guard import ModeFallbackProfile
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 
 from tidaltolabs.agent_plugins.egress import (
     DEFAULT_BUSINESS_FALLBACK_PROFILE,
@@ -17,6 +17,7 @@ from tidaltolabs.agent_plugins.egress import (
     DEFAULT_TECHNICAL_FALLBACK_PROFILE,
     DEFAULT_ZH_FALLBACK_PROFILES,
     EgressCapability,
+    ReplyLanguageConfig,
     ReplyLanguageExitGateHook,
     UnfinishedTenseExitGateHook,
     build_bi_ops_fallback_profiles,
@@ -40,7 +41,7 @@ def _make_router(handler: Any) -> LlmRouter:
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 def test_language_helpers_and_fallback_profiles() -> None:
@@ -96,7 +97,7 @@ async def test_reply_language_exit_gate_rewrite_and_exception_policies() -> None
         )
 
     hook = ReplyLanguageExitGateHook(
-        failure_policy="fail_open",
+        config=ReplyLanguageConfig(failure_policy="fail_open"),
         on_enforced=lambda _ctx, orig, final, used_fb: enforced_events.append((orig, final, used_fb)),
     )
     assert hook.failure_policy == "fail_open"
@@ -134,7 +135,7 @@ async def test_reply_language_exit_gate_rewrite_and_exception_policies() -> None
     v_open = await hook.check_exit(en_draft, mode, ctx_boom)
     assert isinstance(v_open, ExitAccept) and v_open.final_text == en_draft
 
-    hook_fb = ReplyLanguageExitGateHook(fallback_on_exception=True)
+    hook_fb = ReplyLanguageExitGateHook(config=ReplyLanguageConfig(fallback_on_exception=True))
     v_fb = await hook_fb.check_exit(en_draft, mode, ctx_boom)
     assert isinstance(v_fb, ExitAccept) and v_fb.final_text == DEFAULT_LANGUAGE_FALLBACK_REPLY
 
@@ -170,8 +171,8 @@ async def test_unfinished_tense_gate_uses_usage_steps_and_capability_install() -
         raise RuntimeError("callback failed")
 
     lang_hook = ReplyLanguageExitGateHook(
+        config=ReplyLanguageConfig(max_rewrites=1),
         user_text_resolver=lambda _c: "请总结关键指标",
-        max_rewrites=1,
         on_enforced=_bad_async_cb,
     )
     assert isinstance(await lang_hook.check_exit("", mode, ctx), ExitAccept)

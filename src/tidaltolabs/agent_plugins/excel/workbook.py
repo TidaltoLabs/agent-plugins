@@ -12,8 +12,8 @@ from typing import Any, Literal
 
 from tidaltolabs.agent_core import CoreError
 
+from tidaltolabs.agent_plugins.excel._write_config import ExcelWriteConfig, WorkbookStyleConfig
 from tidaltolabs.agent_plugins.excel.cells import (
-    _DEFAULT_ID_HEADER_KEYWORDS,
     _matches_id_keyword,
     display_width,
     normalize_excel_cell,
@@ -37,25 +37,8 @@ class StreamingDualSheetWorkbookWriter:
         *,
         display_headers: Sequence[str],
         raw_headers: Sequence[str],
-        masked_headers: Sequence[str] = (),
-        title: str = "全量数据导出",
-        space_name: str = "",
-        max_rows_limit: int = 50000,
-        sheet_max_rows: int = 1_000_000,
-        limit_meta: Mapping[str, Any] | None = None,
-        data_sheet_name: str = "数据明细",
-        summary_sheet_name: str = "数据说明与覆盖摘要",
-        escape_formulas: bool = True,
-        id_header_keywords: Sequence[str] = _DEFAULT_ID_HEADER_KEYWORDS,
-        scope_name_sanitizer: Callable[[str], str] | None = None,
-        summary_style: Literal["rich", "profile"] = "rich",
-        row_transformer: Callable[[Sequence[Any]], Sequence[Any]] | None = None,
-        extra_summary_sections: (
-            Sequence[SummaryTableSection]
-            | Callable[[Mapping[str, Any]], Sequence[SummaryTableSection]]
-        ) = (),
-        caliber_note_suffix: str | Callable[[Mapping[str, Any]], str] = "",
-        auto_render_sheet_partitions: bool = True,
+        write_config: ExcelWriteConfig | None = None,
+        style_config: WorkbookStyleConfig | None = None,
     ) -> None:
         try:
             import xlsxwriter
@@ -66,48 +49,53 @@ class StreamingDualSheetWorkbookWriter:
                 status_code=500,
             ) from exc
 
+        w_cfg = write_config or ExcelWriteConfig()
+        s_cfg = style_config or WorkbookStyleConfig()
+        self.write_config = w_cfg
+        self.style_config = s_cfg
+
         self._in_memory = isinstance(output_path, io.BytesIO)
         self.output_path: Path | None = None if self._in_memory else Path(output_path)  # type: ignore[arg-type]
-        self._summary_style: Literal["rich", "profile"] = summary_style
-        self._row_transformer = row_transformer
-        self._extra_sections_builder: (
-            tuple[SummaryTableSection, ...]
-            | Callable[[Mapping[str, Any]], Sequence[SummaryTableSection]]
-        ) = (
-            extra_summary_sections
-            if callable(extra_summary_sections)
-            else tuple(extra_summary_sections)
+        self._summary_style: Literal["rich", "profile"] = s_cfg.summary_style
+        self._row_transformer = s_cfg.row_transformer
+        self._extra_sections_builder = (
+            s_cfg.extra_summary_sections
+            if callable(s_cfg.extra_summary_sections)
+            else tuple(s_cfg.extra_summary_sections)
         )
-        self._caliber_suffix_builder: str | Callable[[Mapping[str, Any]], str] = (
-            caliber_note_suffix
-            if callable(caliber_note_suffix)
-            else str(caliber_note_suffix or "")
+        self._caliber_suffix_builder: Any = (
+            s_cfg.caliber_note_suffix
+            if callable(s_cfg.caliber_note_suffix)
+            else str(s_cfg.caliber_note_suffix or "")
         )
-        self._auto_render_sheet_partitions = bool(auto_render_sheet_partitions)
-        self._column_profiler = StreamingCoverageProfiler(display_headers) if summary_style == "profile" else None
-        self.title = str(title or "全量数据导出")
+        self._auto_render_sheet_partitions = bool(s_cfg.auto_render_sheet_partitions)
+        self._column_profiler = (
+            StreamingCoverageProfiler(display_headers) if s_cfg.summary_style == "profile" else None
+        )
+        self.title = str(s_cfg.title or "全量数据导出")
         self.space_name = (
-            scope_name_sanitizer(space_name)
-            if scope_name_sanitizer is not None
-            else (str(space_name or "").strip() or "授权数据空间")
+            s_cfg.scope_name_sanitizer(s_cfg.space_name)
+            if s_cfg.scope_name_sanitizer is not None
+            else (str(s_cfg.space_name or "").strip() or "授权数据空间")
         )
-        self.max_rows_limit = int(max_rows_limit)
-        self._sheet_max_rows = max(1, min(1_048_575, int(sheet_max_rows)))
-        self.limit_meta = dict(limit_meta or {})
+        self.max_rows_limit = int(w_cfg.max_rows)
+        self._sheet_max_rows = max(1, min(1_048_575, int(w_cfg.sheet_max_rows)))
+        raw_lm = w_cfg.limit_meta
+        self.limit_meta: dict[str, Any] = dict(raw_lm) if isinstance(raw_lm, Mapping) else {}
         self._used_sheet_names_lower: set[str] = set()
         self._data_sheet_name = sanitize_sheet_name(
-            data_sheet_name,
+            s_cfg.data_sheet_name,
             fallback="数据明细",
             used_names=self._used_sheet_names_lower,
         )
         self._data_sheet_base = self._data_sheet_name
         self._summary_sheet_name = sanitize_sheet_name(
-            summary_sheet_name,
+            s_cfg.summary_sheet_name,
             fallback="数据说明与覆盖摘要",
             used_names=self._used_sheet_names_lower,
         )
-        self._escape_formulas = escape_formulas
-        self.masked_set = {str(m).strip() for m in masked_headers if str(m).strip()}
+        self._escape_formulas = bool(w_cfg.escape_formulas)
+        self.masked_set = {str(m).strip() for m in s_cfg.masked_headers if str(m).strip()}
         self.masked_set_lower = {m.lower() for m in self.masked_set}
 
         self.masked_flags: list[bool] = []
@@ -132,13 +120,13 @@ class StreamingDualSheetWorkbookWriter:
                 display_headers=self.sheet_headers,
                 raw_headers=raw_headers,
                 masked_flags=self.masked_flags,
-                id_header_keywords=id_header_keywords,
-                scope_name_sanitizer=scope_name_sanitizer,
+                id_header_keywords=s_cfg.id_header_keywords,
+                scope_name_sanitizer=s_cfg.scope_name_sanitizer,
             )
-            if summary_style == "rich"
+            if s_cfg.summary_style == "rich"
             else None
         )
-        id_kw = tuple(str(k).lower() for k in id_header_keywords)
+        id_kw = tuple(str(k).lower() for k in s_cfg.id_header_keywords)
         self._id_flags = [
             _matches_id_keyword(h, id_kw) or _matches_id_keyword(str(r), id_kw)
             for h, r in zip(self.sheet_headers, raw_headers, strict=True)
@@ -567,4 +555,4 @@ class StreamingDualSheetWorkbookWriter:
                     pass
 
 
-__all__ = ["StreamingDualSheetWorkbookWriter"]
+__all__ = ["ExcelWriteConfig", "StreamingDualSheetWorkbookWriter", "WorkbookStyleConfig"]

@@ -17,7 +17,8 @@ from tidaltolabs.agent_core import (
     ModeSpec,
     TurnInput,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_eval import RemoteSseTransportConfig
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskCreatedPayload, HitlRequestEventPayload
 from tidaltolabs.agent_runtime import (
     AsyncJobManager,
@@ -33,7 +34,8 @@ from tidaltolabs.agent_plugins.excel import (
     ExcelHitlConfig,
     ExcelWriteConfig,
 )
-from tidaltolabs.agent_plugins.pdf import PdfRenderClient, PdfRenderRequest
+from tidaltolabs.agent_plugins.hitl_confirm import HitlCallbacks, HitlConfirmConfig, HitlPolicyConfig
+from tidaltolabs.agent_plugins.pdf import PdfClientConfig, PdfRenderClient, PdfRenderRequest
 from tidaltolabs.agent_plugins.report import (
     DeepReportExecutor,
     ReportCapability,
@@ -90,7 +92,9 @@ def _mock_app(handler: Any = None) -> AgentRuntimeApp:
         models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
     )
-    return AgentRuntimeApp(llm=LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(fn))))
+    return AgentRuntimeApp(
+        llm=LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(fn))))
+    )
 
 
 def test_report_postprocess_commonmark_fences_and_zero_dataset_filter() -> None:
@@ -327,12 +331,14 @@ async def test_pdf_client_d15_theme_priority_deepcopy_and_loopback_strip() -> No
     # 1. 无 locked_theme 时：request.theme=None 回退 default_theme；有 request.theme 时覆盖 default_theme
     client = PdfRenderClient(
         "http://morphdoc.local",
-        http_client=http_c,
-        default_theme="business-brief",
-        default_margins={"top": "12mm", "right": "14mm"},
-        default_export_config=mutable_cfg,
-        default_echarts_auto_polish=True,
-        strip_loopback_assets=True,
+        config=PdfClientConfig(
+            http_client=http_c,
+            default_theme="business-brief",
+            default_margins={"top": "12mm", "right": "14mm"},
+            default_export_config=mutable_cfg,
+            default_echarts_auto_polish=True,
+            strip_loopback_assets=True,
+        ),
     )
     # 篡改传入字典不得污染客户端预设
     mutable_cfg["watermark"]["text"] = "已被外部篡改"
@@ -357,9 +363,7 @@ async def test_pdf_client_d15_theme_priority_deepcopy_and_loopback_strip() -> No
     # 2. locked_theme 优先级最高，屏蔽 request.theme
     locked_client = PdfRenderClient(
         "http://morphdoc.local",
-        http_client=http_c,
-        default_theme="business-brief",
-        locked_theme="slate",
+        config=PdfClientConfig(http_client=http_c, default_theme="business-brief", locked_theme="slate"),
     )
     await locked_client.render_preview_html(PdfRenderRequest(markdown="# C", theme="tech-spec"))
     assert seen_payloads[-1]["theme"] == "slate"
@@ -467,8 +471,8 @@ async def test_async_eval_runner_inprocess_remote_sse_timeout_and_yaml_loader(tm
         app,
         job_manager=mgr,
         artifact_store=artifacts,
-        leak_detector=lambda _c, r: len(list(spool_dir.glob("*"))) > 0 or (
-            r.storage_key is not None and r.storage_key in artifacts._by_key
+        leak_detector=lambda _c, r: (
+            len(list(spool_dir.glob("*"))) > 0 or (r.storage_key is not None and r.storage_key in artifacts._by_key)
         ),
     )
     runner = AsyncMultiTurnEvalRunner(transport, concurrency=1)
@@ -536,9 +540,7 @@ async def test_async_eval_runner_inprocess_remote_sse_timeout_and_yaml_loader(tm
 
     r_http = httpx.AsyncClient(transport=httpx.MockTransport(remote_handler))
     r_transport = RemoteHttpSseEvalTransport(
-        "http://remote.local",
-        http_client=r_http,
-        poll_interval_seconds=0.01,
+        "http://remote.local", config=RemoteSseTransportConfig(http_client=r_http, poll_interval_seconds=0.01)
     )
     r_runner = AsyncMultiTurnEvalRunner(r_transport)
     r_ok = await r_runner.run(
@@ -556,10 +558,12 @@ async def test_async_eval_runner_inprocess_remote_sse_timeout_and_yaml_loader(tm
     # 超时与泄漏故障注入
     r_timeout_t = RemoteHttpSseEvalTransport(
         "http://remote.local",
-        headers={"x-force-timeout": "1"},
-        http_client=r_http,
-        poll_interval_seconds=0.02,
-        leak_detector=lambda _c, _r: "残留临时任务锁",
+        config=RemoteSseTransportConfig(
+            headers={"x-force-timeout": "1"},
+            http_client=r_http,
+            poll_interval_seconds=0.02,
+            leak_detector=lambda _c, _r: "残留临时任务锁",
+        ),
     )
     r_bad = await AsyncMultiTurnEvalRunner(r_timeout_t).run(
         [AsyncEvalCase(case_id="remote_to", turns=("go",), timeout_seconds=0.05, cleanup_after=True)]
@@ -599,7 +603,7 @@ async def test_m18_review_regressions_theme_priority_and_morphdoc(monkeypatch: A
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     llm_http = httpx.AsyncClient(transport=httpx.MockTransport(stage_llm))
-    router = LlmRouter(cfg, http_client=llm_http)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=llm_http))
     ctx = AgentContext(
         user_id="u1",
         username="alice",
@@ -614,7 +618,9 @@ async def test_m18_review_regressions_theme_priority_and_morphdoc(monkeypatch: A
         return None
 
     # 1. DeepReportExecutor.default_theme=None 时让位于 PdfRenderClient.default_theme (D15)
-    pdf_brand = PdfRenderClient("http://morphdoc.local", http_client=http_c, default_theme="corp-brand")
+    pdf_brand = PdfRenderClient(
+        "http://morphdoc.local", config=PdfClientConfig(http_client=http_c, default_theme="corp-brand")
+    )
     exec_brand = DeepReportExecutor(execution=ReportExecutionConfig(pdf_client=pdf_brand))
     art_brand = await exec_brand.run(
         "tsk_brand",
@@ -628,13 +634,9 @@ async def test_m18_review_regressions_theme_priority_and_morphdoc(monkeypatch: A
     # 2. PdfRenderClient.locked_theme 压倒 request/default_theme
     pdf_locked = PdfRenderClient(
         "http://morphdoc.local",
-        http_client=http_c,
-        default_theme="corp-brand",
-        locked_theme="locked-policy",
+        config=PdfClientConfig(http_client=http_c, default_theme="corp-brand", locked_theme="locked-policy"),
     )
-    exec_locked = DeepReportExecutor(
-        execution=ReportExecutionConfig(pdf_client=pdf_locked, default_theme="exec-theme")
-    )
+    exec_locked = DeepReportExecutor(execution=ReportExecutionConfig(pdf_client=pdf_locked, default_theme="exec-theme"))
     art_locked = await exec_locked.run(
         "tsk_locked",
         {
@@ -660,8 +662,8 @@ async def test_m18_review_regressions_theme_priority_and_morphdoc(monkeypatch: A
             captured_morphdoc_kwargs.append(dict(kwargs))
 
     monkeypatch.setattr(morphdoc_pkg, "MorphdocClient", CapturingMorphdoc)
-    pdf_true = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=True)
-    pdf_false = PdfRenderClient("http://morphdoc.local", strip_loopback_assets=False)
+    pdf_true = PdfRenderClient("http://morphdoc.local", config=PdfClientConfig(strip_loopback_assets=True))
+    pdf_false = PdfRenderClient("http://morphdoc.local", config=PdfClientConfig(strip_loopback_assets=False))
     assert isinstance(pdf_true._morphdoc, CapturingMorphdoc)
     assert isinstance(pdf_false._morphdoc, CapturingMorphdoc)
     assert captured_morphdoc_kwargs[0]["strip_loopback_assets"] is True
@@ -802,7 +804,7 @@ async def test_r02_pdf_standalone_sanitize_and_hitl_guard_regressions(monkeypatc
     # 1. [P1] 屏蔽 hitl_confirm 模块后调用 delegate_pdf_export 仍可正常脱敏且不报 ImportError
     monkeypatch.setitem(sys.modules, "tidaltolabs.agent_plugins.hitl_confirm", None)
     pdf_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"%PDF-1.4\n")))
-    pdf_client = PdfRenderClient("http://morphdoc.local", http_client=pdf_http)
+    pdf_client = PdfRenderClient("http://morphdoc.local", config=PdfClientConfig(http_client=pdf_http))
     pdf_app = _mock_app(lambda _r: httpx.Response(200, json={}))
     pdf_app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     pdf_app.register_capability(PdfCapability(pdf_client))
@@ -845,22 +847,26 @@ async def test_r02_pdf_standalone_sanitize_and_hitl_guard_regressions(monkeypatc
         )
 
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_deep_report",),
-        task_kind="deep_report",
-        draft_store=store,
-        max_revisions=2,
-        draft_inspector=_inspect,
-        draft_enricher=_enrich,
-        request_builder=lambda d, _ctx: HitlRequestPayload(request_id=d.draft_id, kind="approval", prompt="ok"),
-        on_before_confirm=lambda d, _p, _ctx: RouteHitlPause(
-            request=HitlRequestPayload(
-                request_id=d.draft_id,
-                kind="approval",
-                prompt="final",
-                allow_custom_input=False,
-                metadata={"revisionsExhausted": True},
-            )
-        ),
+        HitlConfirmConfig(
+            tool_names=("delegate_deep_report",),
+            task_kind="deep_report",
+            draft_store=store,
+            request_builder=lambda d, _ctx: HitlRequestPayload(request_id=d.draft_id, kind="approval", prompt="ok"),
+            policy=HitlPolicyConfig(max_revisions=2),
+            callbacks=HitlCallbacks(
+                draft_inspector=_inspect,
+                draft_enricher=_enrich,
+                on_before_confirm=lambda d, _p, _ctx: RouteHitlPause(
+                    request=HitlRequestPayload(
+                        request_id=d.draft_id,
+                        kind="approval",
+                        prompt="final",
+                        allow_custom_input=False,
+                        metadata={"revisionsExhausted": True},
+                    )
+                ),
+            ),
+        )
     )
     pause = await hook.before_tool(
         ToolCallRequest(call_id="c1", name="delegate_deep_report", arguments={"topic": "T", "sql": "KEEP"}),

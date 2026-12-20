@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import ssl
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-import httpx
 from tidaltolabs.agent_core import AgentRuntimeApp, TurnInput
 from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
@@ -21,12 +20,8 @@ from tidaltolabs.agent_protocol import (
     StepStartPayload,
 )
 
-from tidaltolabs.agent_eval._http_sse import (
-    HttpSseSession,
-    RichTelemetryBuffer,
-    normalize_url_path,
-    validate_path_template,
-)
+from tidaltolabs.agent_eval._http_sse import RichTelemetryBuffer, validate_path_template
+from tidaltolabs.agent_eval.async_runner import RemoteHttpSseEvalTransport, RemoteSseTransportConfig
 from tidaltolabs.agent_eval.judge import LlmReplyJudge
 from tidaltolabs.agent_eval.metrics import percentile_value
 from tidaltolabs.agent_eval.models import (
@@ -391,55 +386,53 @@ class GoldenEvalRunner:
         return _build_suite_report(results)
 
 
+@dataclass(frozen=True, kw_only=True)
+class RemoteEvalConfig:
+    """`RemoteSseEvalRunner` 并发度、规则引擎与 LLM 评审员配置。"""
+
+    concurrency: int = 4
+    rule_engine: EvalRuleEngine | None = None
+    judge: LlmReplyJudge | None = None
+    judge_timeout_seconds: float = 30.0
+
+
 class RemoteSseEvalRunner:
     """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（支持 19 类标准 SSE v1 解析）。"""
 
     def __init__(
         self,
-        base_url: str,
+        base_url: str | None = None,
         *,
-        stream_path: str = "/runs/stream",
-        headers: Mapping[str, str] | None = None,
-        http_client: httpx.AsyncClient | None = None,
-        verify: bool | str | ssl.SSLContext = True,
-        headers_provider: Callable[[], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None = None,
-        start_run_path: str | None = None,
-        stream_run_path: str | None = None,
-        run_id_extractor: Callable[[Mapping[str, Any]], str] | None = None,
-        response_unwrapper: Callable[[Any], Any] | None = None,
-        concurrency: int = 4,
-        timeout_seconds: float = 60.0,
-        rule_engine: EvalRuleEngine | None = None,
-        judge: LlmReplyJudge | None = None,
-        judge_timeout_seconds: float = 30.0,
+        transport: RemoteHttpSseEvalTransport | None = None,
+        transport_config: RemoteSseTransportConfig | None = None,
+        config: RemoteEvalConfig | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
-        self._stream_path = normalize_url_path(stream_path)
-        self._verify = verify
-        self._start_run_path = normalize_url_path(start_run_path) if start_run_path else None
-        self._stream_run_path = normalize_url_path(stream_run_path) if stream_run_path else None
-        if self._start_run_path is not None:
-            validate_path_template("start_run_path", self._start_run_path, frozenset())
-        if self._stream_run_path is not None:
-            validate_path_template("stream_run_path", self._stream_run_path, frozenset({"run_id"}))
-        self._run_id_extractor = run_id_extractor
-        self._session = HttpSseSession(
-            base_url,
-            headers=headers,
-            headers_provider=headers_provider,
-            http_client=http_client,
-            verify=verify,
-            timeout_seconds=timeout_seconds,
-            response_unwrapper=response_unwrapper,
-        )
-        self._concurrency = max(1, concurrency)
-        self._rule_engine = rule_engine
-        self._judge = judge
-        self._judge_timeout_seconds = max(0.05, float(judge_timeout_seconds))
+        if (base_url is None) == (transport is None):
+            raise ValueError("RemoteSseEvalRunner 必须且只能传入 base_url 或 transport 其中之一")
+        cfg = config or RemoteEvalConfig()
+        self.config = cfg
+        if transport is not None:
+            self._transport = transport
+            self._owns_transport = False
+        else:
+            assert base_url is not None
+            self._transport = RemoteHttpSseEvalTransport(base_url, config=transport_config)
+            self._owns_transport = True
+        self._base_url = self._transport._base_url
+        self._stream_path = self._transport._stream_path
+        self._start_run_path = self._transport._start_run_path
+        self._stream_run_path = self._transport._stream_run_path
+        self._run_id_extractor = self._transport._run_id_extractor
+        self._session = self._transport._session
+        self._concurrency = max(1, cfg.concurrency)
+        self._rule_engine = cfg.rule_engine
+        self._judge = cfg.judge
+        self._judge_timeout_seconds = max(0.05, float(cfg.judge_timeout_seconds))
 
     async def aclose(self) -> None:
-        """释放内部自建的 HTTP 连接池。"""
-        await self._session.aclose()
+        """释放内部自建的 HTTP 连接池（外部注入的 `transport` 由调用方托管）。"""
+        if self._owns_transport:
+            await self._transport.aclose()
 
     async def _run_one(self, case: EvalCase, sem: asyncio.Semaphore) -> EvalCaseResult:
         async with sem:
@@ -600,6 +593,7 @@ __all__ = [
     "EvalCaseResult",
     "EvalSuiteReport",
     "GoldenEvalRunner",
+    "RemoteEvalConfig",
     "RemoteSseEvalRunner",
     "TelemetrySummary",
     "case_result_to_rule_turn",

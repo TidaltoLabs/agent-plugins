@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
@@ -20,7 +21,7 @@ from tidaltolabs.agent_core import (
     RouteDispatchAsync,
     TurnInput,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import (
     ArtifactRef,
     AsyncTaskRecord,
@@ -41,8 +42,10 @@ from tidaltolabs.agent_eval import (
     MarkdownReportValidator,
     PdfArtifactValidator,
     PreviewHtmlValidator,
+    RemoteEvalConfig,
     RemoteHttpSseEvalTransport,
     RemoteSseEvalRunner,
+    RemoteSseTransportConfig,
     XlsxArtifactValidator,
     case_result_to_rule_turn,
     load_async_eval_cases,
@@ -64,7 +67,7 @@ def _make_app(handler: Any) -> AgentRuntimeApp:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
     return AgentRuntimeApp(llm=router)
 
@@ -378,10 +381,8 @@ async def test_golden_and_remote_runners_and_telemetry() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(sse_handler)) as cli:
         r_runner = RemoteSseEvalRunner(
             "http://remote.eval",
-            stream_path="/chat",
-            http_client=cli,
-            rule_engine=EvalRuleEngine(),
-            judge=judge,
+            transport_config=RemoteSseTransportConfig(stream_path="/chat", http_client=cli),
+            config=RemoteEvalConfig(rule_engine=EvalRuleEngine(), judge=judge),
         )
         rep = await r_runner.run([EvalCase(case_id="rem1", prompt="hi", expected_substrings=("远端结果",))])
         assert rep.passed == 1 and rep.cache_hit_pct == 50.0
@@ -474,7 +475,9 @@ async def test_async_eval_runner_inprocess_and_remote_mocked(tmp_path: Path) -> 
         return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(r_handler)) as cli:
-        rt_ok = RemoteHttpSseEvalTransport("http://r.local", http_client=cli, poll_interval_seconds=0.01)
+        rt_ok = RemoteHttpSseEvalTransport(
+            "http://r.local", config=RemoteSseTransportConfig(http_client=cli, poll_interval_seconds=0.01)
+        )
         res_ok = await AsyncMultiTurnEvalRunner(rt_ok).run(
             [
                 AsyncEvalCase(
@@ -490,10 +493,12 @@ async def test_async_eval_runner_inprocess_and_remote_mocked(tmp_path: Path) -> 
 
         rt_to = RemoteHttpSseEvalTransport(
             "http://r.local",
-            headers={"x-timeout": "1"},
-            http_client=cli,
-            poll_interval_seconds=0.02,
-            leak_detector=lambda _c, _r: "leak",
+            config=RemoteSseTransportConfig(
+                headers={"x-timeout": "1"},
+                http_client=cli,
+                poll_interval_seconds=0.02,
+                leak_detector=lambda _c, _r: "leak",
+            ),
         )
         res_to = await AsyncMultiTurnEvalRunner(rt_to).run(
             [AsyncEvalCase(case_id="r_to", turns=("p",), timeout_seconds=0.05, cleanup_after=True)]
@@ -564,3 +569,23 @@ def test_xlsx_validator_rc2_formula_element_rels_and_numeric_values() -> None:
         )
         assert bad_rep.valid is False, f"应拦截危险公式: {bad_formula}"
         assert any(it.code == "XLSX_UNESCAPED_FORMULA" for it in bad_rep.issues)
+
+
+@pytest.mark.asyncio
+async def test_remote_sse_eval_runner_transport_injection_and_mutual_exclusion() -> None:
+    """验证 RemoteSseEvalRunner 支持外部注入 transport（且不误关）以及互斥参数校验。"""
+    from unittest.mock import AsyncMock
+
+    transport = RemoteHttpSseEvalTransport("http://eval.local")
+    transport_aclose = AsyncMock(wraps=transport.aclose)
+    object.__setattr__(transport, "aclose", transport_aclose)
+
+    runner = RemoteSseEvalRunner(transport=transport)
+    await runner.aclose()
+    assert transport_aclose.await_count == 0
+    await transport.aclose()
+
+    with pytest.raises(ValueError, match="必须且只能传入"):
+        RemoteSseEvalRunner()
+    with pytest.raises(ValueError, match="必须且只能传入"):
+        RemoteSseEvalRunner("http://eval.local", transport=transport)

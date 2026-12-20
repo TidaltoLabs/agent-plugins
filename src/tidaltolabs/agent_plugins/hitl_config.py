@@ -71,17 +71,24 @@ BeforeConfirmGuardFn = Callable[
 ]
 
 
-@dataclass(frozen=True)
-class HitlConfirmConfig:
-    """聚合 `MultiRoundHitlConfirmHook` 策略、限额、文案与可选扩展回调的配置对象。"""
+@dataclass(frozen=True, kw_only=True)
+class HitlPolicyConfig:
+    """多轮 HITL 确认策略、保护键与运行时限额配置。"""
 
-    tool_names: Collection[str]
-    task_kind: str
-    draft_store: HitlDraftStore
-    request_builder: DraftRequestBuilderFn
     confirm_policy: Literal["always", "when_ambiguous", "never"] = "always"
-    ambiguity_detector: AmbiguityDetectorFn | None = None
     protected_arg_keys: Collection[str] = DEFAULT_PROTECTED_ARG_KEYS
+    max_revisions: int = 3
+    ttl_seconds: int = 1800
+    order: int = 15
+    modes: Collection[str] | None = None
+    failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed"
+
+
+@dataclass(frozen=True, kw_only=True)
+class HitlCallbacks:
+    """多轮 HITL 确认流程的可选业务扩展回调集合。"""
+
+    ambiguity_detector: AmbiguityDetectorFn | None = None
     dispatch_payload_builder: DraftDispatchPayloadFn | None = None
     immediate_reply_builder: DraftImmediateReplyFn | None = None
     on_confirmed_dispatch: Callable[[Any, dict[str, Any], AgentContext], None] | None = None
@@ -89,14 +96,28 @@ class HitlConfirmConfig:
     draft_enricher: DraftEnricherFn | None = None
     on_revise: ReviseHandlerFn | None = None
     on_before_confirm: BeforeConfirmGuardFn | None = None
-    max_revisions: int = 3
-    ttl_seconds: int = 1800
-    order: int = 15
-    modes: Collection[str] | None = None
-    failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed"
+
+
+@dataclass(frozen=True, kw_only=True)
+class HitlUiDefaults:
+    """多轮 HITL 确认卡片的默认交互文案与元信息显隐配置。"""
+
     default_custom_input_label: str = "其他补充或修改意见"
     default_custom_input_placeholder: str = "若预设选项不符合需求，请直接输入调整要求"
     expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = True
+
+
+@dataclass(frozen=True, kw_only=True)
+class HitlConfirmConfig:
+    """聚合 `MultiRoundHitlConfirmHook` 必需绑定与三分层策略/回调/UI 配置对象。"""
+
+    tool_names: Collection[str]
+    task_kind: str
+    draft_store: HitlDraftStore
+    request_builder: DraftRequestBuilderFn
+    policy: HitlPolicyConfig = field(default_factory=HitlPolicyConfig)
+    callbacks: HitlCallbacks = field(default_factory=HitlCallbacks)
+    ui: HitlUiDefaults = field(default_factory=HitlUiDefaults)
 
 
 def sanitize_hitl_request_payload(
@@ -264,8 +285,11 @@ __all__ = [
     "DraftInspectionResult",
     "DraftInspectorFn",
     "DraftRequestBuilderFn",
+    "HitlCallbacks",
     "HitlConfirmConfig",
+    "HitlPolicyConfig",
     "HitlResolutionVerification",
+    "HitlUiDefaults",
     "ReviseHandlerFn",
     "_KeyedAsyncLockPool",
     "_apply_enriched_draft_helper",

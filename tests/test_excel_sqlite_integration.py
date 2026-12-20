@@ -17,6 +17,7 @@ from tidaltolabs.agent_plugins.excel import (
     ExcelExportExecutor,
     ExcelWriteConfig,
     KeyPrefixBucketChunkStrategy,
+    KeyPrefixChunkConfig,
     prepare_export_sql,
     stream_chunked_export_rows,
 )
@@ -25,9 +26,7 @@ from tidaltolabs.agent_plugins.excel import (
 def _create_seeded_sqlite(row_count: int = 5200) -> sqlite3.Connection:
     """在内存中构造含 5,200 行多日期与多前缀订单数据的真实 SQLite 数据库。"""
     conn = sqlite3.connect(":memory:", check_same_thread=False)
-    conn.execute(
-        "CREATE TABLE orders (order_code TEXT, biz_date TEXT, dept TEXT, amount INTEGER, note TEXT)"
-    )
+    conn.execute("CREATE TABLE orders (order_code TEXT, biz_date TEXT, dept TEXT, amount INTEGER, note TEXT)")
     rows: list[tuple[str | None, str | None, str, int, str]] = []
     for i in range(row_count):
         if i % 500 == 0:
@@ -62,10 +61,9 @@ async def test_sqlite_5200_rows_key_prefix_chunking_and_xlsx_validation() -> Non
     )
     ks = KeyPrefixBucketChunkStrategy(
         "order_code",
-        prefix_length=4,
-        dialect="sqlite",
-        target_rows_per_chunk=1500,
-        min_rows_to_chunk=100,
+        config=KeyPrefixChunkConfig(
+            prefix_length=4, dialect="sqlite", target_rows_per_chunk=1500, min_rows_to_chunk=100
+        ),
     )
     cols, row_it = await stream_chunked_export_rows(
         prep,
@@ -147,10 +145,7 @@ async def test_sqlite_5200_rows_key_prefix_chunking_and_xlsx_validation() -> Non
 
     ks_one = KeyPrefixBucketChunkStrategy(
         "order_code",
-        prefix_length=4,
-        dialect="sqlite",
-        target_rows_per_chunk=1,
-        min_rows_to_chunk=100,
+        config=KeyPrefixChunkConfig(prefix_length=4, dialect="sqlite", target_rows_per_chunk=1, min_rows_to_chunk=100),
     )
     _, boundary_it = await stream_chunked_export_rows(
         prep,
@@ -280,6 +275,7 @@ async def test_lazy_first_row_peek_and_sync_iterable_to_thread() -> None:
         write=ExcelWriteConfig(max_rows=300, spool_to_disk=False, progress_interval_rows=100),
     )
     progress_calls: list[int] = []
+
     async def _rec_prog(_s: str, pct: int, _m: str) -> None:
         progress_calls.append(pct)
 

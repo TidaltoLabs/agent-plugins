@@ -26,6 +26,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import HitlRequestEventPayload
@@ -47,6 +48,8 @@ from tidaltolabs.agent_plugins.excel import (
 )
 from tidaltolabs.agent_plugins.hitl_confirm import (
     DraftInspectionResult,
+    HitlCallbacks,
+    HitlConfirmConfig,
     MultiRoundHitlConfirmHook,
 )
 
@@ -61,16 +64,14 @@ def _build_router(handler: Any) -> LlmRouter:
         LlmKitConfig(
             providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
             models={
-                "p/main": ModelSpec(
-                    id="p/main", provider="p", model_name="main", kind="chat", api="openai-completions"
-                )
+                "p/main": ModelSpec(id="p/main", provider="p", model_name="main", kind="chat", api="openai-completions")
             },
             slots={
                 "chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/main"),
                 "chat.subagent": SlotBinding(slot="chat.subagent", kind="chat", primary="p/main"),
             },
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
 
 
@@ -242,8 +243,7 @@ async def test_export_candidate_capture_hook_as_concurrent_subagent_collector() 
                                             "arguments": json.dumps(
                                                 {
                                                     "sql": (
-                                                        f"SELECT user_id, val FROM dwd_{tag}_inc "
-                                                        "WHERE dt='2026-12-14'"
+                                                        f"SELECT user_id, val FROM dwd_{tag}_inc WHERE dt='2026-12-14'"
                                                     ),
                                                     "space_code": f"org.{tag}_drilldown",
                                                 }
@@ -431,12 +431,13 @@ async def test_hitl_inspector_max_self_corrections_fallback_and_on_before_confir
         return None
 
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _c: build_excel_confirm_request(d),
-        draft_inspector=inspector,
-        on_before_confirm=_before_confirm,
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _c: build_excel_confirm_request(d),
+            callbacks=HitlCallbacks(draft_inspector=inspector, on_before_confirm=_before_confirm),
+        )
     )
 
     # 模拟处于第 2 轮修订态（prev_draft 存在）
@@ -674,9 +675,7 @@ async def test_inspector_uses_latest_user_text_calibrates_hallucinated_rows_and_
 
     agg_sql = "SELECT org_level, COUNT(*) AS cnt FROM ads_org GROUP BY org_level"
     # 真实查询仅返回 3 行，但模型在工具参数中虚报 estimated_rows=50000 且标题不含“明细”二字
-    ctx.extras["_excel_export_candidate"] = ExportCandidate(
-        sql=agg_sql, row_count=3, granularity="aggregate"
-    )
+    ctx.extras["_excel_export_candidate"] = ExportCandidate(sql=agg_sql, row_count=3, granularity="aggregate")
     ctx.latest_user_text = "请帮我导出全体异常人员明细"
     ctx.turn_id = "turn_1"
 
@@ -724,10 +723,12 @@ async def test_hitl_hook_subagent_block_and_on_before_confirm_c17_c18_guards() -
     sub_ctx = app.create_context(user_id=20, username="u20", mode="data")
     sub_ctx.depth = 1
     hook_sub = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _c: build_excel_confirm_request(d),
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _c: build_excel_confirm_request(d),
+        )
     )
     sub_v = await hook_sub.before_tool(
         ToolCallRequest(call_id="sub_c1", name="delegate_excel_export", arguments={"title": "导出"}),
@@ -740,15 +741,19 @@ async def test_hitl_hook_subagent_block_and_on_before_confirm_c17_c18_guards() -
     # 2. on_before_confirm 返回 RouteDispatchAsync（未填 summary_payload）时自动剥离 sql 受保护字段（C18）
     ctx = app.create_context(user_id=20, username="u20", mode="data")
     hook_c18 = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _c: build_excel_confirm_request(d),
-        on_before_confirm=lambda _d, payload, _c: RouteDispatchAsync(
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
             task_kind="excel_export",
-            payload=payload,
-            immediate_reply="custom dispatch",
-        ),
+            draft_store=store,
+            request_builder=lambda d, _c: build_excel_confirm_request(d),
+            callbacks=HitlCallbacks(
+                on_before_confirm=lambda _d, payload, _c: RouteDispatchAsync(
+                    task_kind="excel_export",
+                    payload=payload,
+                    immediate_reply="custom dispatch",
+                ),
+            ),
+        )
     )
     v_pause = await hook_c18.before_tool(
         ToolCallRequest(
@@ -776,18 +781,22 @@ async def test_hitl_hook_subagent_block_and_on_before_confirm_c17_c18_guards() -
 
     # 3. on_before_confirm 返回 RouteHitlPause（allow_custom_input=False）时强兜底开启 C17
     hook_c17 = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _c: build_excel_confirm_request(d),
-        on_before_confirm=lambda d, _p, _c: RouteHitlPause(
-            request=HitlRequestPayload(
-                request_id=d.draft_id,
-                kind="approval",
-                prompt="二次确认",
-                allow_custom_input=False,
-            )
-        ),
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _c: build_excel_confirm_request(d),
+            callbacks=HitlCallbacks(
+                on_before_confirm=lambda d, _p, _c: RouteHitlPause(
+                    request=HitlRequestPayload(
+                        request_id=d.draft_id,
+                        kind="approval",
+                        prompt="二次确认",
+                        allow_custom_input=False,
+                    )
+                ),
+            ),
+        )
     )
     v_pause2 = await hook_c17.before_tool(
         ToolCallRequest(call_id="c_ok2", name="delegate_excel_export", arguments={"title": "导出2"}),
@@ -807,4 +816,3 @@ async def test_hitl_hook_subagent_block_and_on_before_confirm_c17_c18_guards() -
     )
     assert isinstance(v_route2, RouteHitlPause)
     assert v_route2.request.allow_custom_input is True
-

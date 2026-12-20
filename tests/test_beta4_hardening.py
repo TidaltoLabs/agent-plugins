@@ -35,6 +35,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import HitlRequestEventPayload
@@ -47,12 +48,15 @@ from tidaltolabs.agent_plugins.excel import (
     ExcelHitlConfig,
     ExcelWriteConfig,
     StreamingDualSheetWorkbookWriter,
+    WorkbookStyleConfig,
     normalize_excel_cell,
 )
 from tidaltolabs.agent_plugins.gateway import (
     LoopAwareConcurrencyGate,
     TurnClaimHeartbeat,
 )
+from tidaltolabs.agent_plugins.hitl_confirm import HitlConfirmConfig, HitlPolicyConfig
+from tidaltolabs.agent_plugins.im import CardStreamConfig
 from tidaltolabs.agent_plugins.report import (
     DeepReportExecutor,
     ReportCapability,
@@ -79,13 +83,11 @@ def _build_router(handler: Any) -> LlmRouter:
         LlmKitConfig(
             providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
             models={
-                "p/main": ModelSpec(
-                    id="p/main", provider="p", model_name="main", kind="chat", api="openai-completions"
-                )
+                "p/main": ModelSpec(id="p/main", provider="p", model_name="main", kind="chat", api="openai-completions")
             },
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/main")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
 
 
@@ -150,8 +152,7 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
 
     # 第 1 轮：模型调导出工具 -> 触发 HITL 确认卡（必须含 allow_custom_input=True 且不泄露 sql）
     frames1 = [
-        f
-        async for f in app.run_turn(TurnInput(message="导出订单", mode="data"), user_id="u1", conversation_uid="c1")
+        f async for f in app.run_turn(TurnInput(message="导出订单", mode="data"), user_id="u1", conversation_uid="c1")
     ]
     hitl1 = next(f.payload for f in frames1 if isinstance(f.payload, HitlRequestEventPayload))
     assert hitl1.allow_custom_input is True
@@ -250,8 +251,7 @@ async def test_multi_round_hitl_excel_revise_custom_input_confirm_zero_llm_and_c
 
     # 取消路径：重新生成草案后取消，0 次 LLM 调用且不产生 async_task_created
     frames4 = [
-        f
-        async for f in app.run_turn(TurnInput(message="再次导出", mode="data"), user_id="u1", conversation_uid="c2")
+        f async for f in app.run_turn(TurnInput(message="再次导出", mode="data"), user_id="u1", conversation_uid="c2")
     ]
     hitl4 = next(f.payload for f in frames4 if isinstance(f.payload, HitlRequestEventPayload))
     calls_before_cancel = llm_calls
@@ -396,9 +396,8 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
         buf,
         display_headers=["客户", "实付金额", "有效数", "=SUM(A1:A2)"],
         raw_headers=["user_id", "paid_amount", "valid_count", "dept"],
-        title='=HYPERLINK("http://evil")',
-        space_name="+SUM(A1:A2)",
-        escape_formulas=True,
+        write_config=ExcelWriteConfig(escape_formulas=True),
+        style_config=WorkbookStyleConfig(title='=HYPERLINK("http://evil")', space_name="+SUM(A1:A2)"),
     )
     assert writer.profiler is not None and writer.profiler._id_like == [True, False, False, False]
     assert writer._id_flags == [True, False, False, False]
@@ -411,14 +410,11 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
 
     with zipfile.ZipFile(io.BytesIO(buf.getvalue())) as zf:
         ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-        shared = [
-            "".join(si.itertext())
-            for si in ET.fromstring(zf.read("xl/sharedStrings.xml")).findall("s:si", ns)
-        ]
+        shared = ["".join(si.itertext()) for si in ET.fromstring(zf.read("xl/sharedStrings.xml")).findall("s:si", ns)]
         assert "'=SUM(A1:A2)" in shared
         assert "'=cmd|' /C calc'!A0" in shared
         assert "123456" in shared
-        assert "'=HYPERLINK(\"http://evil\")" in shared
+        assert '\'=HYPERLINK("http://evil")' in shared
         assert "'+SUM(A1:A2)" in shared
         sheet1 = ET.fromstring(zf.read("xl/worksheets/sheet1.xml"))
         cells = {c.attrib["r"]: c for c in sheet1.findall(".//s:c", ns)}
@@ -438,6 +434,7 @@ async def test_excel_decimal_summary_escape_raw_id_and_async_iterable_cancel(
         raw_headers=["col1"],
     )
     w_broken.write_rows([["ok"]])
+
     def _broken_summary(_s: dict[str, Any]) -> None:
         raise RuntimeError("boom")
 
@@ -582,7 +579,7 @@ async def test_gateway_and_eval_m08_fixes(tmp_path: pathlib.Path) -> None:
 
     # 4. KernelBoundaryGuard: frozenset / MappingProxyType / exclude_globs / check_substring_in_prompts
     (tmp_path / "core.py").write_text(
-        'from types import MappingProxyType\n'
+        "from types import MappingProxyType\n"
         'S = frozenset({"biz_tool_a"})\n'
         'M = MappingProxyType({"k": "biz_tool_b"})\n'
         'PROMPT = "请务必先调用 biz_tool_c 获取数据"\n',
@@ -605,18 +602,34 @@ async def test_gateway_and_eval_m08_fixes(tmp_path: pathlib.Path) -> None:
 
     # 5. suite_report_to_baseline 写入 reply_sha256 恢复零原文缓存疑点检测 & DecisionTelemetryProbe 排除 bool
     r_fast_1 = EvalCaseResult(
-        case_id="c1", passed=True, latency_ms=50, finish_reason="stop", events=("done",),
-        response_text="完全一致的缓存回复", llm_calls=1,
+        case_id="c1",
+        passed=True,
+        latency_ms=50,
+        finish_reason="stop",
+        events=("done",),
+        response_text="完全一致的缓存回复",
+        llm_calls=1,
         telemetry={"guardLatencyMs": True, "guardSource": "rule"},
     )
     r_fast_2 = EvalCaseResult(
-        case_id="c1", passed=True, latency_ms=60, finish_reason="stop", events=("done",),
-        response_text="完全一致的缓存回复", llm_calls=1,
+        case_id="c1",
+        passed=True,
+        latency_ms=60,
+        finish_reason="stop",
+        events=("done",),
+        response_text="完全一致的缓存回复",
+        llm_calls=1,
         telemetry={"guardLatencyMs": 20, "guardSource": "rule"},
     )
     suite_rep = EvalSuiteReport(
-        total=2, passed=2, failed=0, pass_rate_pct=100.0, avg_latency_ms=55.0,
-        p95_latency_ms=60, cache_hit_pct=0.0, results=(r_fast_1, r_fast_2),
+        total=2,
+        passed=2,
+        failed=0,
+        pass_rate_pct=100.0,
+        avg_latency_ms=55.0,
+        p95_latency_ms=60,
+        cache_hit_pct=0.0,
+        results=(r_fast_1, r_fast_2),
     )
     baseline = suite_report_to_baseline(suite_rep, suite="s1", model="m1")
     assert baseline["summary"]["cache_suspect_runs"] == 2
@@ -672,11 +685,13 @@ async def test_hitl_security_isolation_edge_cases_and_safety_telemetry() -> None
     ctx = app.create_context(user_id="u1", username="alice", mode="data", conversation_uid="conv_A")
 
     hook_report = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_deep_report",),
-        task_kind="report",
-        draft_store=store,
-        request_builder=lambda d, _c: build_report_confirm_request(d),
-        max_revisions=2,
+        HitlConfirmConfig(
+            tool_names=("delegate_deep_report",),
+            task_kind="report",
+            draft_store=store,
+            request_builder=lambda d, _c: build_report_confirm_request(d),
+            policy=HitlPolicyConfig(max_revisions=2),
+        )
     )
 
     # 2a. P1-4: report_pdf 的 draft_id 不应被 task_kind="report" 误判为已过期
@@ -894,10 +909,12 @@ async def test_b6_r2_safety_and_hitl_fixes(monkeypatch: pytest.MonkeyPatch) -> N
     assert d_again is not None and d_again.public_args["nested"]["a"] == 1
 
     hook_none_action = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_deep_report",),
-        task_kind="deep_report",
-        draft_store=store,
-        request_builder=lambda d, _c: HitlRequestPayload(request_id=d.draft_id, kind="approval", prompt="ok"),
+        HitlConfirmConfig(
+            tool_names=("delegate_deep_report",),
+            task_kind="deep_report",
+            draft_store=store,
+            request_builder=lambda d, _c: HitlRequestPayload(request_id=d.draft_id, kind="approval", prompt="ok"),
+        )
     )
     v_rev = await hook_none_action.route(
         TurnInput(
@@ -1067,8 +1084,7 @@ async def test_b6_r2_report_excel_and_eval_fixes(tmp_path: pathlib.Path, monkeyp
     ast_dir = tmp_path / "ast_src"
     ast_dir.mkdir()
     (ast_dir / "a.py").write_text(
-        'self.trace.branch(run_id, "命中分支", took=True)\n'
-        'self.trace.branch(run_id, at="具名分支")\n',
+        'self.trace.branch(run_id, "命中分支", took=True)\nself.trace.branch(run_id, at="具名分支")\n',
         encoding="utf-8",
     )
     bmap, bdym = scan_branch_calls_ast(ast_dir)
@@ -1111,8 +1127,10 @@ async def test_b6_r2_im_and_gateway_fixes() -> None:
         renderer=SimpleNamespace(render=build_feishu_process_card),
         send_card_fn=_send_card,
         patch_card_fn=lambda _id, _c: asyncio.sleep(0, result=True),
-        initial_delay_seconds=0.0,
-        step_title_resolver=lambda _n, _p: (_ for _ in ()).throw(RuntimeError("bad title")),
+        config=CardStreamConfig(
+            initial_delay_seconds=0.0,
+            step_title_resolver=lambda _n, _p: (_ for _ in ()).throw(RuntimeError("bad title")),
+        ),
     )
     f1 = SseEventFrame(
         event="step_start",

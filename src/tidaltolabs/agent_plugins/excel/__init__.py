@@ -1,5 +1,14 @@
 """Excel 导出积木导出入口（含 7 方言适配、Top-N 意图策略、分块探测与 Config 对象）。"""
 
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+from tidaltolabs.agent_plugins.excel._write_config import (
+    ExcelWriteConfig,
+    WorkbookStyleConfig,
+)
 from tidaltolabs.agent_plugins.excel.cells import (
     build_timestamped_export_filename,
     display_width,
@@ -21,7 +30,6 @@ from tidaltolabs.agent_plugins.excel.config import (
     ExcelExportConfig,
     ExcelFormattingConfig,
     ExcelHitlConfig,
-    ExcelWriteConfig,
 )
 from tidaltolabs.agent_plugins.excel.dialects import (
     AnsiDialectAdapter,
@@ -34,11 +42,6 @@ from tidaltolabs.agent_plugins.excel.dialects import (
     StarRocksDialectAdapter,
     resolve_dialect_adapter,
 )
-from tidaltolabs.agent_plugins.excel.exporter import (
-    ExcelExportCapability,
-    ExcelExportExecutor,
-    TabularBatchFetcher,
-)
 from tidaltolabs.agent_plugins.excel.granularity import (
     DEFAULT_AGGREGATE_INTENT_KEYWORDS,
     DEFAULT_AGGREGATE_TABLE_HINTS,
@@ -49,12 +52,6 @@ from tidaltolabs.agent_plugins.excel.granularity import (
     classify_sql_granularity,
     detect_aggregate_intent,
     detect_detail_intent,
-)
-from tidaltolabs.agent_plugins.excel.hitl import (
-    ExcelExportHitlSpec,
-    ExcelHitlGranularityInspector,
-    build_excel_confirm_request,
-    build_export_count_sql,
 )
 from tidaltolabs.agent_plugins.excel.intent import (
     DEFAULT_TOP_N_INTENT_RE,
@@ -94,9 +91,59 @@ from tidaltolabs.agent_plugins.excel.strategies import (
     ExportChunkSpec,
     ExportChunkStrategy,
     KeyPrefixBucketChunkStrategy,
+    KeyPrefixChunkConfig,
     SimpleProbeFn,
 )
 from tidaltolabs.agent_plugins.excel.workbook import StreamingDualSheetWorkbookWriter
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_plugins.excel.exporter import (
+        ExcelExportCapability as ExcelExportCapability,
+    )
+    from tidaltolabs.agent_plugins.excel.exporter import (
+        ExcelExportExecutor as ExcelExportExecutor,
+    )
+    from tidaltolabs.agent_plugins.excel.exporter import (
+        TabularBatchFetcher as TabularBatchFetcher,
+    )
+    from tidaltolabs.agent_plugins.excel.hitl import (
+        ExcelExportHitlSpec as ExcelExportHitlSpec,
+    )
+    from tidaltolabs.agent_plugins.excel.hitl import (
+        ExcelHitlGranularityInspector as ExcelHitlGranularityInspector,
+    )
+    from tidaltolabs.agent_plugins.excel.hitl import (
+        build_excel_confirm_request as build_excel_confirm_request,
+    )
+    from tidaltolabs.agent_plugins.excel.hitl import (
+        build_export_count_sql as build_export_count_sql,
+    )
+
+_RUNTIME_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ExcelExportCapability": ("tidaltolabs.agent_plugins.excel.exporter", "ExcelExportCapability"),
+    "ExcelExportExecutor": ("tidaltolabs.agent_plugins.excel.exporter", "ExcelExportExecutor"),
+    "TabularBatchFetcher": ("tidaltolabs.agent_plugins.excel.exporter", "TabularBatchFetcher"),
+    "ExcelExportHitlSpec": ("tidaltolabs.agent_plugins.excel.hitl", "ExcelExportHitlSpec"),
+    "ExcelHitlGranularityInspector": ("tidaltolabs.agent_plugins.excel.hitl", "ExcelHitlGranularityInspector"),
+    "build_excel_confirm_request": ("tidaltolabs.agent_plugins.excel.hitl", "build_excel_confirm_request"),
+    "build_export_count_sql": ("tidaltolabs.agent_plugins.excel.hitl", "build_export_count_sql"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """按需惰性加载依赖 `agent-runtime` 的导出执行器与 HITL 确认组件。"""
+    target = _RUNTIME_LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_path, attr_name = target
+    mod = importlib.import_module(mod_path)
+    value = getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
 
 __all__ = [
     "AllowedTableSpec",
@@ -137,6 +184,7 @@ __all__ = [
     "FastlaneReuseDecision",
     "GranularityAwareFastlaneGuard",
     "KeyPrefixBucketChunkStrategy",
+    "KeyPrefixChunkConfig",
     "MysqlDialectAdapter",
     "PLAIN_SELECT_FORBIDDEN_KEYWORDS",
     "PlainSelectContext",
@@ -153,6 +201,7 @@ __all__ = [
     "SummaryTableSection",
     "TabularBatchFetcher",
     "TopLevelLimitScan",
+    "WorkbookStyleConfig",
     "analyze_plain_select",
     "build_excel_confirm_request",
     "build_export_count_sql",

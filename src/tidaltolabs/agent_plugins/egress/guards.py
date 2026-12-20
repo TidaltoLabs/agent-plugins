@@ -6,6 +6,7 @@ import inspect
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from tidaltolabs.agent_core.context import AgentContext
@@ -89,35 +90,44 @@ def looks_unfinished(
     return bool(pattern.search(text.strip()[: max(1, opening_window)]))
 
 
+@dataclass(frozen=True, kw_only=True)
+class ReplyLanguageConfig:
+    """`ReplyLanguageExitGateHook` 语种占比门禁、改写配额与异常兜底配置。"""
+
+    order: int = 20
+    failure_policy: FailurePolicy = "fail_open"
+    rewrite_slot: str = "chat.main"
+    min_letters: int = 20
+    min_cjk_ratio: float = 0.3
+    max_rewrites: int = 2
+    max_tokens: int = 2048
+    fallback_reply: str = DEFAULT_LANGUAGE_FALLBACK_REPLY
+    fallback_on_exception: bool = False
+
+
 class ReplyLanguageExitGateHook:
     """出口语种强约束 Hook：中文提问却输出大段英文时，在落库发送前窄范围改写为简体中文。"""
 
     def __init__(
         self,
+        config: ReplyLanguageConfig | None = None,
         *,
-        order: int = 20,
-        failure_policy: FailurePolicy = "fail_open",
-        rewrite_slot: str = "chat.main",
-        min_letters: int = 20,
-        min_cjk_ratio: float = 0.3,
-        max_rewrites: int = 2,
-        max_tokens: int = 2048,
-        fallback_reply: str = DEFAULT_LANGUAGE_FALLBACK_REPLY,
         user_text_resolver: UserTextResolverFn | None = None,
         on_enforced: LanguageEnforcedCallback | None = None,
-        fallback_on_exception: bool = False,
     ) -> None:
-        self.order = int(order)
-        self.failure_policy: FailurePolicy = failure_policy
-        self._rewrite_slot = rewrite_slot
-        self._min_letters = max(1, int(min_letters))
-        self._min_cjk_ratio = float(min_cjk_ratio)
-        self._max_rewrites = max(1, int(max_rewrites))
-        self._max_tokens = max(128, int(max_tokens))
-        self._fallback_reply = fallback_reply
+        cfg = config or ReplyLanguageConfig()
+        self.config = cfg
+        self.order = int(cfg.order)
+        self.failure_policy: FailurePolicy = cfg.failure_policy
+        self._rewrite_slot = cfg.rewrite_slot
+        self._min_letters = max(1, int(cfg.min_letters))
+        self._min_cjk_ratio = float(cfg.min_cjk_ratio)
+        self._max_rewrites = max(1, int(cfg.max_rewrites))
+        self._max_tokens = max(128, int(cfg.max_tokens))
+        self._fallback_reply = cfg.fallback_reply
         self._user_text_resolver = user_text_resolver
         self._on_enforced = on_enforced
-        self._fallback_on_exception = bool(fallback_on_exception)
+        self._fallback_on_exception = bool(cfg.fallback_on_exception)
 
     async def _notify_enforced(
         self,
@@ -268,6 +278,7 @@ class UnfinishedTenseExitGateHook:
 __all__ = [
     "DEFAULT_LANGUAGE_FALLBACK_REPLY",
     "LanguageEnforcedCallback",
+    "ReplyLanguageConfig",
     "ReplyLanguageExitGateHook",
     "UNFINISHED_OPENING",
     "UnfinishedTenseExitGateHook",

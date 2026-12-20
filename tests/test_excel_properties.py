@@ -79,8 +79,9 @@ def test_formula_injection_always_neutralized(prefix: str, body: str) -> None:
 @settings(max_examples=120, deadline=None)
 @given(
     text=st.text(alphabet=st.characters(blacklist_categories=["Cs"]), min_size=0, max_size=40).filter(
-        lambda s: not s.startswith(_FORMULA_PREFIXES)
-        and not s.lstrip(_LEADING_WS_FOR_FORMULA).startswith(_FORMULA_TRIGGERS)
+        lambda s: (
+            not s.startswith(_FORMULA_PREFIXES) and not s.lstrip(_LEADING_WS_FOR_FORMULA).startswith(_FORMULA_TRIGGERS)
+        )
     )
 )
 def test_safe_unicode_text_is_lossless(text: str) -> None:

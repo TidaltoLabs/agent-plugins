@@ -17,6 +17,7 @@ from tidaltolabs.agent_core.hooks import RouteDirectAnswer, RouteDispatchAsync
 from tidaltolabs.agent_protocol import HitlRequestPayload
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, RedisHitlDraftStore
 
+from tidaltolabs.agent_plugins.excel import KeyPrefixChunkConfig
 from tidaltolabs.agent_plugins.excel.chunker import (
     ChainedChunkStrategy,
     ChunkExecutionStats,
@@ -27,7 +28,7 @@ from tidaltolabs.agent_plugins.excel.chunker import (
 )
 from tidaltolabs.agent_plugins.excel.dialects import PostgresDialectAdapter
 from tidaltolabs.agent_plugins.gateway.admission import DailyTurnQuotaGuard, RedisQuotaStoreAdapter
-from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
+from tidaltolabs.agent_plugins.hitl_confirm import HitlConfirmConfig, HitlPolicyConfig, MultiRoundHitlConfirmHook
 
 pytestmark = pytest.mark.infra
 
@@ -187,16 +188,17 @@ async def test_infra_redis_hitl_lua_concurrency_ttl_and_ownership() -> None:
         assert await client.ping() is True
         store = RedisHitlDraftStore(client, key_prefix=prefix, use_hash_tag=True)
         hook = MultiRoundHitlConfirmHook(
-            tool_names=("delegate_deep_report",),
-            task_kind="deep_report",
-            draft_store=store,
-            max_revisions=2,
-            ttl_seconds=60,
-            request_builder=lambda d, _c: HitlRequestPayload(
-                request_id=d.draft_id,
-                kind="approval",
-                prompt="请确认执行深度报告",
-            ),
+            HitlConfirmConfig(
+                tool_names=("delegate_deep_report",),
+                task_kind="deep_report",
+                draft_store=store,
+                request_builder=lambda d, _c: HitlRequestPayload(
+                    request_id=d.draft_id,
+                    kind="approval",
+                    prompt="请确认执行深度报告",
+                ),
+                policy=HitlPolicyConfig(max_revisions=2, ttl_seconds=60),
+            )
         )
         mode = ModeSpec(name="data", system_prompt="sys")
         owner_ctx = _make_ctx(user_id="u_owner", conversation_uid="conv_1", mode="data")
@@ -420,10 +422,9 @@ async def test_infra_postgres_dialect_chunker_and_exists_probe() -> None:
             prepared_date,
             strategy=KeyPrefixBucketChunkStrategy(
                 column="region_code",
-                prefix_length=2,
-                target_rows_per_chunk=15,
-                min_rows_to_chunk=10,
-                dialect="postgres",
+                config=KeyPrefixChunkConfig(
+                    prefix_length=2, target_rows_per_chunk=15, min_rows_to_chunk=10, dialect="postgres"
+                ),
             ),
             execute_chunk_query=_pg_exec,
             on_stats=prefix_stats.append,
@@ -446,7 +447,9 @@ async def test_infra_postgres_dialect_chunker_and_exists_probe() -> None:
             strategy=ChainedChunkStrategy(
                 [
                     DateRangeChunkStrategy(date_column="order_date", min_rows_to_chunk=10, dialect="postgres"),
-                    KeyPrefixBucketChunkStrategy(column="region_code", min_rows_to_chunk=10, dialect="postgres"),
+                    KeyPrefixBucketChunkStrategy(
+                        column="region_code", config=KeyPrefixChunkConfig(min_rows_to_chunk=10, dialect="postgres")
+                    ),
                 ]
             ),
             execute_chunk_query=_pg_exec,

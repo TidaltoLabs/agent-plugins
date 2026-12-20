@@ -33,11 +33,20 @@ from tidaltolabs.agent_eval import (
     KernelBoundaryGuard,
     LlmReplyJudge,
     RemoteSseEvalRunner,
+    RemoteSseTransportConfig,
     case_result_to_rule_turn,
     summarize_trace_events,
 )
 from tidaltolabs.agent_eval.judge import JudgeResult
-from tidaltolabs.agent_llm import LlmError, LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import (
+    LlmError,
+    LlmKitConfig,
+    LlmRouter,
+    ModelSpec,
+    ProviderConfig,
+    RouterOptions,
+    SlotBinding,
+)
 from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
     ContentResetPayload,
@@ -57,11 +66,12 @@ from tidaltolabs.agent_plugins.gateway import (
     SessionDebounceBatcher,
 )
 from tidaltolabs.agent_plugins.im import (
+    CardStreamConfig,
     ProcessCardRenderer,
     ProcessCardState,
     ThrottledCardStreamSink,
 )
-from tidaltolabs.agent_plugins.pdf import PdfExportExecutor, PdfRenderClient
+from tidaltolabs.agent_plugins.pdf import PdfClientConfig, PdfExportExecutor, PdfRenderClient
 from tidaltolabs.agent_plugins.report import ReportCapability, ReportExecutionConfig, ReportPipelineConfig
 from tidaltolabs.agent_plugins.safety import (
     AhoCorasickMatcher,
@@ -83,7 +93,7 @@ def _mock_router(handler: Any, *, slots: dict[str, SlotBinding] | None = None) -
         },
         slots=slots or {"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/chat")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +396,9 @@ async def test_eval_trace_compat_runners_coverage_and_boundary_guard(tmp_path: p
             lambda _req: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse_bytes)
         )
     )
-    remote_runner = RemoteSseEvalRunner("http://mock.remote", http_client=remote_client)
+    remote_runner = RemoteSseEvalRunner(
+        "http://mock.remote", transport_config=RemoteSseTransportConfig(http_client=remote_client)
+    )
     r_report = await remote_runner.run(
         [EvalCase(case_id="rc1", prompt="创建任务", expected_finish_reason="hitl_paused")]
     )
@@ -417,9 +429,7 @@ async def test_eval_trace_compat_runners_coverage_and_boundary_guard(tmp_path: p
     fake_kernel_dir = tmp_path / "fake_kernel"
     fake_kernel_dir.mkdir()
     (fake_kernel_dir / "leak.py").write_text(
-        'SIDE_TABLE = ["biz_tool_a"]\n'
-        'x = "biz_" + "tool_b"\n'
-        'y = f"biz_{\'tool_c\'}"\n',
+        'SIDE_TABLE = ["biz_tool_a"]\nx = "biz_" + "tool_b"\ny = f"biz_{\'tool_c\'}"\n',
         encoding="utf-8",
     )
     b_guard = KernelBoundaryGuard(["biz_tool_a", "biz_tool_b", "biz_tool_c"])
@@ -623,8 +633,10 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
 
     pdf_client = PdfRenderClient(
         "http://pdf.local",
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"%PDF-1.4\n"))
+        config=PdfClientConfig(
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"%PDF-1.4\n"))
+            ),
         ),
     )
     ok_router = _mock_router(
@@ -687,9 +699,7 @@ async def test_excel_18digit_report_isolation_im_error_and_pdf_filename() -> Non
         renderer=CaptureRenderer(),
         send_card_fn=send_card,
         patch_card_fn=patch_card,
-        initial_delay_seconds=0.0,
-        min_patch_interval_seconds=0.0,
-        max_preview_chars=10,
+        config=CardStreamConfig(initial_delay_seconds=0.0, min_patch_interval_seconds=0.0, max_preview_chars=10),
     )
     sink.card_message_id = "msg_card_1"
     await sink.on_frame(
@@ -894,7 +904,9 @@ async def test_m04b_review_fixes_eval_scheduler_and_versions() -> None:
             lambda _req: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=eof_no_nl)
         )
     )
-    eof_runner = RemoteSseEvalRunner("http://mock.remote", http_client=eof_client)
+    eof_runner = RemoteSseEvalRunner(
+        "http://mock.remote", transport_config=RemoteSseTransportConfig(http_client=eof_client)
+    )
     eof_rep = await eof_runner.run([EvalCase(case_id="e1", prompt="p", expected_finish_reason="stop")])
     assert eof_rep.passed == 1 and "done" in eof_rep.results[0].events
     await eof_runner.aclose()
@@ -911,16 +923,17 @@ async def test_m04b_review_fixes_eval_scheduler_and_versions() -> None:
     bad_sch = await s_create.handler({"name": "j", "prompt": "p", "interval_seconds": "bad_int"}, s_ctx)
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
-    pdf_c = PdfRenderClient(base_url="http://mock.pdf", http_client=httpx.AsyncClient())
-    assert ExcelExportCapability(lambda *_a: None).version == "1.1.0rc1"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.1.0rc1"
-    assert ReportCapability().version == "1.1.0rc1"
-    assert SafetyCapability(s_hook).version == "1.1.0rc1"
-    assert sched_cap.version == "1.1.0rc1"
+    pdf_c = PdfRenderClient(base_url="http://mock.pdf", config=PdfClientConfig(http_client=httpx.AsyncClient()))
+    assert ExcelExportCapability(lambda *_a: None).version == "1.1.0rc2"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.1.0rc2"
+    assert ReportCapability().version == "1.1.0rc2"
+    assert SafetyCapability(s_hook).version == "1.1.0rc2"
+    assert sched_cap.version == "1.1.0rc2"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()
     with pytest.MonkeyPatch.context() as mp:
+
         async def _fake_complete(*_a: Any, **_k: Any) -> str:
             return "正文"
 
@@ -981,7 +994,7 @@ async def test_b6_plugins_rc_gateway_safety_im_and_scheduler() -> None:
         renderer=_CapRenderer(),
         send_card_fn=_send_c,
         patch_card_fn=_patch_c,
-        min_patch_interval_seconds=0.0,
+        config=CardStreamConfig(min_patch_interval_seconds=0.0),
     )
     await sink.on_frame(
         SseEventFrame(
@@ -1049,7 +1062,9 @@ async def test_b6_plugins_rc_delegate_stash_and_pdf_fields() -> None:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200))),
+        options=RouterOptions(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200)))
+        ),
     )
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -1074,7 +1089,7 @@ async def test_b6_plugins_rc_delegate_stash_and_pdf_fields() -> None:
 
     pdf_client = PdfRenderClient(
         "http://pdf.local",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_pdf_handler)),
+        config=PdfClientConfig(http_client=httpx.AsyncClient(transport=httpx.MockTransport(_pdf_handler))),
     )
     app.register_capability(PdfCapability(pdf_client))
     app.register_capability(ReportCapability())
@@ -1170,14 +1185,16 @@ async def test_b6_plugins_rc_eval_fixes() -> None:
 
     remote_eval = RemoteSseEvalRunner(
         "http://eval.local",
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda r: httpx.Response(
-                    200 if r.url.path == "/runs/stream" else 404,
-                    text="data: {}\n\n",
-                    headers={"content-type": "text/event-stream"},
+        transport_config=RemoteSseTransportConfig(
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda r: httpx.Response(
+                        200 if r.url.path == "/runs/stream" else 404,
+                        text="data: {}\n\n",
+                        headers={"content-type": "text/event-stream"},
+                    )
                 )
-            )
+            ),
         ),
     )
     assert remote_eval._stream_path == "/runs/stream"

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from tidaltolabs.agent_plugins.pdf.client import (
     _MORPHDOC_REEXPORTS,
     PdfCapability,
+    PdfClientConfig,
     PdfExportExecutor,
     PdfRenderClient,
     _load_morphdoc_attr,
@@ -60,6 +61,7 @@ __all__ = [
     "MorphdocClient",
     "MorphdocError",
     "PdfCapability",
+    "PdfClientConfig",
     "PdfExportExecutor",
     "PdfRenderClient",
     "PdfRenderRequest",

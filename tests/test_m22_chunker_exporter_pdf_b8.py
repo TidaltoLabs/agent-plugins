@@ -31,13 +31,15 @@ from tidaltolabs.agent_plugins.excel import (
     ExcelFormattingConfig,
     ExcelWriteConfig,
     KeyPrefixBucketChunkStrategy,
+    KeyPrefixChunkConfig,
     StreamingDualSheetWorkbookWriter,
     SummaryTableSection,
+    WorkbookStyleConfig,
     analyze_plain_select,
     prepare_export_sql,
     stream_chunked_export_rows,
 )
-from tidaltolabs.agent_plugins.pdf import PdfRenderClient, PdfRenderRequest
+from tidaltolabs.agent_plugins.pdf import PdfClientConfig, PdfRenderClient, PdfRenderRequest
 
 
 async def test_chunker_chinese_aliases_join_subquery_and_auto_date_discovery() -> None:
@@ -150,13 +152,15 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
 
     ks = KeyPrefixBucketChunkStrategy(
         "code",
-        prefix_length=4,
-        cast_type=None,
-        merge_empty_with_null=True,
-        escape_backslash=False,
-        target_rows_per_chunk=50,
-        min_rows_to_chunk=10,
-        dialect="starrocks",
+        config=KeyPrefixChunkConfig(
+            prefix_length=4,
+            cast_type=None,
+            merge_empty_with_null=True,
+            escape_backslash=False,
+            target_rows_per_chunk=50,
+            min_rows_to_chunk=10,
+            dialect="starrocks",
+        ),
     )
     plan = await ks.plan_chunks(prep, probe_query=_probe_3col)
     assert "_t_probe" not in seen_sql[0]
@@ -172,14 +176,16 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
     # StarRocks 无安全二进制 COLLATE 修饰，即使显式开启 predicate_mode="range" 也必须强制回退 SUBSTR
     ks_range = KeyPrefixBucketChunkStrategy(
         "code",
-        prefix_length=4,
-        cast_type=None,
-        merge_empty_with_null=True,
-        escape_backslash=False,
-        target_rows_per_chunk=50,
-        min_rows_to_chunk=10,
-        dialect="starrocks",
-        predicate_mode="range",
+        config=KeyPrefixChunkConfig(
+            prefix_length=4,
+            cast_type=None,
+            merge_empty_with_null=True,
+            escape_backslash=False,
+            target_rows_per_chunk=50,
+            min_rows_to_chunk=10,
+            dialect="starrocks",
+            predicate_mode="range",
+        ),
     )
     range_plan = await ks_range.plan_chunks(prep, probe_query=_probe_3col)
     range_preds = [c.where_predicate for c in range_plan.chunks]
@@ -189,18 +195,20 @@ async def test_key_prefix_bucket_zero_sentinel_collision_in_clause_and_chained()
     # Postgres 具备安全二进制 COLLATE "C"，显式 predicate_mode="range" 可合并相邻定长前缀
     ks_range_pg = KeyPrefixBucketChunkStrategy(
         "code",
-        prefix_length=4,
-        cast_type=None,
-        merge_empty_with_null=True,
-        escape_backslash=False,
-        target_rows_per_chunk=50,
-        min_rows_to_chunk=10,
-        dialect="postgres",
-        predicate_mode="range",
+        config=KeyPrefixChunkConfig(
+            prefix_length=4,
+            cast_type=None,
+            merge_empty_with_null=True,
+            escape_backslash=False,
+            target_rows_per_chunk=50,
+            min_rows_to_chunk=10,
+            dialect="postgres",
+            predicate_mode="range",
+        ),
     )
     pg_range_preds = [c.where_predicate for c in (await ks_range_pg.plan_chunks(prep, probe_query=_probe_3col)).chunks]
     assert any("SUBSTR(code, 1, 4) IN ('__NULL__')" in p for p in pg_range_preds)
-    assert any('(code COLLATE "C" >= \'O101\' AND code COLLATE "C" < \'O103\')' in p for p in pg_range_preds)
+    assert any("(code COLLATE \"C\" >= 'O101' AND code COLLATE \"C\" < 'O103')" in p for p in pg_range_preds)
 
     # ChainedChunkStrategy：策略 1 无日期范围自动回退策略 2
     chain = ChainedChunkStrategy([DateRangeChunkStrategy(None, min_rows_to_chunk=10), ks])
@@ -212,10 +220,7 @@ async def test_stream_chunked_three_bug_fixes_and_stats() -> None:
     """验证 stream_chunked_export_rows 的 +1 行真实截断信号、首块 0 行保表头与首块前取消检查。"""
     prep = prepare_export_sql("SELECT id, name FROM emp WHERE status = 'ACTIVE'", max_rows=100)
     ks = KeyPrefixBucketChunkStrategy(
-        "id",
-        min_rows_to_chunk=1,
-        target_rows_per_chunk=1,
-        dialect="starrocks",
+        "id", config=KeyPrefixChunkConfig(min_rows_to_chunk=1, target_rows_per_chunk=1, dialect="starrocks")
     )
 
     # 1. Bug 3: 首块探测或执行前检查取消
@@ -272,10 +277,7 @@ async def test_stream_chunked_three_bug_fixes_and_stats() -> None:
     _, exact_it = await stream_chunked_export_rows(
         prep,
         strategy=KeyPrefixBucketChunkStrategy(
-            "id",
-            min_rows_to_chunk=1,
-            target_rows_per_chunk=2,
-            dialect="starrocks",
+            "id", config=KeyPrefixChunkConfig(min_rows_to_chunk=1, target_rows_per_chunk=2, dialect="starrocks")
         ),
         execute_chunk_query=_exact_boundary_exec,
         max_rows=2,
@@ -295,11 +297,13 @@ async def test_exporter_multisheet_auto_partitions_callables_profile_caliber_and
         prof_path,
         display_headers=["编号", "金额"],
         raw_headers=["id", "amt"],
-        sheet_max_rows=2,
-        summary_style="profile",
-        caliber_note_suffix=lambda s: f"动态分片数={s['sheetCount']}",
-        extra_summary_sections=lambda s: (
-            SummaryTableSection("延迟追加", ("键", "值"), (("总表数", s["sheetCount"]),)),
+        write_config=ExcelWriteConfig(sheet_max_rows=2),
+        style_config=WorkbookStyleConfig(
+            summary_style="profile",
+            caliber_note_suffix=lambda s: f"动态分片数={s['sheetCount']}",
+            extra_summary_sections=lambda s: (
+                SummaryTableSection("延迟追加", ("键", "值"), (("总表数", s["sheetCount"]),)),
+            ),
         ),
     )
     writer.write_rows([[1, 10], [2, 20], [3, 30]])
@@ -334,7 +338,7 @@ async def test_exporter_multisheet_auto_partitions_callables_profile_caliber_and
 
         return await stream_chunked_export_rows(
             prep,
-            strategy=KeyPrefixBucketChunkStrategy("id", min_rows_to_chunk=1),
+            strategy=KeyPrefixBucketChunkStrategy("id", config=KeyPrefixChunkConfig(min_rows_to_chunk=1)),
             execute_chunk_query=_q,
             max_rows=2,
         )
@@ -412,12 +416,14 @@ def test_policies_p2_2_packed_json_blocking_and_pdf_build_render_payload() -> No
 
     client = PdfRenderClient(
         "http://morphdoc.local",
-        http_client=httpx.AsyncClient(),
-        default_theme="slate",
-        locked_theme="locked-corp",
-        default_margins={"top": "10mm", "left": "12mm"},
-        default_export_config={"pageSize": "A4", "footer": True},
-        strip_loopback_assets=False,
+        config=PdfClientConfig(
+            http_client=httpx.AsyncClient(),
+            default_theme="slate",
+            locked_theme="locked-corp",
+            default_margins={"top": "10mm", "left": "12mm"},
+            default_export_config={"pageSize": "A4", "footer": True},
+            strip_loopback_assets=False,
+        ),
     )
     payload = client.build_render_payload(
         PdfRenderRequest(

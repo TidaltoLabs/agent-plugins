@@ -29,10 +29,15 @@ from tidaltolabs.agent_plugins.excel.config import (
     ExcelExportConfig,
     ExcelFormattingConfig,
     ExcelWriteConfig,
+    WorkbookStyleConfig,
 )
 from tidaltolabs.agent_plugins.excel.hitl import build_excel_confirm_request
 from tidaltolabs.agent_plugins.excel.workbook import StreamingDualSheetWorkbookWriter
 from tidaltolabs.agent_plugins.hitl_confirm import (
+    HitlCallbacks,
+    HitlConfirmConfig,
+    HitlPolicyConfig,
+    HitlUiDefaults,
     MultiRoundHitlConfirmHook,
     strip_protected_dict_keys,
 )
@@ -177,21 +182,25 @@ class ExcelExportExecutor:
                 target_dest,
                 display_headers=display_headers,
                 raw_headers=columns,
-                masked_headers=masked_headers,
-                title=title,
-                space_name=eff_space,
-                scope_name_sanitizer=self._scope_name_sanitizer,
-                max_rows_limit=self._max_rows,
-                sheet_max_rows=self._sheet_max_rows,
-                limit_meta=eff_limit_meta,
-                data_sheet_name=sheet_name,
-                summary_sheet_name=profile_sheet,
-                escape_formulas=self._escape_formulas,
-                summary_style=self._summary_style,
-                row_transformer=self._row_transformer,
-                extra_summary_sections=self._extra_summary_sections,
-                caliber_note_suffix=self._caliber_note_suffix,
-                auto_render_sheet_partitions=self._auto_render_sheet_partitions,
+                write_config=ExcelWriteConfig(
+                    max_rows=self._max_rows,
+                    sheet_max_rows=self._sheet_max_rows,
+                    escape_formulas=self._escape_formulas,
+                    limit_meta=eff_limit_meta,
+                ),
+                style_config=WorkbookStyleConfig(
+                    masked_headers=masked_headers,
+                    title=title,
+                    space_name=eff_space,
+                    data_sheet_name=sheet_name,
+                    summary_sheet_name=profile_sheet,
+                    scope_name_sanitizer=self._scope_name_sanitizer,
+                    summary_style=self._summary_style,
+                    row_transformer=self._row_transformer,
+                    extra_summary_sections=self._extra_summary_sections,
+                    caliber_note_suffix=self._caliber_note_suffix,
+                    auto_render_sheet_partitions=self._auto_render_sheet_partitions,
+                ),
             )
 
             exported_rows = 0
@@ -355,28 +364,36 @@ class ExcelExportCapability:
             store = hitl_cfg.draft_store or InMemoryHitlDraftStore()
             app.register_hook(
                 MultiRoundHitlConfirmHook(
-                    tool_names=("delegate_excel_export",),
-                    task_kind="excel_export",
-                    draft_store=store,
-                    request_builder=lambda draft, _ctx: build_excel_confirm_request(
-                        draft,
-                        spec=hitl_cfg.confirm_spec,
-                    ),
-                    confirm_policy=hitl_cfg.confirm_policy,
-                    ambiguity_detector=hitl_cfg.ambiguity_detector,
-                    protected_arg_keys=protected_keys,
-                    dispatch_payload_builder=hitl_cfg.dispatch_payload_builder,
-                    draft_inspector=hitl_cfg.draft_inspector,
-                    draft_enricher=hitl_cfg.draft_enricher,
-                    on_revise=hitl_cfg.on_revise,
-                    on_before_confirm=hitl_cfg.on_before_confirm,
-                    max_revisions=max_revisions,
-                    modes=modes or None,
-                    expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
-                    immediate_reply_builder=lambda _d, payload: (
-                        f"已按您确认的配置提交 Excel 导出任务「{payload.get('title', '全量明细导出')}」，"
-                        "完成后下载卡片将自动呈现在会话中。"
-                    ),
+                    HitlConfirmConfig(
+                        tool_names=("delegate_excel_export",),
+                        task_kind="excel_export",
+                        draft_store=store,
+                        request_builder=lambda draft, _ctx: build_excel_confirm_request(
+                            draft,
+                            spec=hitl_cfg.confirm_spec,
+                        ),
+                        policy=HitlPolicyConfig(
+                            confirm_policy=hitl_cfg.confirm_policy,
+                            protected_arg_keys=protected_keys,
+                            max_revisions=max_revisions,
+                            modes=modes or None,
+                        ),
+                        callbacks=HitlCallbacks(
+                            ambiguity_detector=hitl_cfg.ambiguity_detector,
+                            dispatch_payload_builder=hitl_cfg.dispatch_payload_builder,
+                            draft_inspector=hitl_cfg.draft_inspector,
+                            draft_enricher=hitl_cfg.draft_enricher,
+                            on_revise=hitl_cfg.on_revise,
+                            on_before_confirm=hitl_cfg.on_before_confirm,
+                            immediate_reply_builder=lambda _d, payload: (
+                                f"已按您确认的配置提交 Excel 导出任务「{payload.get('title', '全量明细导出')}」，"
+                                "完成后下载卡片将自动呈现在会话中。"
+                            ),
+                        ),
+                        ui=HitlUiDefaults(
+                            expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
+                        ),
+                    )
                 )
             )
 

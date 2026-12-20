@@ -2,6 +2,27 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.1.0-rc.2] - 2026-12-20
+
+### 破坏性变更（零扁平兼容参数，统一 Config/Spec 对象装配）
+- **11 个公开类构造器全量收敛为 `@dataclass(frozen=True, kw_only=True)` Config/Spec 对象**（全仓含 `packages/agent-eval` 手工 `__init__ >= 10` 参公开类清零）：
+  1. `hitl_confirm.py` / `hitl_config.py`：`HitlConfirmConfig` 三分层为 `HitlPolicyConfig`、`HitlCallbacks`、`HitlUiDefaults`；`MultiRoundHitlConfirmHook(config: HitlConfirmConfig | None = None)`（未传抛出 `ValueError`），`hitl_confirm.py` 收敛至 `382 LOC`。
+  2. `excel/_write_config.py`（零 `agent-runtime` 硬依赖）：承载 `ExcelWriteConfig` 与 `WorkbookStyleConfig`，由 `excel/config.py`、`excel/workbook.py`、`excel/__init__.py` 再导出；`StreamingDualSheetWorkbookWriter(output_path, *, display_headers, raw_headers, write_config=None, style_config=None)`。
+  3. `pdf/client.py`：新增 `PdfClientConfig`；`PdfRenderClient(base_url=None, *, morphdoc_client=None, config=None)` 支持直接注入 `MorphdocClient`（全空或同传抛出 `ValueError`）。
+  4. `excel/strategies.py` / `excel/chunker.py`：新增 `KeyPrefixChunkConfig`；`KeyPrefixBucketChunkStrategy(column, *, config=None)`。
+  5. `im/sink.py`：新增 `CardStreamConfig`（含 `circuit_breaker_error_text` 默认熔断文案）；`ThrottledCardStreamSink(renderer, send_card_fn, patch_card_fn, *, config=None)`。
+  6. `excel/policies.py`：`DefaultExportSqlCapturePolicy` 改为 `@dataclass(frozen=True, kw_only=True)`。
+  7. `excel/hitl.py`：`ExcelHitlGranularityInspector` 改为 `@dataclass(frozen=True, kw_only=True)`。
+  8. `safety/guard.py`：`SemanticSafetyRechecker` 改为 `@dataclass(frozen=True, kw_only=True)`。
+  9. `egress/guards.py`：新增 `ReplyLanguageConfig`；`ReplyLanguageExitGateHook(config=None, *, user_text_resolver=None, on_enforced=None)`。
+  10. `packages/agent-eval`：`RemoteSseTransportConfig` + `RemoteHttpSseEvalTransport(base_url, *, config=None)`。
+  11. `packages/agent-eval`：`RemoteEvalConfig` + `RemoteSseEvalRunner(base_url=None, *, transport=None, transport_config=None, config=None)`（外部注入 `transport` 时 `aclose()` 不误关，全空或同传抛出 `ValueError`）。
+- **架构隔离加固**：`excel/__init__.py` 对依赖 `agent-runtime` 的 `excel.exporter` / `excel.hitl` 改为 PEP 562 惰性导出，`excel/config.py` 移除对 `hitl_confirm` 的顶层运行期导入，确保独立导入 `excel.workbook`、`excel._write_config`、`im`、`agent_eval` 零加载 `tidaltolabs.agent_runtime`。
+- **上游依赖对齐**：主包 `tidaltolabs-agent-plugins` 与独立包 `tidaltolabs-agent-eval` 统一升版至 `1.1.0rc2`（上游依赖边界 `>=1.1.0rc2,<2.0`），测试套件同步适配 `LlmRouter(..., options=RouterOptions(...))` 与 `TurnLifecycleCoordinator(..., ports=TurnPorts(...))`。
+
+### 修复
+- **`im/sink.py` 熔断终态渲染**：`ThrottledCardStreamSink.on_frame()` 处理 `done` 帧时识别 `finish_reason == "circuit_breaker"`，若尚未记录 `_error_text` 则切入失败/熔断态（优先使用 `reason_detail`，缺省回退 `config.circuit_breaker_error_text`）并强制 PATCH；并补齐对应单元测试。
+
 ## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更

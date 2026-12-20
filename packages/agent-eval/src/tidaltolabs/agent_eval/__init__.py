@@ -20,6 +20,7 @@ from tidaltolabs.agent_eval.async_runner import (
     InProcessRuntimeEvalTransport,
     LeakDetectorFn,
     RemoteHttpSseEvalTransport,
+    RemoteSseTransportConfig,
     load_async_eval_cases,
 )
 from tidaltolabs.agent_eval.boundary import (
@@ -81,6 +82,7 @@ from tidaltolabs.agent_eval.runner import (
     EvalCaseResult,
     EvalSuiteReport,
     GoldenEvalRunner,
+    RemoteEvalConfig,
     RemoteSseEvalRunner,
     TelemetrySummary,
     case_result_to_rule_turn,
@@ -92,7 +94,7 @@ from tidaltolabs.agent_eval.trace import (
     summarize_trace_events,
 )
 
-__version__ = "1.1.0rc1"
+__version__ = "1.1.0rc2"
 
 __all__ = [
     "__version__",
@@ -141,8 +143,10 @@ __all__ = [
     "PdfArtifactValidator",
     "PreviewHtmlValidator",
     "RefResolverFn",
+    "RemoteEvalConfig",
     "RemoteHttpSseEvalTransport",
     "RemoteSseEvalRunner",
+    "RemoteSseTransportConfig",
     "RuleEvaluation",
     "RuleFn",
     "RuleTurnResult",

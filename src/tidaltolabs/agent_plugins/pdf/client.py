@@ -7,7 +7,7 @@ import importlib
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -111,28 +111,40 @@ def _parse_optional_bool(raw: Any) -> bool | None:
     return None
 
 
+@dataclass(frozen=True, kw_only=True)
+class PdfClientConfig:
+    """`PdfRenderClient` 连接、鉴权、主题与排版默认配置对象。"""
+
+    api_key: str | None = None
+    http_client: httpx.AsyncClient | None = None
+    timeout_seconds: float = 60.0
+    max_concurrency: int | None = None
+    default_theme: str = "formal-report"
+    locked_theme: str | None = None
+    default_margins: Mapping[str, str] | None = None
+    default_export_config: Mapping[str, Any] | None = None
+    default_echarts_auto_polish: bool | None = None
+    default_mermaid_auto_fallback: bool | None = None
+    strip_loopback_assets: bool = True
+    loop_isolated_client: bool = False
+    http_limits: httpx.Limits | None = None
+    verify: bool | str | ssl.SSLContext = True
+
+
 class PdfRenderClient:
     """面向 Agent 编排的 MorphDoc 异步客户端薄桥接（将 `MorphdocError` 统一转为 `CoreError`）。"""
 
     def __init__(
         self,
-        base_url: str,
+        base_url: str | None = None,
         *,
-        api_key: str | None = None,
-        http_client: httpx.AsyncClient | None = None,
-        timeout_seconds: float = 60.0,
-        max_concurrency: int | None = None,
-        default_theme: str = "formal-report",
-        locked_theme: str | None = None,
-        default_margins: Mapping[str, str] | None = None,
-        default_export_config: Mapping[str, Any] | None = None,
-        default_echarts_auto_polish: bool | None = None,
-        default_mermaid_auto_fallback: bool | None = None,
-        strip_loopback_assets: bool = True,
-        loop_isolated_client: bool = False,
-        http_limits: httpx.Limits | None = None,
-        verify: bool | str | ssl.SSLContext = True,
+        morphdoc_client: MorphdocClient | None = None,
+        config: PdfClientConfig | None = None,
     ) -> None:
+        if (base_url is None) == (morphdoc_client is None):
+            raise ValueError("PdfRenderClient 必须且只能传入 base_url 或 morphdoc_client 其中之一")
+        cfg = config or PdfClientConfig()
+        self.config = cfg
         try:
             morphdoc_mod = importlib.import_module("tidaltolabs.morphdoc")
             morphdoc_cls = morphdoc_mod.MorphdocClient
@@ -143,28 +155,34 @@ class PdfRenderClient:
                 status_code=500,
             ) from exc
         self._morphdoc_error_cls: type[Exception] | None = getattr(morphdoc_mod, "MorphdocError", None)
-        self._default_theme = str(default_theme or "").strip() or "formal-report"
-        self._locked_theme = str(locked_theme).strip() if locked_theme and str(locked_theme).strip() else None
+        self._default_theme = str(cfg.default_theme or "").strip() or "formal-report"
+        self._locked_theme = (
+            str(cfg.locked_theme).strip() if cfg.locked_theme and str(cfg.locked_theme).strip() else None
+        )
         self._default_margins: dict[str, str] | None = (
-            {str(k): str(v) for k, v in default_margins.items()} if default_margins is not None else None
+            {str(k): str(v) for k, v in cfg.default_margins.items()} if cfg.default_margins is not None else None
         )
-        self._morphdoc: MorphdocClient = morphdoc_cls(
-            base_url,
-            api_key=api_key,
-            http_client=http_client,
-            timeout_seconds=timeout_seconds,
-            max_concurrency=max_concurrency,
-            strip_loopback_assets=bool(strip_loopback_assets),
-            default_theme=self._default_theme,
-            locked_theme=self._locked_theme,
-            default_margins=self._default_margins,
-            default_export_config=default_export_config,
-            default_echarts_auto_polish=default_echarts_auto_polish,
-            default_mermaid_auto_fallback=default_mermaid_auto_fallback,
-            loop_isolated_client=bool(loop_isolated_client),
-            http_limits=http_limits,
-            verify=verify,
-        )
+        if morphdoc_client is not None:
+            self._morphdoc: MorphdocClient = morphdoc_client
+        else:
+            assert base_url is not None
+            self._morphdoc = morphdoc_cls(
+                base_url,
+                api_key=cfg.api_key,
+                http_client=cfg.http_client,
+                timeout_seconds=cfg.timeout_seconds,
+                max_concurrency=cfg.max_concurrency,
+                strip_loopback_assets=bool(cfg.strip_loopback_assets),
+                default_theme=self._default_theme,
+                locked_theme=self._locked_theme,
+                default_margins=self._default_margins,
+                default_export_config=cfg.default_export_config,
+                default_echarts_auto_polish=cfg.default_echarts_auto_polish,
+                default_mermaid_auto_fallback=cfg.default_mermaid_auto_fallback,
+                loop_isolated_client=bool(cfg.loop_isolated_client),
+                http_limits=cfg.http_limits,
+                verify=cfg.verify,
+            )
 
     def _prepare_request(self, request: PdfRenderRequest) -> PdfRenderRequest:
         """若同时存在默认边距与请求边距，按向后兼容语义深合并保留未覆写边栏。"""
@@ -546,6 +564,7 @@ __all__ = [
     "MorphdocClient",
     "MorphdocError",
     "PdfCapability",
+    "PdfClientConfig",
     "PdfExportExecutor",
     "PdfRenderClient",
     "PdfRenderRequest",

@@ -379,6 +379,24 @@ def _build_prefix_chunk_predicate(
     return "(" + " OR ".join(clauses) + ")"
 
 
+@dataclass(frozen=True, kw_only=True)
+class KeyPrefixChunkConfig:
+    """键前缀分桶分块策略配置对象（`cast_type=None` 显式禁用 CAST，默认跟随方言）。"""
+
+    prefix_length: int = 6
+    cast_type: str | None = _UNSET
+    null_sentinel: str = "__NULL__"
+    null_label: str = "空值组"
+    merge_empty_with_null: bool = True
+    escape_backslash: bool | None = None
+    target_rows_per_chunk: int = 50_000
+    max_buckets: int = 128
+    min_rows_to_chunk: int = 2_000
+    allow_joins: bool = False
+    dialect: str | SqlDialectAdapter | None = None
+    predicate_mode: Literal["auto", "range", "substr"] = "auto"
+
+
 class KeyPrefixBucketChunkStrategy:
     """方言感知两段式 NULL/空串隔离键前缀分桶策略（默认安全 `SUBSTR`，显式 `range` 启用范围合并）。"""
 
@@ -388,46 +406,37 @@ class KeyPrefixBucketChunkStrategy:
         self,
         column: str,
         *,
-        prefix_length: int = 6,
-        cast_type: str | None = _UNSET,
-        null_sentinel: str = "__NULL__",
-        null_label: str = "空值组",
-        merge_empty_with_null: bool = True,
-        escape_backslash: bool | None = None,
-        target_rows_per_chunk: int = 50_000,
-        max_buckets: int = 128,
-        min_rows_to_chunk: int = 2_000,
-        allow_joins: bool = False,
-        dialect: str | SqlDialectAdapter | None = None,
-        predicate_mode: Literal["auto", "range", "substr"] = "auto",
+        config: KeyPrefixChunkConfig | None = None,
     ) -> None:
+        cfg = config or KeyPrefixChunkConfig()
+        self.config = cfg
         col = str(column or "").strip()
         if not _SAFE_QUAL_COL_RE.fullmatch(col):
             raise ValueError(f"非法的分桶列名: {column!r}")
-        self._dialect = resolve_dialect_adapter(dialect)
+        self._dialect = resolve_dialect_adapter(cfg.dialect)
         # 显式传入 cast_type=None 或 "" 表示禁用 CAST；未传时使用方言默认字符串类型
-        if cast_type is _UNSET:
+        if cfg.cast_type is _UNSET:
             self._cast_type: str | None = self._dialect.default_string_cast_type
-        elif cast_type is None:
+        elif cfg.cast_type is None:
             self._cast_type = None
         else:
-            raw_ct = str(cast_type).strip()
+            raw_ct = str(cfg.cast_type).strip()
             if raw_ct and not _SAFE_CAST_TYPE_RE.fullmatch(raw_ct):
-                raise ValueError(f"非法的 SQL CAST 目标类型: {cast_type!r}")
+                raise ValueError(f"非法的 SQL CAST 目标类型: {cfg.cast_type!r}")
             self._cast_type = raw_ct if raw_ct else None
-        self._escape_backslash: bool | None = escape_backslash
-        self._null_sentinel = null_sentinel
+        self._escape_backslash: bool | None = cfg.escape_backslash
+        self._null_sentinel = cfg.null_sentinel
         self._column = col
-        self._prefix_length = max(1, int(prefix_length))
-        self._null_label = str(null_label or "空值组")
-        self._merge_empty_with_null = bool(merge_empty_with_null)
-        self._target_rows = max(1, int(target_rows_per_chunk))
-        self._max_buckets = max(1, int(max_buckets))
-        self._min_rows = max(1, int(min_rows_to_chunk))
-        self._allow_joins = bool(allow_joins)
-        if predicate_mode not in ("auto", "range", "substr"):
-            raise ValueError(f"不支持的分桶谓词模式: {predicate_mode!r}")
-        self._predicate_mode: Literal["auto", "range", "substr"] = predicate_mode
+        self._prefix_length = max(1, int(cfg.prefix_length))
+        self._null_label = str(cfg.null_label or "空值组")
+        self._merge_empty_with_null = bool(cfg.merge_empty_with_null)
+        self._target_rows = max(1, int(cfg.target_rows_per_chunk))
+        self._max_buckets = max(1, int(cfg.max_buckets))
+        self._min_rows = max(1, int(cfg.min_rows_to_chunk))
+        self._allow_joins = bool(cfg.allow_joins)
+        if cfg.predicate_mode not in ("auto", "range", "substr"):
+            raise ValueError(f"不支持的分桶谓词模式: {cfg.predicate_mode!r}")
+        self._predicate_mode: Literal["auto", "range", "substr"] = cfg.predicate_mode
 
     def _quote(self, value: str) -> str:
         if self._escape_backslash is not None:
@@ -598,5 +607,6 @@ __all__ = [
     "ExportChunkSpec",
     "ExportChunkStrategy",
     "KeyPrefixBucketChunkStrategy",
+    "KeyPrefixChunkConfig",
     "SimpleProbeFn",
 ]

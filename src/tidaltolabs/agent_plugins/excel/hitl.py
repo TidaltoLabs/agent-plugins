@@ -29,33 +29,43 @@ _GRANULARITY_LABELS: dict[str, str] = {
 }
 
 
+@dataclass(frozen=True, kw_only=True)
 class ExcelHitlGranularityInspector:
     """Excel HITL 草案粒度预检器（LT 自纠偏扩展点实现）。"""
 
-    def __init__(
-        self,
-        *,
-        tiny_aggregate_max_rows: int = 10,
-        detail_keywords: Sequence[str] = DEFAULT_DETAIL_INTENT_KEYWORDS,
-        aggregate_keywords: Sequence[str] = DEFAULT_AGGREGATE_INTENT_KEYWORDS,
-        respect_aggregate_intent: bool = True,
-        block_probe_sql: bool = True,
-        block_detail_mismatch: bool = True,
-        max_self_corrections: int = 2,
-        candidate_state_key: str = "_excel_export_candidate",
-        intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = None,
-        preaggregated_classifier: Callable[[str], bool] | None = None,
-    ) -> None:
-        self._tiny_agg_max_rows = max(1, int(tiny_aggregate_max_rows))
-        self._detail_keywords = tuple(detail_keywords)
-        self._aggregate_keywords = tuple(aggregate_keywords)
-        self._respect_aggregate_intent = bool(respect_aggregate_intent)
-        self._block_probe_sql = bool(block_probe_sql)
-        self._block_detail_mismatch = bool(block_detail_mismatch)
-        self._max_self_corrections = max(0, int(max_self_corrections))
-        self._candidate_state_key = str(candidate_state_key)
-        self._intent_resolver = intent_resolver
-        self._preaggregated_classifier = preaggregated_classifier
+    tiny_aggregate_max_rows: int = 10
+    detail_keywords: Sequence[str] = DEFAULT_DETAIL_INTENT_KEYWORDS
+    aggregate_keywords: Sequence[str] = DEFAULT_AGGREGATE_INTENT_KEYWORDS
+    respect_aggregate_intent: bool = True
+    block_probe_sql: bool = True
+    block_detail_mismatch: bool = True
+    max_self_corrections: int = 2
+    candidate_state_key: str = "_excel_export_candidate"
+    intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = None
+    preaggregated_classifier: Callable[[str], bool] | None = None
+
+    _tiny_agg_max_rows: int = field(init=False, repr=False)
+    _detail_keywords: tuple[str, ...] = field(init=False, repr=False)
+    _aggregate_keywords: tuple[str, ...] = field(init=False, repr=False)
+    _respect_aggregate_intent: bool = field(init=False, repr=False)
+    _block_probe_sql: bool = field(init=False, repr=False)
+    _block_detail_mismatch: bool = field(init=False, repr=False)
+    _max_self_corrections: int = field(init=False, repr=False)
+    _candidate_state_key: str = field(init=False, repr=False)
+    _intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = field(init=False, repr=False)
+    _preaggregated_classifier: Callable[[str], bool] | None = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_tiny_agg_max_rows", max(1, int(self.tiny_aggregate_max_rows)))
+        object.__setattr__(self, "_detail_keywords", tuple(self.detail_keywords))
+        object.__setattr__(self, "_aggregate_keywords", tuple(self.aggregate_keywords))
+        object.__setattr__(self, "_respect_aggregate_intent", bool(self.respect_aggregate_intent))
+        object.__setattr__(self, "_block_probe_sql", bool(self.block_probe_sql))
+        object.__setattr__(self, "_block_detail_mismatch", bool(self.block_detail_mismatch))
+        object.__setattr__(self, "_max_self_corrections", max(0, int(self.max_self_corrections)))
+        object.__setattr__(self, "_candidate_state_key", str(self.candidate_state_key))
+        object.__setattr__(self, "_intent_resolver", self.intent_resolver)
+        object.__setattr__(self, "_preaggregated_classifier", self.preaggregated_classifier)
 
     @staticmethod
     def _normalize_sql_ws(sql: str) -> str:

@@ -23,6 +23,7 @@ from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, InMemoryHitlDraftStore
 
+from tidaltolabs.agent_plugins.excel import KeyPrefixChunkConfig
 from tidaltolabs.agent_plugins.excel.dialects import (
     AnsiDialectAdapter,
     DorisDialectAdapter,
@@ -43,7 +44,8 @@ from tidaltolabs.agent_plugins.excel.profiler import (
 )
 from tidaltolabs.agent_plugins.excel.sql_parser import analyze_plain_select, prepare_export_sql
 from tidaltolabs.agent_plugins.excel.strategies import KeyPrefixBucketChunkStrategy
-from tidaltolabs.agent_plugins.hitl_confirm import HitlConfirmConfig, MultiRoundHitlConfirmHook
+from tidaltolabs.agent_plugins.hitl_confirm import HitlCallbacks, HitlConfirmConfig, MultiRoundHitlConfirmHook
+from tidaltolabs.agent_plugins.pdf import PdfClientConfig
 from tidaltolabs.agent_plugins.pdf.client import MorphdocError, PdfRenderClient, PdfRenderRequest
 from tidaltolabs.agent_plugins.report.postprocess import (
     _is_zero_series_echarts_spec,
@@ -110,9 +112,7 @@ def test_safe_sql_lexer_dialects_and_derived_dedup() -> None:
     assert "TRUE AS" not in edge_dedup
     assert "AS dup_dup_2" in edge_dedup
 
-    with_dedup = _deduplicate_derived_select_columns(
-        "WITH c AS (SELECT 1 AS x) SELECT x, x FROM c"
-    )
+    with_dedup = _deduplicate_derived_select_columns("WITH c AS (SELECT 1 AS x) SELECT x, x FROM c")
     assert with_dedup == "WITH c AS (SELECT 1 AS x) SELECT x, x AS x_dup_2 FROM c"
 
     wrapped = MysqlDialectAdapter().wrap_hard_limit("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id;", 100)
@@ -142,11 +142,9 @@ async def test_key_prefix_bucket_sargable_ranges_and_fallbacks() -> None:
     # 1. 默认 auto 模式（安全优先）：绝不生成无修饰范围区间，保证 PG en_US.UTF-8 / MySQL ai_ci 零重漏行
     strat_auto = KeyPrefixBucketChunkStrategy(
         "code",
-        prefix_length=3,
-        cast_type=None,
-        target_rows_per_chunk=100,
-        min_rows_to_chunk=10,
-        dialect="postgres",
+        config=KeyPrefixChunkConfig(
+            prefix_length=3, cast_type=None, target_rows_per_chunk=100, min_rows_to_chunk=10, dialect="postgres"
+        ),
     )
     auto_plan = await strat_auto.plan_chunks(prep, probe_query=_probe_mixed)
     assert len(auto_plan.chunks) == 1
@@ -155,27 +153,28 @@ async def test_key_prefix_bucket_sargable_ranges_and_fallbacks() -> None:
     # 2. 显式 predicate_mode="range"：PG/DuckDB/ANSI 附带 COLLATE "C"，合并相邻前缀并对非 ASCII 回退 SUBSTR
     strat_range = KeyPrefixBucketChunkStrategy(
         "code",
-        prefix_length=3,
-        cast_type=None,
-        target_rows_per_chunk=100,
-        min_rows_to_chunk=10,
-        dialect="postgres",
-        predicate_mode="range",
+        config=KeyPrefixChunkConfig(
+            prefix_length=3,
+            cast_type=None,
+            target_rows_per_chunk=100,
+            min_rows_to_chunk=10,
+            dialect="postgres",
+            predicate_mode="range",
+        ),
     )
     plan = await strat_range.plan_chunks(prep, probe_query=_probe_mixed)
     assert len(plan.chunks) == 1
     pred = plan.chunks[0].where_predicate
-    assert 'code COLLATE "C" = \'AB\'' in pred
-    assert '(code COLLATE "C" >= \'AA1\' AND code COLLATE "C" < \'AA3\')' in pred
+    assert "code COLLATE \"C\" = 'AB'" in pred
+    assert "(code COLLATE \"C\" >= 'AA1' AND code COLLATE \"C\" < 'AA3')" in pred
     assert "SUBSTR(code, 1, 3) IN ('中文!')" in pred
 
     # 3. 数值列（默认 auto 且带 CAST）安全走 SUBSTR
     strat_num = KeyPrefixBucketChunkStrategy(
         "order_id",
-        prefix_length=2,
-        target_rows_per_chunk=100,
-        min_rows_to_chunk=10,
-        dialect="postgres",
+        config=KeyPrefixChunkConfig(
+            prefix_length=2, target_rows_per_chunk=100, min_rows_to_chunk=10, dialect="postgres"
+        ),
     )
 
     async def _probe_num(_sql: str) -> tuple[tuple[str, str, str], list[tuple[int, str, int]]]:
@@ -260,7 +259,7 @@ async def test_hitl_revise_preserves_old_draft_on_error_and_config_ctor() -> Non
             prompt="确认",
             options=[HitlOption(id="confirm", label="确认"), HitlOption(id="revise", label="修改")],
         ),
-        on_revise=_failing_revise,
+        callbacks=HitlCallbacks(on_revise=_failing_revise),
     )
     hook_fail = MultiRoundHitlConfirmHook(config=cfg_fail)
     rev_turn = TurnInput(
@@ -306,7 +305,7 @@ async def test_hitl_revise_preserves_old_draft_on_error_and_config_ctor() -> Non
             task_kind="rpt",
             draft_store=store,
             request_builder=cfg_fail.request_builder,
-            on_revise=_racing_revise,
+            callbacks=HitlCallbacks(on_revise=_racing_revise),
         )
     )
     race_verdict = await hook_race.route(rev_turn, mode, ctx)
@@ -343,11 +342,13 @@ async def test_hitl_revise_preserves_old_draft_on_error_and_config_ctor() -> Non
         )
 
     hook_inplace = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=cfg_fail.request_builder,
-        on_revise=_inplace_revise,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=cfg_fail.request_builder,
+            callbacks=HitlCallbacks(on_revise=_inplace_revise),
+        )
     )
     res_in = await hook_inplace.route(
         TurnInput(
@@ -427,11 +428,13 @@ async def test_hitl_revise_preserves_old_draft_on_error_and_config_ctor() -> Non
         )
 
     hook_serial = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=cfg_fail.request_builder,
-        on_revise=_serial_revise,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=cfg_fail.request_builder,
+            callbacks=HitlCallbacks(on_revise=_serial_revise),
+        )
     )
     serial_turn = TurnInput(
         message="改",
@@ -476,11 +479,13 @@ async def test_hitl_revise_preserves_old_draft_on_error_and_config_ctor() -> Non
         )
 
     hook_no_res = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=cfg_fail.request_builder,
-        on_revise=_consumed_during_inplace,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=cfg_fail.request_builder,
+            callbacks=HitlCallbacks(on_revise=_consumed_during_inplace),
+        )
     )
     verdict_no_res = await hook_no_res.route(
         TurnInput(
@@ -568,7 +573,7 @@ async def test_markdown_kit_alignment_echarts_mermaid_stat_and_pdf() -> None:
 
     # 5. PdfRenderClient.build_render_payload / health_check / error_code=None 转译
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200)))
-    pdf_client = PdfRenderClient("http://pdf.local", http_client=http)
+    pdf_client = PdfRenderClient("http://pdf.local", config=PdfClientConfig(http_client=http))
 
     def _boom(*_a: Any, **_kw: Any) -> dict[str, Any]:
         raise MorphdocError("MORPHDOC_BAD_INPUT", "非法载荷", status_code=400)
@@ -663,8 +668,10 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
             task_kind="rpt",
             draft_store=store,
             request_builder=req_builder,
-            on_revise=_inplace_update_revise,
-            on_before_confirm=_record_confirm,
+            callbacks=HitlCallbacks(
+                on_revise=_inplace_update_revise,
+                on_before_confirm=_record_confirm,
+            ),
         )
     )
     rev_task = asyncio.create_task(
@@ -722,11 +729,13 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
         raise RuntimeError("payload build failed")
 
     hook_build_err = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=req_builder,
-        dispatch_payload_builder=_boom_builder,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=req_builder,
+            callbacks=HitlCallbacks(dispatch_payload_builder=_boom_builder),
+        )
     )
     with pytest.raises(RuntimeError, match="payload build failed"):
         await hook_build_err.route(cfm_turn, mode, ctx)
@@ -736,11 +745,13 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
         raise RuntimeError("guard unavailable")
 
     hook_guard_err = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=req_builder,
-        on_before_confirm=_boom_guard,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=req_builder,
+            callbacks=HitlCallbacks(on_before_confirm=_boom_guard),
+        )
     )
     with pytest.raises(RuntimeError, match="guard unavailable"):
         await hook_guard_err.route(cfm_turn, mode, ctx)
@@ -750,11 +761,13 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
         return RouteDirectAnswer(content="配额暂时不足，请稍后重试")
 
     hook_guard_reject = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=req_builder,
-        on_before_confirm=_reject_guard,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=req_builder,
+            callbacks=HitlCallbacks(on_before_confirm=_reject_guard),
+        )
     )
     rej_out = await hook_guard_reject.route(cfm_turn, mode, ctx)
     assert isinstance(rej_out, RouteDirectAnswer) and "配额" in rej_out.content
@@ -762,10 +775,7 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
 
     # 重试正常放行后草案才被消费
     hook_ok = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=req_builder,
+        HitlConfirmConfig(tool_names=("delegate_rpt",), task_kind="rpt", draft_store=store, request_builder=req_builder)
     )
     ok_out = await hook_ok.route(cfm_turn, mode, ctx)
     assert isinstance(ok_out, RouteDispatchAsync)
@@ -826,11 +836,13 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
     store.consume = _cancel_on_consume  # type: ignore[method-assign]
     try:
         hook_cancel = MultiRoundHitlConfirmHook(
-            tool_names=("delegate_rpt",),
-            task_kind="rpt",
-            draft_store=store,
-            request_builder=req_builder,
-            on_revise=_create_new_revise,
+            HitlConfirmConfig(
+                tool_names=("delegate_rpt",),
+                task_kind="rpt",
+                draft_store=store,
+                request_builder=req_builder,
+                callbacks=HitlCallbacks(on_revise=_create_new_revise),
+            )
         )
         with pytest.raises(asyncio.CancelledError):
             await hook_cancel.route(
@@ -894,11 +906,13 @@ async def test_hitl_draft_locks_confirm_revise_race_and_before_confirm_preserve(
         )
 
     hook_guard_pause = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_rpt",),
-        task_kind="rpt",
-        draft_store=store,
-        request_builder=req_builder,
-        on_before_confirm=_guard_new_pause,
+        HitlConfirmConfig(
+            tool_names=("delegate_rpt",),
+            task_kind="rpt",
+            draft_store=store,
+            request_builder=req_builder,
+            callbacks=HitlCallbacks(on_before_confirm=_guard_new_pause),
+        )
     )
     gp_out = await hook_guard_pause.route(
         TurnInput(
@@ -922,12 +936,14 @@ async def test_key_prefix_range_fallback_and_safe_sql_dialect_reuse() -> None:
         prep = prepare_export_sql("SELECT code, amt FROM t", max_rows=10_000, dialect=dialect_name)
         strat = KeyPrefixBucketChunkStrategy(
             "code",
-            prefix_length=3,
-            cast_type=None,
-            target_rows_per_chunk=100,
-            min_rows_to_chunk=10,
-            dialect=dialect_name,
-            predicate_mode="range",
+            config=KeyPrefixChunkConfig(
+                prefix_length=3,
+                cast_type=None,
+                target_rows_per_chunk=100,
+                min_rows_to_chunk=10,
+                dialect=dialect_name,
+                predicate_mode="range",
+            ),
         )
         plan = await strat.plan_chunks(prep, probe_query=_probe_ascii)
         assert len(plan.chunks) == 1
@@ -938,12 +954,14 @@ async def test_key_prefix_range_fallback_and_safe_sql_dialect_reuse() -> None:
     prep_sq = prepare_export_sql("SELECT code, amt FROM t", max_rows=10_000, dialect="sqlite")
     strat_sq = KeyPrefixBucketChunkStrategy(
         "code",
-        prefix_length=3,
-        cast_type=None,
-        target_rows_per_chunk=100,
-        min_rows_to_chunk=10,
-        dialect="sqlite",
-        predicate_mode="range",
+        config=KeyPrefixChunkConfig(
+            prefix_length=3,
+            cast_type=None,
+            target_rows_per_chunk=100,
+            min_rows_to_chunk=10,
+            dialect="sqlite",
+            predicate_mode="range",
+        ),
     )
     plan_sq = await strat_sq.plan_chunks(prep_sq, probe_query=_probe_ascii)
     assert "(code COLLATE BINARY >= 'AA1' AND code COLLATE BINARY < 'AA3')" in plan_sq.chunks[0].where_predicate
@@ -959,10 +977,6 @@ async def test_key_prefix_range_fallback_and_safe_sql_dialect_reuse() -> None:
     # granularity 方言简称透传与多 CTE 主查询定位（复用 dialects._skip_leading_ctes）
     assert classify_sql_granularity("SELECT id FROM t # GROUP BY x", dialect="sr") == "detail"
     assert classify_sql_granularity("SELECT $$GROUP BY x$$ AS s FROM t", dialect="pg") == "detail"
-    cte_sql = (
-        "WITH c1(a) AS (SELECT COUNT(*) AS a FROM t1), "
-        "c2 AS (SELECT a FROM c1) "
-        "SELECT a FROM c2"
-    )
+    cte_sql = "WITH c1(a) AS (SELECT COUNT(*) AS a FROM t1), c2 AS (SELECT a FROM c1) SELECT a FROM c2"
     assert classify_sql_granularity(cte_sql, dialect="pg") == "detail"
     assert classify_sql_granularity("WITH c AS (SELECT 1", dialect="pg") == "unknown"

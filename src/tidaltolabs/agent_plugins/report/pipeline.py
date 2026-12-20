@@ -14,6 +14,10 @@ from tidaltolabs.agent_runtime.hitl_store import HitlDraft, InMemoryHitlDraftSto
 
 from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.hitl_confirm import (
+    HitlCallbacks,
+    HitlConfirmConfig,
+    HitlPolicyConfig,
+    HitlUiDefaults,
     MultiRoundHitlConfirmHook,
     strip_protected_dict_keys,
 )
@@ -228,28 +232,36 @@ class ReportCapability:
 
             app.register_hook(
                 MultiRoundHitlConfirmHook(
-                    tool_names=("delegate_deep_report",),
-                    task_kind="deep_report",
-                    draft_store=store,
-                    request_builder=lambda draft, _ctx: build_report_confirm_request(
-                        draft,
-                        spec=eff_confirm_spec,
-                    ),
-                    confirm_policy=hitl_cfg.confirm_policy,
-                    ambiguity_detector=hitl_cfg.ambiguity_detector,
-                    protected_arg_keys=protected_keys,
-                    dispatch_payload_builder=hitl_cfg.dispatch_payload_builder or _default_dispatch_builder,
-                    draft_enricher=hitl_cfg.draft_enricher,
-                    on_revise=hitl_cfg.on_revise or _default_outline_revise,
-                    max_revisions=max_revisions,
-                    ttl_seconds=draft_ttl_seconds,
-                    modes=modes or None,
-                    expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
-                    on_confirmed_dispatch=_mark_dispatched,
-                    immediate_reply_builder=lambda _d, payload: (
-                        f"已按您确认的大纲提交深度报告任务「{payload.get('title', '专项分析报告')}」，"
-                        "完成后报告卡片将自动呈现在会话中。"
-                    ),
+                    HitlConfirmConfig(
+                        tool_names=("delegate_deep_report",),
+                        task_kind="deep_report",
+                        draft_store=store,
+                        request_builder=lambda draft, _ctx: build_report_confirm_request(
+                            draft,
+                            spec=eff_confirm_spec,
+                        ),
+                        policy=HitlPolicyConfig(
+                            confirm_policy=hitl_cfg.confirm_policy,
+                            protected_arg_keys=protected_keys,
+                            max_revisions=max_revisions,
+                            ttl_seconds=draft_ttl_seconds,
+                            modes=modes or None,
+                        ),
+                        callbacks=HitlCallbacks(
+                            ambiguity_detector=hitl_cfg.ambiguity_detector,
+                            dispatch_payload_builder=hitl_cfg.dispatch_payload_builder or _default_dispatch_builder,
+                            draft_enricher=hitl_cfg.draft_enricher,
+                            on_revise=hitl_cfg.on_revise or _default_outline_revise,
+                            on_confirmed_dispatch=_mark_dispatched,
+                            immediate_reply_builder=lambda _d, payload: (
+                                f"已按您确认的大纲提交深度报告任务「{payload.get('title', '专项分析报告')}」，"
+                                "完成后报告卡片将自动呈现在会话中。"
+                            ),
+                        ),
+                        ui=HitlUiDefaults(
+                            expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
+                        ),
+                    )
                 )
             )
         app.register_hook(SingleReportPerTurnGateHook(modes=modes or None))

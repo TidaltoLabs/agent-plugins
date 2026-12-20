@@ -20,7 +20,7 @@ from tidaltolabs.agent_core.hooks import (
     RouteContinue,
     RouteDirectAnswer,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import ContentDeltaPayload, DonePayload, ErrorPayload
 
 from tidaltolabs.agent_plugins.gateway import (
@@ -60,7 +60,7 @@ def _make_router(
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 # ==================== [safety] 安全规范化与两阶段安全闸 ====================
@@ -361,9 +361,7 @@ async def test_decision_trace_collector_and_app_transitions() -> None:
 
     # 验证与 AgentRuntimeApp.add_transition_listener 真实打通
     app = AgentRuntimeApp(
-        llm=_make_router(
-            lambda _r: _sse([{"choices": [{"delta": {"content": "完成"}, "finish_reason": "stop"}]}])
-        )
+        llm=_make_router(lambda _r: _sse([{"choices": [{"delta": {"content": "完成"}, "finish_reason": "stop"}]}]))
     )
     app.register_mode(ModeSpec(name="assistant", system_prompt="测试"))
     app.add_transition_listener(collector)

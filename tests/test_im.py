@@ -9,6 +9,7 @@ import pytest
 from tidaltolabs.agent_protocol import build_sse_frame
 
 from tidaltolabs.agent_plugins.im import (
+    CardStreamConfig,
     FeishuProcessCardRenderer,
     ProcessCardState,
     ThrottledCardStreamSink,
@@ -47,7 +48,7 @@ async def test_sink_short_qa_skips_process_card() -> None:
         renderer=FeishuProcessCardRenderer(),
         send_card_fn=send_card,
         patch_card_fn=patch_card,
-        initial_delay_seconds=0.5,
+        config=CardStreamConfig(initial_delay_seconds=0.5),
     )
     await sink.on_frame(build_sse_frame(1, "run_started", {"runId": "r1", "conversationUid": "c1", "mode": "default"}))
     await sink.on_frame(build_sse_frame(2, "content_delta", {"delta": "你好"}))
@@ -74,7 +75,7 @@ async def test_sink_lazy_create_after_delay() -> None:
         renderer=FeishuProcessCardRenderer(),
         send_card_fn=send_card,
         patch_card_fn=patch_card,
-        initial_delay_seconds=0.02,
+        config=CardStreamConfig(initial_delay_seconds=0.02),
     )
     await sink.on_frame(build_sse_frame(1, "run_started", {"runId": "r1", "conversationUid": "c1", "mode": "default"}))
     await asyncio.sleep(0.05)
@@ -104,9 +105,7 @@ async def test_sink_hidden_steps_goal_folding_throttle_and_hitl_force_patch() ->
         renderer=FeishuProcessCardRenderer(),
         send_card_fn=send_card,
         patch_card_fn=patch_card,
-        initial_delay_seconds=1.0,
-        min_patch_interval_seconds=0.6,
-        clock=clock,
+        config=CardStreamConfig(initial_delay_seconds=1.0, min_patch_interval_seconds=0.6, clock=clock),
     )
     await sink.on_frame(build_sse_frame(1, "run_started", {"runId": "r1", "conversationUid": "c1", "mode": "default"}))
     # 隐藏 / 元步骤直接跳过，不触发建卡
@@ -174,8 +173,7 @@ async def test_sink_fail_open_on_send_and_patch_errors() -> None:
         renderer=FeishuProcessCardRenderer(),
         send_card_fn=broken_send,
         patch_card_fn=broken_patch,
-        min_patch_interval_seconds=0.0,
-        clock=clock,
+        config=CardStreamConfig(min_patch_interval_seconds=0.0, clock=clock),
     )
     await sink.on_frame(build_sse_frame(1, "step_start", {"stepId": "s1", "toolName": "t1", "title": "查数"}))
     assert sink.card_message_id is None
@@ -186,9 +184,7 @@ async def test_sink_fail_open_on_send_and_patch_errors() -> None:
         renderer=FeishuProcessCardRenderer(),
         send_card_fn=broken_send,
         patch_card_fn=broken_patch,
-        existing_card_message_id="existing_1",
-        min_patch_interval_seconds=0.0,
-        clock=clock,
+        config=CardStreamConfig(existing_card_message_id="existing_1", min_patch_interval_seconds=0.0, clock=clock),
     )
     await sink2.on_frame(build_sse_frame(1, "step_start", {"stepId": "s1", "toolName": "t1", "title": "查数"}))
     await sink2.aclose(error_text="出错了")
@@ -322,10 +318,12 @@ async def test_sink_custom_resolvers_and_error_close() -> None:
         renderer=FeishuProcessCardRenderer(),
         send_card_fn=send_card,
         patch_card_fn=patch_card,
-        step_visibility_resolver=lambda tool, _p: tool != "internal_probe",
-        step_title_resolver=lambda tool, _p: "排查问题" if tool == "diag" else None,
-        min_patch_interval_seconds=0.0,
-        clock=clock,
+        config=CardStreamConfig(
+            step_visibility_resolver=lambda tool, _p: tool != "internal_probe",
+            step_title_resolver=lambda tool, _p: "排查问题" if tool == "diag" else None,
+            min_patch_interval_seconds=0.0,
+            clock=clock,
+        ),
     )
     await sink.on_frame(
         build_sse_frame(1, "step_start", {"stepId": "s0", "toolName": "meta", "title": "元", "isMeta": True})
@@ -351,9 +349,7 @@ async def test_deliver_final_card_reply_transform_and_neutralize() -> None:
 
     from tidaltolabs.agent_plugins.im.feishu import neutralize_card_contents
 
-    nested = MappingProxyType(
-        {"body": MappingProxyType({"elements": ({"content": "提醒 <at id=all>所有人</at>"},)})}
-    )
+    nested = MappingProxyType({"body": MappingProxyType({"elements": ({"content": "提醒 <at id=all>所有人</at>"},)})})
     sanitized = neutralize_card_contents(nested)
     assert "<at" not in sanitized["body"]["elements"][0]["content"]
     assert "＜at" in sanitized["body"]["elements"][0]["content"]
@@ -395,3 +391,73 @@ async def test_deliver_final_card_reply_transform_and_neutralize() -> None:
     for card in [patched[0][1], *sent]:
         assert "<at" not in str(card)
         assert "＜at" in str(card)
+
+
+@pytest.mark.asyncio
+async def test_im_sink_done_circuit_breaker_renders_error_state() -> None:
+    """验证 done 帧携带 finish_reason='circuit_breaker' 时切入失败/熔断态且不覆盖已有错误。"""
+    from tidaltolabs.agent_protocol import DonePayload, ErrorPayload, SseEventFrame
+
+    patched: list[tuple[str, dict[str, Any]]] = []
+
+    async def send_card(_card: dict[str, Any]) -> str:
+        return "proc_cb"
+
+    async def patch_card(msg_id: str, card: dict[str, Any]) -> bool:
+        patched.append((msg_id, card))
+        return True
+
+    # 1. 无 reason_detail 且无 _error_text -> 使用 config.circuit_breaker_error_text
+    sink_default = ThrottledCardStreamSink(
+        renderer=FeishuProcessCardRenderer(),
+        send_card_fn=send_card,
+        patch_card_fn=patch_card,
+        config=CardStreamConfig(
+            existing_card_message_id="proc_cb_1",
+            circuit_breaker_error_text="任务触发安全熔断，已中止执行。",
+        ),
+    )
+    await sink_default.on_frame(
+        SseEventFrame(seq=1, event="done", payload=DonePayload(seq=1, finish_reason="circuit_breaker"))
+    )
+    assert sink_default.error_text == "任务触发安全熔断，已中止执行。"
+    assert sink_default.snapshot().phase == "error"
+    assert sink_default.closed is True
+    assert patched[-1][0] == "proc_cb_1"
+    assert patched[-1][1]["header"]["template"] == "red"
+
+    # 2. 有 reason_detail 时优先使用 reason_detail
+    sink_detail = ThrottledCardStreamSink(
+        renderer=FeishuProcessCardRenderer(),
+        send_card_fn=send_card,
+        patch_card_fn=patch_card,
+        config=CardStreamConfig(existing_card_message_id="proc_cb_2"),
+    )
+    await sink_detail.on_frame(
+        SseEventFrame(
+            seq=2,
+            event="done",
+            payload=DonePayload(seq=2, finish_reason="circuit_breaker", reason_detail="预算耗尽熔断"),
+        )
+    )
+    assert sink_detail.error_text == "预算耗尽熔断"
+    assert sink_detail.snapshot().phase == "error"
+
+    # 3. 已有 _error_text 时 done(circuit_breaker) 不覆盖原错误文案
+    sink_keep = ThrottledCardStreamSink(
+        renderer=FeishuProcessCardRenderer(),
+        send_card_fn=send_card,
+        patch_card_fn=patch_card,
+        config=CardStreamConfig(existing_card_message_id="proc_cb_3"),
+    )
+    await sink_keep.on_frame(
+        SseEventFrame(
+            seq=3,
+            event="error",
+            payload=ErrorPayload(seq=3, error_code="BOOM", message="前置原始错误"),
+        )
+    )
+    await sink_keep.on_frame(
+        SseEventFrame(seq=4, event="done", payload=DonePayload(seq=4, finish_reason="circuit_breaker"))
+    )
+    assert sink_keep.error_text == "前置原始错误"

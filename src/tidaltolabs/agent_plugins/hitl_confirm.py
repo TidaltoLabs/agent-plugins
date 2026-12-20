@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_core import AgentContext, ModeSpec, ToolCallRequest, ToolSpec, TurnInput
@@ -45,8 +45,11 @@ from tidaltolabs.agent_plugins.hitl_config import (
     DraftInspectionResult,
     DraftInspectorFn,
     DraftRequestBuilderFn,
+    HitlCallbacks,
     HitlConfirmConfig,
+    HitlPolicyConfig,
     HitlResolutionVerification,
+    HitlUiDefaults,
     ReviseHandlerFn,
     _apply_enriched_draft_helper,
     _extract_user_values,
@@ -56,7 +59,7 @@ from tidaltolabs.agent_plugins.hitl_config import (
 )
 
 if TYPE_CHECKING:
-    from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
 
 try:
     from tidaltolabs.agent_runtime.hitl_store import HitlDraft as _HitlDraft
@@ -72,7 +75,6 @@ _SYSTEM_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {"taskUid", "task_uid", "draftId", "draft_id", "taskKind", "task_kind"}
 )
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
-_UNSET: Any = object()
 
 
 class MultiRoundHitlConfirmHook:
@@ -85,77 +87,35 @@ class MultiRoundHitlConfirmHook:
       `cancel` 销毁草案无副作用；服务端受保护字段 (`protected_payload`) 永不被前端回写覆盖。
     """
 
-    def __init__(
-        self,
-        *,
-        config: HitlConfirmConfig | None = None,
-        tool_names: Collection[str] | None = None,
-        task_kind: str | None = None,
-        draft_store: HitlDraftStore | None = None,
-        request_builder: DraftRequestBuilderFn | None = None,
-        confirm_policy: Literal["always", "when_ambiguous", "never"] = _UNSET,
-        ambiguity_detector: AmbiguityDetectorFn | None = _UNSET,
-        protected_arg_keys: Collection[str] = _UNSET,
-        dispatch_payload_builder: DraftDispatchPayloadFn | None = _UNSET,
-        immediate_reply_builder: DraftImmediateReplyFn | None = _UNSET,
-        on_confirmed_dispatch: Callable[[HitlDraft, dict[str, Any], AgentContext], None] | None = _UNSET,
-        draft_inspector: DraftInspectorFn | None = _UNSET,
-        draft_enricher: DraftEnricherFn | None = _UNSET,
-        on_revise: ReviseHandlerFn | None = _UNSET,
-        on_before_confirm: BeforeConfirmGuardFn | None = _UNSET,
-        max_revisions: int = _UNSET,
-        ttl_seconds: int = _UNSET,
-        order: int = _UNSET,
-        modes: Collection[str] | None = _UNSET,
-        failure_policy: Literal["fail_open", "fail_closed"] = _UNSET,
-        default_custom_input_label: str = _UNSET,
-        default_custom_input_placeholder: str = _UNSET,
-        expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = _UNSET,
-    ) -> None:
+    def __init__(self, config: HitlConfirmConfig | None = None) -> None:
         if config is None:
-            if tool_names is None or task_kind is None or draft_store is None or request_builder is None:
-                raise TypeError("未传入 config 时必须显式提供 tool_names、task_kind、draft_store 与 request_builder")
-            eff_cfg = HitlConfirmConfig(
-                tool_names=tool_names,
-                task_kind=task_kind,
-                draft_store=draft_store,
-                request_builder=request_builder,
-            )
-        else:
-            eff_cfg = config
-
-        def _pick(val: Any, default: Any) -> Any:
-            return default if val is _UNSET else val
-
-        self.config = eff_cfg
-        self.order = int(_pick(order, eff_cfg.order))
-        self.failure_policy: Literal["fail_open", "fail_closed"] = _pick(failure_policy, eff_cfg.failure_policy)
-        raw_tools = tool_names if tool_names is not None else eff_cfg.tool_names
-        self._tool_names = frozenset(str(n) for n in raw_tools if str(n))
-        self._task_kind = str(task_kind if task_kind is not None else eff_cfg.task_kind)
-        self._draft_store = draft_store if draft_store is not None else eff_cfg.draft_store
-        self._request_builder = request_builder if request_builder is not None else eff_cfg.request_builder
-        self._confirm_policy = _pick(confirm_policy, eff_cfg.confirm_policy)
-        self._ambiguity_detector = _pick(ambiguity_detector, eff_cfg.ambiguity_detector)
-        self._protected_keys = _expand_protected_keys(_pick(protected_arg_keys, eff_cfg.protected_arg_keys))
-        self._dispatch_payload_builder = _pick(dispatch_payload_builder, eff_cfg.dispatch_payload_builder)
-        self._immediate_reply_builder = _pick(immediate_reply_builder, eff_cfg.immediate_reply_builder)
-        self._on_confirmed_dispatch = _pick(on_confirmed_dispatch, eff_cfg.on_confirmed_dispatch)
-        self._draft_inspector = _pick(draft_inspector, eff_cfg.draft_inspector)
-        self._draft_enricher = _pick(draft_enricher, eff_cfg.draft_enricher)
-        self._on_revise = _pick(on_revise, eff_cfg.on_revise)
-        self._on_before_confirm = _pick(on_before_confirm, eff_cfg.on_before_confirm)
-        self._max_revisions = max(0, int(_pick(max_revisions, eff_cfg.max_revisions)))
-        self._ttl_seconds = max(60, int(_pick(ttl_seconds, eff_cfg.ttl_seconds)))
-        eff_modes = _pick(modes, eff_cfg.modes)
-        self._modes = frozenset(str(m) for m in eff_modes) if eff_modes is not None else None
-        self._default_custom_label = _pick(default_custom_input_label, eff_cfg.default_custom_input_label)
-        self._default_custom_placeholder = _pick(
-            default_custom_input_placeholder, eff_cfg.default_custom_input_placeholder
-        )
-        self._expose_tool_name_in_metadata = _pick(
-            expose_tool_name_in_metadata, eff_cfg.expose_tool_name_in_metadata
-        )
+            raise ValueError("MultiRoundHitlConfirmHook 必须传入 HitlConfirmConfig")
+        policy = config.policy
+        callbacks = config.callbacks
+        ui = config.ui
+        self.config = config
+        self.order = int(policy.order)
+        self.failure_policy: Literal["fail_open", "fail_closed"] = policy.failure_policy
+        self._tool_names = frozenset(str(n) for n in config.tool_names if str(n))
+        self._task_kind = str(config.task_kind)
+        self._draft_store = config.draft_store
+        self._request_builder = config.request_builder
+        self._confirm_policy = policy.confirm_policy
+        self._ambiguity_detector = callbacks.ambiguity_detector
+        self._protected_keys = _expand_protected_keys(policy.protected_arg_keys)
+        self._dispatch_payload_builder = callbacks.dispatch_payload_builder
+        self._immediate_reply_builder = callbacks.immediate_reply_builder
+        self._on_confirmed_dispatch = callbacks.on_confirmed_dispatch
+        self._draft_inspector = callbacks.draft_inspector
+        self._draft_enricher = callbacks.draft_enricher
+        self._on_revise = callbacks.on_revise
+        self._on_before_confirm = callbacks.on_before_confirm
+        self._max_revisions = max(0, int(policy.max_revisions))
+        self._ttl_seconds = max(60, int(policy.ttl_seconds))
+        self._modes = frozenset(str(m) for m in policy.modes) if policy.modes is not None else None
+        self._default_custom_label = ui.default_custom_input_label
+        self._default_custom_placeholder = ui.default_custom_input_placeholder
+        self._expose_tool_name_in_metadata = ui.expose_tool_name_in_metadata
         self._draft_locks = _KeyedAsyncLockPool()
         if self._confirm_policy == "when_ambiguous" and self._ambiguity_detector is None:
             logger.warning(
@@ -410,8 +370,11 @@ __all__ = [
     "DraftInspectionResult",
     "DraftInspectorFn",
     "DraftRequestBuilderFn",
+    "HitlCallbacks",
     "HitlConfirmConfig",
+    "HitlPolicyConfig",
     "HitlResolutionVerification",
+    "HitlUiDefaults",
     "MultiRoundHitlConfirmHook",
     "ReviseHandlerFn",
     "sanitize_hitl_request_payload",

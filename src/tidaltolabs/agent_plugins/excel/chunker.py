@@ -67,6 +67,9 @@ from tidaltolabs.agent_plugins.excel.strategies import (
     KeyPrefixBucketChunkStrategy as KeyPrefixBucketChunkStrategy,
 )
 from tidaltolabs.agent_plugins.excel.strategies import (
+    KeyPrefixChunkConfig as KeyPrefixChunkConfig,
+)
+from tidaltolabs.agent_plugins.excel.strategies import (
     SimpleProbeFn as SimpleProbeFn,
 )
 from tidaltolabs.agent_plugins.excel.strategies import _extract_rows_from_probe
@@ -402,6 +405,7 @@ __all__ = [
     "ExportIntentPolicy",
     "ExportLimitResult",
     "KeyPrefixBucketChunkStrategy",
+    "KeyPrefixChunkConfig",
     "PlainSelectContext",
     "PreparedExportSql",
     "PreserveDynamicColumnFn",

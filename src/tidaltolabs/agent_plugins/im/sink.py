@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol, TypeVar
 
 from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
+    DonePayload,
     ErrorPayload,
     SseEventFrame,
     SseEventPayload,
@@ -65,6 +66,23 @@ class ProcessCardRenderer(Protocol[CardT_co]):
 
 
 _DEFAULT_PREVIEW_BUFFER_MAX_CHARS = 3000
+_DEFAULT_CIRCUIT_BREAKER_ERROR_TEXT = "处理因熔断机制已中止，请稍后重试。"
+
+
+@dataclass(frozen=True, kw_only=True)
+class CardStreamConfig:
+    """`ThrottledCardStreamSink` 延迟建卡、节流刷新、展示裁剪与熔断文案配置。"""
+
+    existing_card_message_id: str | None = None
+    initial_delay_seconds: float = 2.5
+    min_patch_interval_seconds: float = 0.6
+    max_visible_steps: int = 6
+    max_preview_chars: int = _DEFAULT_PREVIEW_BUFFER_MAX_CHARS
+    include_content_preview: bool = True
+    step_visibility_resolver: StepVisibilityResolver | None = None
+    step_title_resolver: StepTitleResolver | None = None
+    clock: Callable[[], float] | None = None
+    circuit_breaker_error_text: str = _DEFAULT_CIRCUIT_BREAKER_ERROR_TEXT
 
 
 class ThrottledCardStreamSink:
@@ -72,33 +90,28 @@ class ThrottledCardStreamSink:
 
     def __init__(
         self,
-        *,
         renderer: ProcessCardRenderer[Any],
         send_card_fn: SendCardFn,
         patch_card_fn: PatchCardFn,
-        existing_card_message_id: str | None = None,
-        initial_delay_seconds: float = 2.5,
-        min_patch_interval_seconds: float = 0.6,
-        max_visible_steps: int = 6,
-        max_preview_chars: int = _DEFAULT_PREVIEW_BUFFER_MAX_CHARS,
-        include_content_preview: bool = True,
-        step_visibility_resolver: StepVisibilityResolver | None = None,
-        step_title_resolver: StepTitleResolver | None = None,
-        clock: Callable[[], float] | None = None,
+        *,
+        config: CardStreamConfig | None = None,
     ) -> None:
+        cfg = config or CardStreamConfig()
+        self.config = cfg
         self._renderer = renderer
         self._send_card_fn = send_card_fn
         self._patch_card_fn = patch_card_fn
-        self._initial_delay = max(0.0, float(initial_delay_seconds))
-        self._min_patch_interval = max(0.0, float(min_patch_interval_seconds))
-        self._max_visible_steps = max(1, int(max_visible_steps))
-        self._max_preview_chars = max(1, int(max_preview_chars))
-        self._include_content_preview = bool(include_content_preview)
-        self._step_visibility_resolver = step_visibility_resolver
-        self._step_title_resolver = step_title_resolver
-        self._clock = clock or time.monotonic
+        self._initial_delay = max(0.0, float(cfg.initial_delay_seconds))
+        self._min_patch_interval = max(0.0, float(cfg.min_patch_interval_seconds))
+        self._max_visible_steps = max(1, int(cfg.max_visible_steps))
+        self._max_preview_chars = max(1, int(cfg.max_preview_chars))
+        self._include_content_preview = bool(cfg.include_content_preview)
+        self._step_visibility_resolver = cfg.step_visibility_resolver
+        self._step_title_resolver = cfg.step_title_resolver
+        self._clock = cfg.clock or time.monotonic
+        self._circuit_breaker_error_text = str(cfg.circuit_breaker_error_text or _DEFAULT_CIRCUIT_BREAKER_ERROR_TEXT)
 
-        self.card_message_id: str | None = existing_card_message_id or None
+        self.card_message_id: str | None = cfg.existing_card_message_id or None
         self._lock = asyncio.Lock()
         self._closed = False
         self._failed = False
@@ -422,6 +435,12 @@ class ThrottledCardStreamSink:
         if ev == "done":
             self._cancel_timer()
             await self._await_inflight_create()
+            if (
+                isinstance(payload, DonePayload)
+                and payload.finish_reason == "circuit_breaker"
+                and not self._error_text
+            ):
+                self._error_text = payload.reason_detail or self._circuit_breaker_error_text
             self._closed = True
             if self.card_message_id is not None:
                 await self._maybe_patch(force=True)

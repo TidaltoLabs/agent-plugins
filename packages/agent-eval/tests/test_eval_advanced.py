@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 from tidaltolabs.agent_core import AgentContext, ToolRegistry, ToolResult, local_tool
-from tidaltolabs.agent_llm import LlmRouter
+from tidaltolabs.agent_llm import LlmRouter, RouterOptions
 
 from tidaltolabs.agent_eval import (
     LEXICAL_PREFIX,
@@ -22,6 +22,7 @@ from tidaltolabs.agent_eval import (
     EvalUsageSummary,
     LlmReplyJudge,
     RemoteHttpSseEvalTransport,
+    RemoteSseTransportConfig,
     RuleTurnResult,
     apply_repeat_cache_buster,
     build_eval_baseline,
@@ -191,7 +192,7 @@ def test_eval_rule_engine_extended_rules_coverage() -> None:
 async def test_llm_reply_judge_parsing_timeout_and_router_adapter() -> None:
     # 1. 带花括号 reason 与代码围栏的容错提取
     raw = (
-        '评审完毕：\n```json\n'
+        "评审完毕：\n```json\n"
         '{"relevance": "5", "groundedness": 4.0, "clarity": 5, "reason": "引用了 {id: 1} 完整依据"}\n'
         "```"
     )
@@ -272,7 +273,7 @@ async def test_llm_reply_judge_parsing_timeout_and_router_adapter() -> None:
             },
             "slots": {"chat.judge": {"primary": "ds_chat", "kind": "chat"}},
         },
-        http_client=httpx.AsyncClient(transport=transport),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=transport)),
     )
     try:
         call_fn = make_agent_llm_judge_call(router, slot="chat.judge")
@@ -373,9 +374,7 @@ def test_coverage_guard_and_ast_scanner(tmp_path: Path) -> None:
     src_dir = tmp_path / "src"
     src_dir.mkdir()
     (src_dir / "flow.py").write_text(
-        'def run(trace):\n'
-        '    trace.branch("路由判断", took="a")\n'
-        '    trace.branch("审批分支", took="b")\n',
+        'def run(trace):\n    trace.branch("路由判断", took="a")\n    trace.branch("审批分支", took="b")\n',
         encoding="utf-8",
     )
     branches_found, dynamic = scan_branch_calls_ast(src_dir)
@@ -456,7 +455,7 @@ cases:
     backlog = tmp_path / "backlog.md"
     backlog.write_text("- B-100: 待补充工具评测\n", encoding="utf-8")
     (src_dir / "two_args.py").write_text(
-        'def go(trace, run_id, name_var):\n'
+        "def go(trace, run_id, name_var):\n"
         '    trace.branch(run_id, "双参分支", took="ok")\n'
         '    trace.branch(run_id, name_var, took="dyn")\n',
         encoding="utf-8",
@@ -502,7 +501,7 @@ cases:
 @pytest.mark.asyncio
 async def test_remote_http_sse_transport_two_stage_and_auth_refresh() -> None:
     """校验 RemoteHttpSseEvalTransport 的 verify 构造透传、两段式 SSE 端点及 401 自动刷新重试。"""
-    default_transport = RemoteHttpSseEvalTransport("https://eval.local", verify=False)
+    default_transport = RemoteHttpSseEvalTransport("https://eval.local", config=RemoteSseTransportConfig(verify=False))
     assert default_transport._verify is False
     await default_transport.aclose()
 
@@ -533,10 +532,12 @@ async def test_remote_http_sse_transport_two_stage_and_auth_refresh() -> None:
     hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     transport = RemoteHttpSseEvalTransport(
         "https://eval.local",
-        http_client=hc,
-        headers_provider=_provider,
-        start_run_path="/chat/runs",
-        stream_run_path="/chat/runs/{run_id}/stream",
+        config=RemoteSseTransportConfig(
+            http_client=hc,
+            headers_provider=_provider,
+            start_run_path="/chat/runs",
+            stream_run_path="/chat/runs/{run_id}/stream",
+        ),
     )
     res = await transport.execute_case(
         AsyncEvalCase(
@@ -594,13 +595,15 @@ async def test_rc2_envelope_unwrap_and_rich_sse_telemetry() -> None:
     hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     transport = RemoteHttpSseEvalTransport(
         "https://env.local",
-        http_client=hc,
-        start_run_path="/api/runs",
-        stream_run_path="/api/runs/{run_id}/stream",
-        task_status_path="/api/tasks/{task_uid}",
-        artifact_download_path="/api/artifacts/{artifact_uid}",
-        response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
-        timeout_seconds=15.0,
+        config=RemoteSseTransportConfig(
+            http_client=hc,
+            start_run_path="/api/runs",
+            stream_run_path="/api/runs/{run_id}/stream",
+            task_status_path="/api/tasks/{task_uid}",
+            artifact_download_path="/api/artifacts/{artifact_uid}",
+            response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
+            timeout_seconds=15.0,
+        ),
     )
     res = await transport.execute_case(
         AsyncEvalCase(case_id="env_async", mode="data", turns=("hi",), expected_substrings=("完成",))
@@ -615,11 +618,13 @@ async def test_rc2_envelope_unwrap_and_rich_sse_telemetry() -> None:
 
     runner = RemoteSseEvalRunner(
         "https://env.local",
-        http_client=hc,
-        start_run_path="/api/runs",
-        stream_run_path="/api/runs/{run_id}/stream",
-        response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
-        headers_provider=lambda: {"Authorization": "Bearer ok"},
+        transport_config=RemoteSseTransportConfig(
+            http_client=hc,
+            start_run_path="/api/runs",
+            stream_run_path="/api/runs/{run_id}/stream",
+            response_unwrapper=lambda doc: doc["data"] if isinstance(doc, dict) and "data" in doc else doc,
+            headers_provider=lambda: {"Authorization": "Bearer ok"},
+        ),
     )
     rep = await runner.run([EvalCase(case_id="env_sync", prompt="hi", mode="data", expected_substrings=("完成",))])
     assert rep.passed == 1
@@ -661,11 +666,13 @@ async def test_rc2_eof_flush_401_retry_and_missing_run_id() -> None:
     hc_edge = httpx.AsyncClient(transport=httpx.MockTransport(_edge_handler))
     t_none = RemoteHttpSseEvalTransport(
         "https://env.local",
-        http_client=hc_edge,
-        start_run_path="/api/runs_none",
-        stream_run_path="/api/runs/{run_id}/stream",
-        run_id_extractor=lambda _d: None,  # type: ignore[arg-type,return-value]
-        response_unwrapper=lambda doc: doc["data"],
+        config=RemoteSseTransportConfig(
+            http_client=hc_edge,
+            start_run_path="/api/runs_none",
+            stream_run_path="/api/runs/{run_id}/stream",
+            run_id_extractor=lambda _d: None,  # type: ignore[arg-type, return-value]
+            response_unwrapper=lambda doc: doc["data"],
+        ),
     )
     r_none = await t_none.execute_case(AsyncEvalCase(case_id="none_id", mode="data", turns=("hi",)))
     assert r_none.passed is False
@@ -673,12 +680,14 @@ async def test_rc2_eof_flush_401_retry_and_missing_run_id() -> None:
 
     t_exp = RemoteHttpSseEvalTransport(
         "https://env.local",
-        http_client=hc_edge,
-        start_run_path="/api/runs_401",
-        stream_run_path="/api/runs/{run_id}/stream",
-        task_status_path="/api/tasks/{task_uid}",
-        response_unwrapper=lambda doc: doc["data"],
-        headers_provider=_tok_provider,
+        config=RemoteSseTransportConfig(
+            http_client=hc_edge,
+            start_run_path="/api/runs_401",
+            stream_run_path="/api/runs/{run_id}/stream",
+            task_status_path="/api/tasks/{task_uid}",
+            response_unwrapper=lambda doc: doc["data"],
+            headers_provider=_tok_provider,
+        ),
     )
     r_exp = await t_exp.execute_case(AsyncEvalCase(case_id="exp_eof", mode="data", turns=("hi",)))
     assert r_exp.task_status == "expired"
@@ -688,11 +697,13 @@ async def test_rc2_eof_flush_401_retry_and_missing_run_id() -> None:
     auth_calls = 0
     runner_401 = RemoteSseEvalRunner(
         "https://env.local",
-        http_client=hc_edge,
-        start_run_path="/api/runs_401",
-        stream_run_path="/api/runs/{run_id}/stream",
-        response_unwrapper=lambda doc: doc["data"],
-        headers_provider=_tok_provider,
+        transport_config=RemoteSseTransportConfig(
+            http_client=hc_edge,
+            start_run_path="/api/runs_401",
+            stream_run_path="/api/runs/{run_id}/stream",
+            response_unwrapper=lambda doc: doc["data"],
+            headers_provider=_tok_provider,
+        ),
     )
     rep_401 = await runner_401.run([EvalCase(case_id="r401", prompt="hi", mode="data")])
     assert rep_401.passed == 1
@@ -707,27 +718,47 @@ async def test_rc2_path_template_validation_and_two_phase_download() -> None:
 
     # 构造期非法路径模板占位符/格式说明符/语法错误立即抛 ValueError
     with pytest.raises(ValueError, match="task_status_path"):
-        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{bad_var}")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(task_status_path="/tasks/{bad_var}")
+        )
     with pytest.raises(ValueError, match="task_status_path"):
-        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{task_uid:{width}}")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(task_status_path="/tasks/{task_uid:{width}}")
+        )
     with pytest.raises(ValueError, match="task_status_path"):
-        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{task_uid!s}")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(task_status_path="/tasks/{task_uid!s}")
+        )
     with pytest.raises(ValueError, match="task_status_path"):
-        RemoteHttpSseEvalTransport("https://env.local", task_status_path="/tasks/{unclosed")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(task_status_path="/tasks/{unclosed")
+        )
     with pytest.raises(ValueError, match="start_run_path"):
-        RemoteHttpSseEvalTransport("https://env.local", start_run_path="/runs/{run_id}")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(start_run_path="/runs/{run_id}")
+        )
     with pytest.raises(ValueError, match="stream_run_path"):
-        RemoteHttpSseEvalTransport("https://env.local", stream_run_path="/runs/{unknown}/stream")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(stream_run_path="/runs/{unknown}/stream")
+        )
     with pytest.raises(ValueError, match="artifact_download_path"):
-        RemoteHttpSseEvalTransport("https://env.local", artifact_download_path="/artifacts/{bad_id}")
+        RemoteHttpSseEvalTransport(
+            "https://env.local", config=RemoteSseTransportConfig(artifact_download_path="/artifacts/{bad_id}")
+        )
 
     # RemoteSseEvalRunner 对称构造期路径模板校验
     with pytest.raises(ValueError, match="start_run_path"):
-        RemoteSseEvalRunner("https://env.local", start_run_path="/runs/{bad}")
+        RemoteSseEvalRunner(
+            "https://env.local", transport_config=RemoteSseTransportConfig(start_run_path="/runs/{bad}")
+        )
     with pytest.raises(ValueError, match="stream_run_path"):
-        RemoteSseEvalRunner("https://env.local", stream_run_path="/runs/{run_id!s}/stream")
+        RemoteSseEvalRunner(
+            "https://env.local", transport_config=RemoteSseTransportConfig(stream_run_path="/runs/{run_id!s}/stream")
+        )
     with pytest.raises(ValueError, match="stream_run_path"):
-        RemoteSseEvalRunner("https://env.local", stream_run_path="/runs/{unknown}/stream")
+        RemoteSseEvalRunner(
+            "https://env.local", transport_config=RemoteSseTransportConfig(stream_run_path="/runs/{unknown}/stream")
+        )
 
     # 校验 RemoteSseEvalRunner 对 {{literal}} 转义花括号与 RemoteHttpSseEvalTransport 对称解码
     lit_seen: list[str] = []
@@ -745,9 +776,9 @@ async def test_rc2_path_template_validation_and_two_phase_download() -> None:
     lit_hc = httpx.AsyncClient(transport=httpx.MockTransport(_lit_handler))
     lit_runner = RemoteSseEvalRunner(
         "https://env.local",
-        http_client=lit_hc,
-        start_run_path="/runs/{{v1}}",
-        stream_run_path="/runs/{run_id}/stream",
+        transport_config=RemoteSseTransportConfig(
+            http_client=lit_hc, start_run_path="/runs/{{v1}}", stream_run_path="/runs/{run_id}/stream"
+        ),
     )
     lit_rep = await lit_runner.run([EvalCase(case_id="lit1", prompt="hi", mode="data")])
     await lit_hc.aclose()
@@ -763,7 +794,7 @@ async def test_rc2_path_template_validation_and_two_phase_download() -> None:
             return httpx.Response(200, json={"run_id": "r_tp"})
         if request.method == "GET" and request.url.path == "/conv/c_tp/runs/r_tp/stream":
             sse = (
-                'event: async_task_created\n'
+                "event: async_task_created\n"
                 'data: {"seq":1,"taskUid":"t_tp","taskType":"pdf","title":"报告","status":"queued"}\n\n'
                 'event: done\ndata: {"seq":2,"finishReason":"stop","usage":{}}\n\n'
             )
@@ -780,12 +811,14 @@ async def test_rc2_path_template_validation_and_two_phase_download() -> None:
     tp_hc = httpx.AsyncClient(transport=httpx.MockTransport(_two_phase_handler))
     tp_transport = RemoteHttpSseEvalTransport(
         "https://env.local",
-        http_client=tp_hc,
-        start_run_path="/conv/{conversation_uid}/runs",
-        stream_run_path="/conv/{conversation_uid}/runs/{run_id}/stream",
-        task_status_path="/tasks/{task_uid}",
-        artifact_download_path="/tasks/{task_uid}/artifact",
-        poll_interval_seconds=0.01,
+        config=RemoteSseTransportConfig(
+            http_client=tp_hc,
+            start_run_path="/conv/{conversation_uid}/runs",
+            stream_run_path="/conv/{conversation_uid}/runs/{run_id}/stream",
+            task_status_path="/tasks/{task_uid}",
+            artifact_download_path="/tasks/{task_uid}/artifact",
+            poll_interval_seconds=0.01,
+        ),
     )
     tp_res = await tp_transport.execute_case(
         AsyncEvalCase(case_id="tp1", turns=("gen",), mode="data", conversation_uid="c_tp")

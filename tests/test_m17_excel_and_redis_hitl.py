@@ -26,7 +26,7 @@ from tidaltolabs.agent_core.hooks import (
     RouteHitlPause,
     ToolPauseHitl,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import HitlFormField, HitlRequestPayload
 from tidaltolabs.agent_runtime import (
     AsyncJobManager,
@@ -52,8 +52,10 @@ from tidaltolabs.agent_plugins.excel import (
     ExportCandidateCaptureHook,
     GranularityAwareFastlaneGuard,
     KeyPrefixBucketChunkStrategy,
+    KeyPrefixChunkConfig,
     StreamingDualSheetWorkbookWriter,
     SummaryTableSection,
+    WorkbookStyleConfig,
     analyze_plain_select,
     build_excel_confirm_request,
     build_export_count_sql,
@@ -62,6 +64,9 @@ from tidaltolabs.agent_plugins.excel import (
     stream_chunked_export_rows,
 )
 from tidaltolabs.agent_plugins.hitl_confirm import (
+    HitlCallbacks,
+    HitlConfirmConfig,
+    HitlUiDefaults,
     MultiRoundHitlConfirmHook,
     sanitize_hitl_request_payload,
 )
@@ -74,7 +79,7 @@ def _dummy_app() -> AgentRuntimeApp:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
     )
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})))
-    return AgentRuntimeApp(llm=LlmRouter(cfg, http_client=mock_http))
+    return AgentRuntimeApp(llm=LlmRouter(cfg, options=RouterOptions(http_client=mock_http)))
 
 
 class _FakeRedis:
@@ -264,23 +269,24 @@ async def test_hitl_hook_enricher_zero_llm_revise_sanitize_and_verify() -> None:
         )
 
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _c: HitlRequestPayload(
-            request_id=d.draft_id,
-            kind="form",
-            prompt="确认导出",
-            initial_values={"title": d.title, "space_code": "raw_leak", "datasourceId": 999},
-            metadata={"datasource_id": "999", "tag": d.metadata.get("tag")},
-            fields=[
-                HitlFormField(name="title", label="标题", field_type="text"),
-                HitlFormField(name="spaceCode", label="空间编码", field_type="text"),
-            ],
-        ),
-        draft_enricher=_enrich,
-        on_revise=_on_revise,
-        expose_tool_name_in_metadata=False,
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _c: HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="form",
+                prompt="确认导出",
+                initial_values={"title": d.title, "space_code": "raw_leak", "datasourceId": 999},
+                metadata={"datasource_id": "999", "tag": d.metadata.get("tag")},
+                fields=[
+                    HitlFormField(name="title", label="标题", field_type="text"),
+                    HitlFormField(name="spaceCode", label="空间编码", field_type="text"),
+                ],
+            ),
+            callbacks=HitlCallbacks(draft_enricher=_enrich, on_revise=_on_revise),
+            ui=HitlUiDefaults(expose_tool_name_in_metadata=False),
+        )
     )
 
     verdict = await hook.before_tool(
@@ -427,10 +433,7 @@ async def test_chunker_strategies_streaming_retry_guard_and_schema_drift() -> No
     # 2. KeyPrefixBucketChunkStrategy probe_truncated -> 回退单流，不丢桶
     ks = KeyPrefixBucketChunkStrategy(
         "emp_id",
-        prefix_length=4,
-        max_buckets=2,
-        min_rows_to_chunk=10,
-        target_rows_per_chunk=100,
+        config=KeyPrefixChunkConfig(prefix_length=4, max_buckets=2, min_rows_to_chunk=10, target_rows_per_chunk=100),
     )
     trunc_plan = await ks.plan_chunks(
         base_prep,
@@ -444,11 +447,9 @@ async def test_chunker_strategies_streaming_retry_guard_and_schema_drift() -> No
     # 3. 完整闭环：探测 -> 贪心打包 -> 跨块凭证刷新 -> 分块流式汇总
     ks3 = KeyPrefixBucketChunkStrategy(
         "emp_id",
-        prefix_length=4,
-        max_buckets=5,
-        min_rows_to_chunk=10,
-        target_rows_per_chunk=60,
-        dialect="starrocks",
+        config=KeyPrefixChunkConfig(
+            prefix_length=4, max_buckets=5, min_rows_to_chunk=10, target_rows_per_chunk=60, dialect="starrocks"
+        ),
     )
     tokens: list[int] = []
     cred_seq = iter([101, 102, 103, 104])
@@ -476,9 +477,11 @@ async def test_chunker_strategies_streaming_retry_guard_and_schema_drift() -> No
     async def _partial_fail(sql: str, _c: Any) -> tuple[list[str], Any]:
         if "GROUP BY bucket_key" in sql:
             return ["bucket_key", "cnt"], [["A", 100], ["B", 100]]
+
         async def _gen() -> Any:
             yield ["row1", "2026-01-01"]
             raise RuntimeError("中途断连")
+
         return ["emp_id", "dt"], _gen()
 
     with pytest.raises(RuntimeError, match="中途断连"):
@@ -518,8 +521,8 @@ async def test_excel_multisheet_sanitization_policies_hitl_and_async_spool(tmp_p
         exact_path,
         display_headers=["id", "score"],
         raw_headers=["id", "score"],
-        sheet_max_rows=3,
-        summary_style="profile",
+        write_config=ExcelWriteConfig(sheet_max_rows=3),
+        style_config=WorkbookStyleConfig(summary_style="profile"),
     )
     w_exact.write_rows([[1, 10], [2, 20], [3, 30]])
     sum_exact = w_exact.close()
@@ -531,12 +534,16 @@ async def test_excel_multisheet_sanitization_policies_hitl_and_async_spool(tmp_p
         multi_path,
         display_headers=["name", "tag"],
         raw_headers=["name", "tag"],
-        sheet_max_rows=2,
-        data_sheet_name="明细",
-        summary_sheet_name="明细_2",
-        row_transformer=lambda r: [str(r[0]).upper(), r[1]],
-        extra_summary_sections=(SummaryTableSection(title="分块说明", headers=("区段", "行数"), rows=(("P1", 2),)),),
-        caliber_note_suffix="按部门权限受控",
+        write_config=ExcelWriteConfig(sheet_max_rows=2),
+        style_config=WorkbookStyleConfig(
+            data_sheet_name="明细",
+            summary_sheet_name="明细_2",
+            row_transformer=lambda r: [str(r[0]).upper(), r[1]],
+            extra_summary_sections=(
+                SummaryTableSection(title="分块说明", headers=("区段", "行数"), rows=(("P1", 2),)),
+            ),
+            caliber_note_suffix="按部门权限受控",
+        ),
     )
     w_multi.write_rows([["alice", "g1"], ["bob", "g2"], ["carol", "g3"]])
     sum_multi = w_multi.close()
@@ -667,7 +674,7 @@ async def test_excel_multisheet_sanitization_policies_hitl_and_async_spool(tmp_p
     assert final_rec is not None and final_rec.status == "succeeded"
     assert list(spool_dir.glob("*")) == []  # delete_source_after_save=True 已原子删除临时文件
     await app.aclose()
-    assert ExcelExportCapability(_fetcher).version == "1.1.0rc1"
+    assert ExcelExportCapability(_fetcher).version == "1.1.0rc2"
 
 
 async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> None:
@@ -695,12 +702,14 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
         )
 
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _c: HitlRequestPayload(request_id=d.draft_id, kind="form", prompt="p"),
-        on_revise=_revise_pause,
-        expose_tool_name_in_metadata=False,
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _c: HitlRequestPayload(request_id=d.draft_id, kind="form", prompt="p"),
+            callbacks=HitlCallbacks(on_revise=_revise_pause),
+            ui=HitlUiDefaults(expose_tool_name_in_metadata=False),
+        )
     )
     first_v = await hook.before_tool(
         ToolCallRequest(
@@ -795,7 +804,7 @@ async def test_m17_review_regressions_and_uncovered_branches(tmp_path: Path) -> 
 
     _, retry_it = await stream_chunked_export_rows(
         prep_stripped,
-        strategy=KeyPrefixBucketChunkStrategy("id", min_rows_to_chunk=1),
+        strategy=KeyPrefixBucketChunkStrategy("id", config=KeyPrefixChunkConfig(min_rows_to_chunk=1)),
         execute_chunk_query=_probe_fail_then_retry_exec,
         max_rows=100,
         max_chunk_retries=1,

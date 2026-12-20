@@ -14,7 +14,7 @@ import tomllib  # type: ignore[import-not-found]
 from tidaltolabs.agent_core import AgentContext, HitlResolution, ModeSpec, TurnInput
 from tidaltolabs.agent_core.hooks import RouteDirectAnswer, RouteDispatchAsync
 from tidaltolabs.agent_core.state import MAIN_TURN_PROFILE, TurnSpec, TurnState
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import HitlOption, HitlRequestPayload
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, InMemoryHitlDraftStore
 
@@ -26,7 +26,7 @@ from tidaltolabs.agent_plugins.gateway import (
     InMemoryQuotaStore,
     SessionDebounceBatcher,
 )
-from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
+from tidaltolabs.agent_plugins.hitl_confirm import HitlConfirmConfig, HitlPolicyConfig, MultiRoundHitlConfirmHook
 from tidaltolabs.agent_plugins.report import (
     fix_mermaid_fences,
     process_report_markdown_single_pass,
@@ -46,7 +46,7 @@ def _make_router(handler: Any) -> LlmRouter:
         models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 async def test_hitl_concurrent_confirm_and_revise_at_max_revisions() -> None:
@@ -70,16 +70,18 @@ async def test_hitl_concurrent_confirm_and_revise_at_max_revisions() -> None:
     )
     await store.save(draft, ttl_seconds=60)
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _ctx: HitlRequestPayload(
-            request_id=d.draft_id,
-            kind="form",
-            prompt="确认",
-            options=[HitlOption(id="confirm", label="确认")],
-        ),
-        max_revisions=0,  # 统一支持 max_revisions >= 0
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _ctx: HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="form",
+                prompt="确认",
+                options=[HitlOption(id="confirm", label="确认")],
+            ),
+            policy=HitlPolicyConfig(max_revisions=0),
+        )
     )
     assert hook._max_revisions == 0
     mode = ModeSpec(name="default", system_prompt="sys")
@@ -297,7 +299,9 @@ async def test_safety_ac_linear_fillers_extract_order_and_concurrent_early_stop(
         models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
     )
-    router = LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(_slow_transport)))
+    router = LlmRouter(
+        cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(_slow_transport)))
+    )
     rechecker = SemanticSafetyRechecker(
         window_radius=200,
         max_excerpt_chars=500,

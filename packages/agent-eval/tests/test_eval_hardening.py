@@ -22,6 +22,7 @@ from tidaltolabs.agent_eval import (
     EvalCaseResult,
     RemoteHttpSseEvalTransport,
     RemoteSseEvalRunner,
+    RemoteSseTransportConfig,
     XlsxArtifactValidator,
     percentile_value,
     scan_branch_calls_ast,
@@ -234,7 +235,7 @@ async def test_url_path_quoting_prevents_traversal_injection() -> None:
             return httpx.Response(200, json={"runId": "../secret"})
         if req.method == "GET" and b"..%2Fsecret" in req.url.raw_path:
             sse = (
-                'event: async_task_created\n'
+                "event: async_task_created\n"
                 'data: {"seq":1,"taskUid":"t/../evil","taskType":"pdf","title":"T","status":"queued"}\n\n'
                 'event: done\ndata: {"seq":2,"finishReason":"stop"}\n\n'
             )
@@ -251,21 +252,23 @@ async def test_url_path_quoting_prevents_traversal_injection() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as cli:
         runner = RemoteSseEvalRunner(
             "https://eval.local",
-            http_client=cli,
-            start_run_path="/api/runs",
-            stream_run_path="/api/runs/{run_id}/stream",
+            transport_config=RemoteSseTransportConfig(
+                http_client=cli, start_run_path="/api/runs", stream_run_path="/api/runs/{run_id}/stream"
+            ),
         )
         rep = await runner.run([EvalCase(case_id="q1", prompt="hi")])
         assert rep.passed == 1
 
         transport = RemoteHttpSseEvalTransport(
             "https://eval.local",
-            http_client=cli,
-            start_run_path="/api/runs",
-            stream_run_path="/api/runs/{run_id}/stream",
-            task_status_path="/api/tasks/{task_uid}",
-            artifact_download_path="/api/artifacts/{storage_key}",
-            poll_interval_seconds=0.01,
+            config=RemoteSseTransportConfig(
+                http_client=cli,
+                start_run_path="/api/runs",
+                stream_run_path="/api/runs/{run_id}/stream",
+                task_status_path="/api/tasks/{task_uid}",
+                artifact_download_path="/api/artifacts/{storage_key}",
+                poll_interval_seconds=0.01,
+            ),
         )
         res = await transport.execute_case(AsyncEvalCase(case_id="q2", turns=("hi",)))
         assert res.passed is True

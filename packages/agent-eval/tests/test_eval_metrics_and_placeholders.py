@@ -16,13 +16,7 @@ from tidaltolabs.agent_eval import (
 
 def test_chart_placeholder_validator_happy_and_edge_cases() -> None:
     """验证围栏内伪占位符忽略、悬空、重复、未引用与空序列图表检出。"""
-    md_ok = (
-        "# 月度分析\n\n"
-        "[[chart:ch_trend]]\n\n"
-        "```markdown\n"
-        "[[chart:ignored_in_fence]]\n"
-        "```\n"
-    )
+    md_ok = "# 月度分析\n\n[[chart:ch_trend]]\n\n```markdown\n[[chart:ignored_in_fence]]\n```\n"
     charts_ok = [
         {"chartId": "ch_trend", "chartType": "echarts", "option": {"series": [{"type": "line", "data": [1, 2, 3]}]}},
     ]

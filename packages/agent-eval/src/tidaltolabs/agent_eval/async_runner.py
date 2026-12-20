@@ -6,6 +6,7 @@ import asyncio
 import ssl
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -244,6 +245,27 @@ class InProcessRuntimeEvalTransport:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class RemoteSseTransportConfig:
+    """远端 HTTP SSE 评测传输连接、路径模板、鉴权、轮询与清理回调配置。"""
+
+    stream_path: str = "/runs/stream"
+    task_status_path: str = "/tasks/{task_uid}"
+    artifact_download_path: str = "/artifacts/{storage_key}"
+    headers: Mapping[str, str] | None = None
+    http_client: httpx.AsyncClient | None = None
+    verify: bool | str | ssl.SSLContext = True
+    headers_provider: Callable[[], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None = None
+    start_run_path: str | None = None
+    stream_run_path: str | None = None
+    run_id_extractor: Callable[[Mapping[str, Any]], str] | None = None
+    poll_interval_seconds: float = 0.05
+    timeout_seconds: float = 60.0
+    response_unwrapper: Callable[[Any], Any] | None = None
+    cleanup_callback: CleanupCallbackFn | None = None
+    leak_detector: LeakDetectorFn | None = None
+
+
 class RemoteHttpSseEvalTransport:
     """面向远端 FastAPI / HTTP SSE 服务端的跨进程多轮异步评测传输器（支持轮询超时与防泄漏校验）。"""
 
@@ -251,29 +273,17 @@ class RemoteHttpSseEvalTransport:
         self,
         base_url: str,
         *,
-        stream_path: str = "/runs/stream",
-        task_status_path: str = "/tasks/{task_uid}",
-        artifact_download_path: str = "/artifacts/{storage_key}",
-        headers: Mapping[str, str] | None = None,
-        http_client: httpx.AsyncClient | None = None,
-        verify: bool | str | ssl.SSLContext = True,
-        headers_provider: Callable[[], Awaitable[Mapping[str, str]] | Mapping[str, str]] | None = None,
-        start_run_path: str | None = None,
-        stream_run_path: str | None = None,
-        run_id_extractor: Callable[[Mapping[str, Any]], str] | None = None,
-        poll_interval_seconds: float = 0.05,
-        timeout_seconds: float = 60.0,
-        response_unwrapper: Callable[[Any], Any] | None = None,
-        cleanup_callback: CleanupCallbackFn | None = None,
-        leak_detector: LeakDetectorFn | None = None,
+        config: RemoteSseTransportConfig | None = None,
     ) -> None:
+        cfg = config or RemoteSseTransportConfig()
+        self.config = cfg
         self._base_url = base_url.rstrip("/")
-        self._stream_path = normalize_url_path(stream_path)
-        self._task_status_path = task_status_path
-        self._artifact_download_path = artifact_download_path
-        self._verify = verify
-        self._start_run_path = normalize_url_path(start_run_path) if start_run_path else None
-        self._stream_run_path = normalize_url_path(stream_run_path) if stream_run_path else None
+        self._stream_path = normalize_url_path(cfg.stream_path)
+        self._task_status_path = cfg.task_status_path
+        self._artifact_download_path = cfg.artifact_download_path
+        self._verify = cfg.verify
+        self._start_run_path = normalize_url_path(cfg.start_run_path) if cfg.start_run_path else None
+        self._stream_run_path = normalize_url_path(cfg.stream_run_path) if cfg.stream_run_path else None
         validate_path_template("task_status_path", self._task_status_path, frozenset({"task_uid"}))
         validate_path_template(
             "artifact_download_path",
@@ -286,19 +296,19 @@ class RemoteHttpSseEvalTransport:
             validate_path_template(
                 "stream_run_path", self._stream_run_path, frozenset({"run_id", "conversation_uid"})
             )
-        self._run_id_extractor = run_id_extractor
+        self._run_id_extractor = cfg.run_id_extractor
         self._session = HttpSseSession(
             base_url,
-            headers=headers,
-            headers_provider=headers_provider,
-            http_client=http_client,
-            verify=verify,
-            timeout_seconds=timeout_seconds,
-            response_unwrapper=response_unwrapper,
+            headers=cfg.headers,
+            headers_provider=cfg.headers_provider,
+            http_client=cfg.http_client,
+            verify=cfg.verify,
+            timeout_seconds=cfg.timeout_seconds,
+            response_unwrapper=cfg.response_unwrapper,
         )
-        self._poll_interval = max(0.01, float(poll_interval_seconds))
-        self._cleanup_callback = cleanup_callback
-        self._leak_detector = leak_detector
+        self._poll_interval = max(0.01, float(cfg.poll_interval_seconds))
+        self._cleanup_callback = cfg.cleanup_callback
+        self._leak_detector = cfg.leak_detector
 
     async def aclose(self) -> None:
         """释放内部自建的 HTTP 连接池。"""
@@ -560,5 +570,6 @@ __all__ = [
     "InProcessRuntimeEvalTransport",
     "LeakDetectorFn",
     "RemoteHttpSseEvalTransport",
+    "RemoteSseTransportConfig",
     "load_async_eval_cases",
 ]

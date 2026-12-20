@@ -30,6 +30,7 @@ from tidaltolabs.agent_plugins.gateway import (
     MonotonicWatermarkStore,
 )
 from tidaltolabs.agent_plugins.im import (
+    CardStreamConfig,
     FeishuProcessCardRenderer,
     ProcessCardState,
     ProcessStepView,
@@ -37,6 +38,7 @@ from tidaltolabs.agent_plugins.im import (
     build_feishu_process_card,
 )
 from tidaltolabs.agent_plugins.pdf import (
+    PdfClientConfig,
     PdfRenderClient,
     PdfRenderRequest,
     ReportThemeSummary,
@@ -63,9 +65,9 @@ async def test_im_sink_and_feishu_renderer_public_contracts() -> None:
         renderer=renderer,
         send_card_fn=_send,
         patch_card_fn=_patch,
-        initial_delay_seconds=0.0,
-        min_patch_interval_seconds=0.0,
-        include_content_preview=False,
+        config=CardStreamConfig(
+            initial_delay_seconds=0.0, min_patch_interval_seconds=0.0, include_content_preview=False
+        ),
     )
 
     await sink.on_frame(
@@ -248,10 +250,12 @@ async def test_pdf_thin_bridge_over_morphdoc_and_excel_safe_sql(monkeypatch: pyt
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     cli = PdfRenderClient(
         "http://morphdoc.local",
-        http_client=http,
-        locked_theme="locked-x",
-        default_margins={"top": "10mm", "left": "12mm"},
-        loop_isolated_client=True,
+        config=PdfClientConfig(
+            http_client=http,
+            locked_theme="locked-x",
+            default_margins={"top": "10mm", "left": "12mm"},
+            loop_isolated_client=True,
+        ),
     )
     assert isinstance(cli.morphdoc, MorphdocClient)
     merged_payload = cli.build_render_payload(PdfRenderRequest(markdown="# m", margins={"top": "20mm"}))

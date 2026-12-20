@@ -2,56 +2,43 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path  # noqa: F401
 from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_core import AgentContext
 
-from tidaltolabs.agent_plugins.hitl_confirm import (
-    DEFAULT_PROTECTED_ARG_KEYS,
-    AmbiguityDetectorFn,
-    BeforeConfirmGuardFn,
-    DraftDispatchPayloadFn,
-    DraftEnricherFn,
-    DraftInspectorFn,
-    ReviseHandlerFn,
+from tidaltolabs.agent_plugins._sanitize import DEFAULT_PROTECTED_ARG_KEYS
+from tidaltolabs.agent_plugins.excel._write_config import (
+    CaliberNoteSuffixArg,
+    ExcelWriteConfig,
+    ExtraSummarySectionsArg,
+    FilenameBuilderFn,
+    LimitMetaResolverFn,
+    RowTransformerFn,
+    WorkbookStyleConfig,
 )
 
 if TYPE_CHECKING:
     from tidaltolabs.agent_runtime.hitl_store import HitlDraftStore
 
     from tidaltolabs.agent_plugins.excel.hitl import ExcelExportHitlSpec
-    from tidaltolabs.agent_plugins.excel.profiler import SummaryTableSection
+    from tidaltolabs.agent_plugins.excel.profiler import SummaryTableSection  # noqa: F401
+    from tidaltolabs.agent_plugins.hitl_config import (
+        AmbiguityDetectorFn,
+        BeforeConfirmGuardFn,
+        DraftDispatchPayloadFn,
+        DraftEnricherFn,
+        DraftInspectorFn,
+        ReviseHandlerFn,
+    )
 
 HeaderResolverFn = Callable[
     [Sequence[str], Mapping[str, Any], AgentContext],
     tuple[Sequence[str], Sequence[str]],
 ]
-RowTransformerFn = Callable[[Sequence[Any]], Sequence[Any]]
 SpaceNameResolverFn = str | Callable[[Mapping[str, Any], AgentContext], str]
-LimitMetaResolverFn = Mapping[str, Any] | Callable[[Mapping[str, Any], AgentContext], Mapping[str, Any]] | None
-FilenameBuilderFn = Callable[[str, Mapping[str, Any], AgentContext], str]
-ExtraSummarySectionsArg = (
-    Sequence["SummaryTableSection"] | Callable[[Mapping[str, Any]], Sequence["SummaryTableSection"]]
-)
-CaliberNoteSuffixArg = str | Callable[[Mapping[str, Any]], str]
-
-
-@dataclass(frozen=True)
-class ExcelWriteConfig:
-    """Excel 流式写入与落盘控制配置。"""
-
-    max_rows: int = 50_000
-    sheet_max_rows: int = 1_000_000
-    spool_to_disk: bool = True
-    temp_dir: str | Path | None = None
-    escape_formulas: bool = True
-    progress_interval_rows: int = 5000
-    is_cancelled: Callable[[], Awaitable[bool]] | None = None
-    filename_builder: FilenameBuilderFn | None = None
-    limit_meta: LimitMetaResolverFn = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +90,7 @@ class ExcelExportConfig:
 
 
 __all__ = [
+    "CaliberNoteSuffixArg",
     "ExcelExportConfig",
     "ExcelFormattingConfig",
     "ExcelHitlConfig",
@@ -113,4 +101,5 @@ __all__ = [
     "LimitMetaResolverFn",
     "RowTransformerFn",
     "SpaceNameResolverFn",
+    "WorkbookStyleConfig",
 ]

@@ -9,7 +9,7 @@ import httpx
 from tidaltolabs.agent_core import AgentRuntimeApp, ModeSpec, TurnInput
 from tidaltolabs.agent_core.hooks import RiskApprovalBeforeToolHook
 from tidaltolabs.agent_core.policy import StandardRiskPolicy
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import HitlRequestEventPayload
 from tidaltolabs.agent_runtime import InMemoryConversationStore, InMemoryScheduleStore, ScheduleRunner
 
@@ -79,7 +79,7 @@ async def test_scheduler_capability_hitl_approval_and_headless_trigger() -> None
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
 
     sched_store = InMemoryScheduleStore()

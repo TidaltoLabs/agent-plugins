@@ -18,7 +18,7 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_core.hooks import GuardAllow, GuardRefuse, RouteHitlPause, ToolPauseHitl
 from tidaltolabs.agent_core.state import MAIN_TURN_PROFILE, TurnSpec, TurnState
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import (
     DonePayload,
     HitlOption,
@@ -35,9 +35,15 @@ from tidaltolabs.agent_runtime import (
 from tidaltolabs.agent_runtime.hitl_store import InMemoryHitlDraftStore
 
 from tidaltolabs.agent_plugins.gateway import DailyTurnQuotaGuard, GatewayQuotaReconciler
-from tidaltolabs.agent_plugins.hitl_confirm import MultiRoundHitlConfirmHook
-from tidaltolabs.agent_plugins.im import ProcessCardState, ThrottledCardStreamSink
-from tidaltolabs.agent_plugins.pdf import PdfCapability, PdfRenderClient
+from tidaltolabs.agent_plugins.hitl_confirm import (
+    HitlCallbacks,
+    HitlConfirmConfig,
+    HitlPolicyConfig,
+    HitlUiDefaults,
+    MultiRoundHitlConfirmHook,
+)
+from tidaltolabs.agent_plugins.im import CardStreamConfig, ProcessCardState, ThrottledCardStreamSink
+from tidaltolabs.agent_plugins.pdf import PdfCapability, PdfClientConfig, PdfRenderClient
 from tidaltolabs.agent_plugins.report import ReportCapability
 from tidaltolabs.agent_plugins.safety import (
     AhoCorasickMatcher,
@@ -56,7 +62,7 @@ def _make_router(handler: Any) -> LlmRouter:
         models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 async def test_p0_12_safety_fail_open_and_gateway_fail_closed() -> None:
@@ -148,20 +154,21 @@ async def test_p0_14_all_recursive_sanitization_paths() -> None:
         return None
 
     hook = MultiRoundHitlConfirmHook(
-        tool_names=("delegate_excel_export",),
-        task_kind="excel_export",
-        draft_store=store,
-        request_builder=lambda d, _ctx: HitlRequestPayload(
-            request_id=d.draft_id,
-            kind="form",
-            prompt="确认",
-            initial_values=dict(d.public_args),
-            options=[HitlOption(id="confirm", label="确认"), HitlOption(id="revise", label="修订")],
-        ),
-        protected_arg_keys={"sql", "space_code", "datasource_id"},
-        on_before_confirm=_on_before_confirm,
-        on_revise=_on_revise,
-        expose_tool_name_in_metadata=False,
+        HitlConfirmConfig(
+            tool_names=("delegate_excel_export",),
+            task_kind="excel_export",
+            draft_store=store,
+            request_builder=lambda d, _ctx: HitlRequestPayload(
+                request_id=d.draft_id,
+                kind="form",
+                prompt="确认",
+                initial_values=dict(d.public_args),
+                options=[HitlOption(id="confirm", label="确认"), HitlOption(id="revise", label="修订")],
+            ),
+            policy=HitlPolicyConfig(protected_arg_keys={"sql", "space_code", "datasource_id"}),
+            callbacks=HitlCallbacks(on_before_confirm=_on_before_confirm, on_revise=_on_revise),
+            ui=HitlUiDefaults(expose_tool_name_in_metadata=False),
+        )
     )
     mode = ModeSpec(name="default", system_prompt="sys")
     ctx = AgentContext(
@@ -255,10 +262,12 @@ async def test_p0_14_all_recursive_sanitization_paths() -> None:
     # 5. delegate_pdf_export 无论有无 store 均剔除原始 markdown 改记 markdownLength
     pdf_client = PdfRenderClient(
         "http://morphdoc.local",
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda _r: httpx.Response(502, json={"code": "MORPHDOC_DOWN", "message": "down"})
-            )
+        config=PdfClientConfig(
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(502, json={"code": "MORPHDOC_DOWN", "message": "down"})
+                )
+            ),
         ),
     )
     PdfCapability(pdf_client=pdf_client).install(app)
@@ -310,8 +319,7 @@ async def test_im_worst_status_done_patch_and_scheduler_enhancements() -> None:
         renderer=_DummyRenderer(),
         send_card_fn=_send,
         patch_card_fn=_patch,
-        initial_delay_seconds=0.0,
-        min_patch_interval_seconds=0.0,
+        config=CardStreamConfig(initial_delay_seconds=0.0, min_patch_interval_seconds=0.0),
     )
     await sink.on_frame(
         SseEventFrame(
