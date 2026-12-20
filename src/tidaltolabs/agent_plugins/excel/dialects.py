@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.safe_sql import SqlToken, iter_sql_tokens, strip_trailing_sql_comments
 
@@ -333,9 +333,7 @@ class _BaseDialectAdapter:
 
     def cast_to_string(self, expr: str, cast_type: str | None = None) -> str:
         eff = (
-            _validate_cast_type(cast_type)
-            if (cast_type and str(cast_type).strip())
-            else self.default_string_cast_type
+            _validate_cast_type(cast_type) if (cast_type and str(cast_type).strip()) else self.default_string_cast_type
         )
         return f"CAST({expr} AS {eff})"
 
@@ -499,19 +497,36 @@ for _spec in _DIALECT_SPECS:
         _DIALECT_REGISTRY[_alias] = _inst
 
 
-def resolve_dialect_adapter(dialect: str | SqlDialectAdapter | None = None) -> SqlDialectAdapter:
-    """将方言名称或适配器实例解析为标准 `SqlDialectAdapter`（默认返回 `AnsiDialectAdapter`）。"""
-    if dialect is None:
+def resolve_dialect_adapter(dialect_or_profile: Any = None) -> SqlDialectAdapter:
+    """将方言名称、`SqlDialectAdapter` 实例或 `SafeSqlProfile` 鸭子对象解析为标准适配器。
+
+    参数:
+        dialect_or_profile: 支持 `None`（默认 ANSI）、方言名称字符串、`SqlDialectAdapter` 实例，
+            或携带字符串 `.dialect` 属性的 `SafeSqlProfile` 鸭子对象。
+
+    返回:
+        解析后的标准 `SqlDialectAdapter` 实例。
+
+    异常:
+        ValueError: 方言名称不受支持时抛出。
+    """
+    if dialect_or_profile is None:
         return _DIALECT_REGISTRY["ansi"]
-    if not isinstance(dialect, str):
-        return dialect
-    key = dialect.strip().lower()
+    if not isinstance(dialect_or_profile, str):
+        if isinstance(dialect_or_profile, SqlDialectAdapter):
+            return dialect_or_profile
+        # 鸭子识别 SafeSqlProfile 等携带字符串 `.dialect` 属性的配置对象
+        profile_dialect = getattr(dialect_or_profile, "dialect", None)
+        if isinstance(profile_dialect, str):
+            return resolve_dialect_adapter(profile_dialect)
+        raise TypeError(f"不支持的 SQL 方言参数类型：{type(dialect_or_profile).__name__}")
+    key = dialect_or_profile.strip().lower()
     if not key:
         return _DIALECT_REGISTRY["ansi"]
     adapter = _DIALECT_REGISTRY.get(key)
     if adapter is None:
         supported = ", ".join(sorted(_CANONICAL_ADAPTERS))
-        raise ValueError(f"不支持的 SQL 方言 {dialect!r}，可选值：{supported}")
+        raise ValueError(f"不支持的 SQL 方言 {dialect_or_profile!r}，可选值：{supported}")
     return adapter
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import ssl
 import string
@@ -38,16 +39,12 @@ def validate_path_template(param_name: str, template: str, allowed_fields: froze
         if field_name is None:
             continue
         if format_spec or conversion:
-            raise ValueError(
-                f"{param_name} 占位符 {{{field_name}}} 不允许使用格式说明符或转换标记"
-            )
+            raise ValueError(f"{param_name} 占位符 {{{field_name}}} 不允许使用格式说明符或转换标记")
         if field_name not in allowed_fields:
             if not allowed_fields:
                 raise ValueError(f"{param_name} 含非法占位符 {{{field_name}}}，不允许包含占位符")
             allowed = ", ".join(sorted(allowed_fields))
-            raise ValueError(
-                f"{param_name} 含非法占位符 {{{field_name}}}，仅允许: {allowed}"
-            )
+            raise ValueError(f"{param_name} 含非法占位符 {{{field_name}}}，仅允许: {allowed}")
 
 
 def format_url_path(template: str, **params: Any) -> str:
@@ -86,15 +83,15 @@ class RichTelemetryBuffer:
         return False
 
     def apply_defaults(self, telemetry: dict[str, Any]) -> None:
-        """将采集到的富载荷以 `setdefault` 方式合并至遥测字典。"""
+        """将采集到的富载荷以深拷贝 `setdefault` 方式合并至遥测字典，避免共享可变引用。"""
         if self.charts:
-            telemetry.setdefault("charts", self.charts)
+            telemetry.setdefault("charts", copy.deepcopy(self.charts))
         if self.custom_artifacts:
-            telemetry.setdefault("customArtifacts", self.custom_artifacts)
+            telemetry.setdefault("customArtifacts", copy.deepcopy(self.custom_artifacts))
         if self.evidence_tables:
-            telemetry.setdefault("evidenceTables", self.evidence_tables)
+            telemetry.setdefault("evidenceTables", copy.deepcopy(self.evidence_tables))
         if self.evidence_meta:
-            telemetry.setdefault("evidenceMeta", self.evidence_meta)
+            telemetry.setdefault("evidenceMeta", copy.deepcopy(self.evidence_meta))
         if self.thinking_chunks:
             telemetry.setdefault("thinkingText", "".join(self.thinking_chunks))
 

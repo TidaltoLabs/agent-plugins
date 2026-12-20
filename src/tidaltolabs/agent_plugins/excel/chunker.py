@@ -184,9 +184,15 @@ async def stream_chunked_export_rows(
     on_stats: Callable[[ChunkExecutionStats], Awaitable[None] | None] | None = None,
     on_chunk_complete: Callable[[int, int, ExportChunkSpec | None], Awaitable[None] | None] | None = None,
     dialect: str | SqlDialectAdapter | None = None,
+    sql_profile: Any = None,
 ) -> tuple[list[str], AsyncIterator[Sequence[Any]]]:
     """自适应分块流式执行器：探测失败安全退回单流，校验 schema 漂移、零 COUNT(*) 截断探针与惰性首行窥探。"""
-    adapter = resolve_dialect_adapter(dialect)
+    dialect_src = (
+        dialect
+        if dialect is not None
+        else (sql_profile if sql_profile is not None else getattr(strategy, "_dialect", None))
+    )
+    adapter = resolve_dialect_adapter(dialect_src)
 
     async def _check_cancel() -> None:
         if is_cancelled is not None and await is_cancelled():

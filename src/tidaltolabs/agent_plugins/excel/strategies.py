@@ -92,6 +92,7 @@ class DateRangeChunkStrategy:
         allow_joins: bool = False,
         max_probe_groups: int = 2048,
         dialect: str | SqlDialectAdapter | None = None,
+        sql_profile: Any = None,
     ) -> None:
         if date_column is not None:
             col = str(date_column or "").strip()
@@ -106,7 +107,7 @@ class DateRangeChunkStrategy:
         self._min_rows = max(1, int(min_rows_to_chunk))
         self._allow_joins = bool(allow_joins)
         self._max_probe_groups = max(1, int(max_probe_groups))
-        self._dialect = resolve_dialect_adapter(dialect)
+        self._dialect = resolve_dialect_adapter(dialect if dialect is not None else sql_profile)
 
     @staticmethod
     def _advance_bucket(cur: date, bucket: Literal["day", "month"]) -> date:
@@ -394,6 +395,7 @@ class KeyPrefixChunkConfig:
     min_rows_to_chunk: int = 2_000
     allow_joins: bool = False
     dialect: str | SqlDialectAdapter | None = None
+    sql_profile: Any = None
     predicate_mode: Literal["auto", "range", "substr"] = "auto"
 
 
@@ -413,7 +415,7 @@ class KeyPrefixBucketChunkStrategy:
         col = str(column or "").strip()
         if not _SAFE_QUAL_COL_RE.fullmatch(col):
             raise ValueError(f"非法的分桶列名: {column!r}")
-        self._dialect = resolve_dialect_adapter(cfg.dialect)
+        self._dialect = resolve_dialect_adapter(cfg.dialect if cfg.dialect is not None else cfg.sql_profile)
         # 显式传入 cast_type=None 或 "" 表示禁用 CAST；未传时使用方言默认字符串类型
         if cfg.cast_type is _UNSET:
             self._cast_type: str | None = self._dialect.default_string_cast_type

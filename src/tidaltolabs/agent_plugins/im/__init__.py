@@ -1,5 +1,12 @@
 """IM 过程卡片流式投影与飞书 Schema 2.0 渲染交付积木。"""
 
+from tidaltolabs.agent_plugins.im.delivery import (
+    AsyncTaskDeliveryCardBridge,
+    DeliveryCardPhase,
+    FeishuTaskDeliveryCardRenderer,
+    TaskDeliveryCardRenderer,
+    TaskDeliveryCardView,
+)
 from tidaltolabs.agent_plugins.im.feishu import (
     DEFAULT_FEISHU_CARD_MAX_CHARS,
     DEFAULT_PROCESS_PREVIEW_MAX_CHARS,
@@ -28,10 +35,13 @@ from tidaltolabs.agent_plugins.im.sink import (
 )
 
 __all__ = [
+    "AsyncTaskDeliveryCardBridge",
     "CardStreamConfig",
     "DEFAULT_FEISHU_CARD_MAX_CHARS",
     "DEFAULT_PROCESS_PREVIEW_MAX_CHARS",
+    "DeliveryCardPhase",
     "FeishuProcessCardRenderer",
+    "FeishuTaskDeliveryCardRenderer",
     "PatchCardFn",
     "ProcessCardRenderer",
     "ProcessCardState",
@@ -39,6 +49,8 @@ __all__ = [
     "SendCardFn",
     "StepTitleResolver",
     "StepVisibilityResolver",
+    "TaskDeliveryCardRenderer",
+    "TaskDeliveryCardView",
     "ThrottledCardStreamSink",
     "build_feishu_approval_card",
     "build_feishu_process_card",

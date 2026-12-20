@@ -7,6 +7,17 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from tidaltolabs.agent_eval.evidence import (
+    _MISSING as _EVIDENCE_MISSING,
+)
+from tidaltolabs.agent_eval.evidence import (
+    _values_equal as _evidence_values_equal,
+)
+from tidaltolabs.agent_eval.evidence import (
+    extract_evidence_tables,
+    get_evidence_table_meta,
+)
+
 #: 本地内置等价正则与语种占比函数，避免依赖已从 agent-core 剥离的出口守卫模块
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
@@ -117,6 +128,7 @@ class RuleTurnResult:
     trace: EvalTraceView | None = None
     usage: EvalUsageSummary | None = None
     reply_texts: Sequence[str] | None = None
+    telemetry: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +237,8 @@ class EvalRuleEngine:
         self.register_rule("events_forbid", self._rule_events_forbid, requires_trace=True)
         self.register_rule("branch_took", self._rule_branch_took, requires_trace=True)
         self.register_rule("no_node_error", self._rule_no_node_error, requires_trace=True)
+        self.register_rule("evidence_tables_min", self._rule_evidence_tables_min)
+        self.register_rule("evidence_table_meta", self._rule_evidence_table_meta)
         self.register_rule("budget", self._rule_budget)
 
     def _rule_tools_include(self, want: Sequence[str], tr: RuleTurnResult) -> list[str]:
@@ -396,6 +410,115 @@ class EvalRuleEngine:
             return [f"追踪里出现节点错误：{summary}"]
         return []
 
+    def _rule_evidence_tables_min(self, want: Any, tr: RuleTurnResult) -> list[str]:
+        if isinstance(want, bool) or not isinstance(want, int) or want < 0:
+            return [f"expect.evidence_tables_min 必须为非负整数：{want!r}"]
+        tables = extract_evidence_tables(tr)
+        if len(tables) < want:
+            return [f"证据表数量不足：期望至少 {want} 张，实际 {len(tables)} 张"]
+        return []
+
+    def _rule_evidence_table_meta(self, want: Any, tr: RuleTurnResult) -> list[str]:
+        tables = extract_evidence_tables(tr)
+        if isinstance(want, Mapping):
+            specs: list[Any] = [want]
+        elif isinstance(want, Sequence) and not isinstance(want, (str, bytes)):
+            specs = list(want)
+        else:
+            return [f"expect.evidence_table_meta 配置非法：{want!r}"]
+
+        if not specs:
+            return ["expect.evidence_table_meta 不能为空"]
+        if not tables:
+            return ["未检测到任何证据表（telemetry.evidenceTables 为空）"]
+
+        failures: list[str] = []
+        filter_keys = {
+            "table_id",
+            "tableId",
+            "title_contains",
+            "titleContains",
+            "fallback_top_level",
+            "fallbackTopLevel",
+        }
+        for raw_spec in specs:
+            if not isinstance(raw_spec, Mapping):
+                failures.append(f"expect.evidence_table_meta 条目必须为映射对象：{raw_spec!r}")
+                continue
+            table_id = raw_spec.get("table_id") if "table_id" in raw_spec else raw_spec.get("tableId")
+            title_contains = (
+                raw_spec.get("title_contains") if "title_contains" in raw_spec else raw_spec.get("titleContains")
+            )
+            fallback_raw = (
+                raw_spec.get("fallback_top_level")
+                if "fallback_top_level" in raw_spec
+                else raw_spec.get("fallbackTopLevel", True)
+            )
+            fallback_top = bool(fallback_raw)
+
+            candidates = tables
+            if table_id is not None:
+                candidates = [
+                    t
+                    for t in candidates
+                    if str((t.get("tableId") if "tableId" in t else t.get("table_id")) or "") == str(table_id)
+                ]
+            if title_contains is not None:
+                needle = str(title_contains)
+                candidates = [t for t in candidates if needle in str(t.get("title") or "")]
+            if not candidates:
+                failures.append(f"未找到匹配的证据表（table_id={table_id!r}, title_contains={title_contains!r}）")
+                continue
+
+            if "meta" in raw_spec:
+                meta_cfg = raw_spec["meta"]
+                if not isinstance(meta_cfg, Mapping) or not meta_cfg:
+                    failures.append(f"expect.evidence_table_meta.meta 必须为非空映射对象：{meta_cfg!r}")
+                    continue
+                expected_map: dict[str, Any] = {str(k): v for k, v in meta_cfg.items()}
+            elif "key" in raw_spec:
+                meta_key = str(raw_spec["key"])
+                has_expected = "equals" in raw_spec or "value" in raw_spec
+                expected_val = raw_spec.get("equals") if "equals" in raw_spec else raw_spec.get("value")
+                matched = any(
+                    (
+                        _evidence_values_equal(
+                            get_evidence_table_meta(t, meta_key, _EVIDENCE_MISSING, fallback_top_level=fallback_top),
+                            expected_val,
+                        )
+                        if has_expected
+                        else get_evidence_table_meta(t, meta_key, _EVIDENCE_MISSING, fallback_top_level=fallback_top)
+                        is not _EVIDENCE_MISSING
+                    )
+                    for t in candidates
+                )
+                if not matched:
+                    if has_expected:
+                        failures.append(f"证据表元数据 {meta_key!r} 未匹配期望值 {expected_val!r}")
+                    else:
+                        failures.append(f"证据表缺少元数据键 {meta_key!r}")
+                continue
+            else:
+                expected_map = {str(k): v for k, v in raw_spec.items() if str(k) not in filter_keys}
+
+            if not expected_map:
+                failures.append(f"expect.evidence_table_meta 条目缺少元数据约束：{raw_spec!r}")
+                continue
+            matched_all = any(
+                all(
+                    (
+                        (val := get_evidence_table_meta(t, k, _EVIDENCE_MISSING, fallback_top_level=fallback_top))
+                        is not _EVIDENCE_MISSING
+                        and _evidence_values_equal(val, exp)
+                    )
+                    for k, exp in expected_map.items()
+                )
+                for t in candidates
+            )
+            if not matched_all:
+                failures.append(f"证据表元数据未满足期望约束：{expected_map!r}")
+        return failures
+
     def _rule_budget(self, want: Mapping[str, Any], tr: RuleTurnResult) -> list[str]:
         out: list[str] = []
         if "rounds_max" in want:
@@ -416,9 +539,7 @@ class EvalRuleEngine:
         if "any_of" in expect:
             rest = {k: v for k, v in expect.items() if k != "any_of"}
             inherit = {k: v for k, v in rest.items() if k in self._default_trace_expect}
-            branch_failures = [
-                self._evaluate_raw({**inherit, **sub}, result) for sub in expect["any_of"]
-            ]
+            branch_failures = [self._evaluate_raw({**inherit, **sub}, result) for sub in expect["any_of"]]
             if any(not fails for fails in branch_failures):
                 return self._evaluate_raw(rest, result) if rest else []
             joined = " | ".join("；".join(b) for b in branch_failures)

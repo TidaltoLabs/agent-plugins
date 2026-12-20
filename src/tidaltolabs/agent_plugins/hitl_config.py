@@ -13,6 +13,12 @@ from tidaltolabs.agent_core import AgentContext, ToolCallRequest
 from tidaltolabs.agent_core.hooks import RouteVerdict
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
+)
 from tidaltolabs.agent_plugins._sanitize import (
     DEFAULT_PROTECTED_ARG_KEYS,
     _expand_protected_keys,
@@ -100,11 +106,58 @@ class HitlCallbacks:
 
 @dataclass(frozen=True, kw_only=True)
 class HitlUiDefaults:
-    """多轮 HITL 确认卡片的默认交互文案与元信息显隐配置。"""
+    """多轮 HITL 确认卡片的默认交互文案与元信息显隐配置（支持 `locale` 与 `bind_prompt_catalog`）。"""
 
-    default_custom_input_label: str = "其他补充或修改意见"
-    default_custom_input_placeholder: str = "若预设选项不符合需求，请直接输入调整要求"
+    default_custom_input_label: str | None = None
+    default_custom_input_placeholder: str | None = None
     expose_tool_name_in_metadata: bool | Callable[[AgentContext], bool] = True
+    locale: str | None = None
+
+    _explicit_label: bool = field(init=False, repr=False, default=False)
+    _explicit_placeholder: bool = field(init=False, repr=False, default=False)
+    _explicit_catalog: PluginLocale | None = field(init=False, repr=False, default=None)
+    _locale: PluginLocale = field(init=False, repr=False, default="zh")
+
+    def __post_init__(self) -> None:
+        explicit_loc = extract_explicit_locale(self.locale)
+        eff_locale: PluginLocale = explicit_loc or "zh"
+        has_label = self.default_custom_input_label is not None
+        has_placeholder = self.default_custom_input_placeholder is not None
+        object.__setattr__(self, "_explicit_catalog", explicit_loc)
+        object.__setattr__(self, "_locale", eff_locale)
+        object.__setattr__(self, "_explicit_label", has_label)
+        object.__setattr__(self, "_explicit_placeholder", has_placeholder)
+        if not has_label:
+            object.__setattr__(
+                self,
+                "default_custom_input_label",
+                get_plugin_message("hitl.custom_input_label", eff_locale),
+            )
+        if not has_placeholder:
+            object.__setattr__(
+                self,
+                "default_custom_input_placeholder",
+                get_plugin_message("hitl.custom_input_placeholder", eff_locale),
+            )
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动切换未显式覆盖的默认自定义输入提示文案。"""
+        if self._explicit_catalog is not None:
+            return
+        eff_locale = resolve_plugin_locale(catalog, default=self._locale)
+        object.__setattr__(self, "_locale", eff_locale)
+        if not self._explicit_label:
+            object.__setattr__(
+                self,
+                "default_custom_input_label",
+                get_plugin_message("hitl.custom_input_label", eff_locale),
+            )
+        if not self._explicit_placeholder:
+            object.__setattr__(
+                self,
+                "default_custom_input_placeholder",
+                get_plugin_message("hitl.custom_input_placeholder", eff_locale),
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -259,19 +312,44 @@ def _build_revise_directive(
     sanitized_values: Mapping[str, Any],
     custom_text: str,
     next_round: int,
+    *,
+    locale: str | None = "zh",
 ) -> str:
     """构造回流主循环的多轮 HITL 修订反馈指令。"""
+    eff_locale = resolve_plugin_locale(locale, default="zh")
+    label = consumed_draft.title or consumed_draft.task_kind
     parts = [
-        f"[多轮 HITL 修订反馈] 当前为「{consumed_draft.title or consumed_draft.task_kind}」"
-        f"第 {consumed_draft.round_num} 轮确认后的修订请求。",
-        f"原草案公开参数：{json.dumps(consumed_draft.public_args, ensure_ascii=False)}",
+        get_plugin_message(
+            "hitl.revise_header",
+            eff_locale,
+            label=label,
+            round_num=consumed_draft.round_num,
+        ),
+        get_plugin_message(
+            "hitl.revise_public_args",
+            eff_locale,
+            args=json.dumps(consumed_draft.public_args, ensure_ascii=False),
+        ),
     ]
     if sanitized_values:
-        parts.append(f"用户表单修改项：{json.dumps(sanitized_values, ensure_ascii=False)}")
+        parts.append(
+            get_plugin_message(
+                "hitl.revise_user_values",
+                eff_locale,
+                values=json.dumps(sanitized_values, ensure_ascii=False),
+            )
+        )
     if custom_text:
-        parts.append(f"用户自定义修改意见：{custom_text}")
+        parts.append(
+            get_plugin_message("hitl.revise_custom_text", eff_locale, text=custom_text)
+        )
     parts.append(
-        f"请结合上述意见调整参数/口径或大纲后，再次调用 {consumed_draft.tool_name} 产出第 {next_round} 轮确认草案。"
+        get_plugin_message(
+            "hitl.revise_footer",
+            eff_locale,
+            tool_name=consumed_draft.tool_name,
+            next_round=next_round,
+        )
     )
     return "\n".join(parts)
 

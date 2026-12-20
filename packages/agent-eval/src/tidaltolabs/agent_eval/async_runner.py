@@ -114,6 +114,7 @@ class InProcessRuntimeEvalTransport:
             turn=TurnInput(message=case.turns[0] if case.turns else "", mode=case.mode, metadata=dict(case.metadata)),
         )
         acc = EvalRunAccumulator()
+        rich_buf = RichTelemetryBuffer()
         storage_key: str | None = None
         artifact_filename: str | None = None
         artifact_bytes: bytes | None = None
@@ -135,6 +136,7 @@ class InProcessRuntimeEvalTransport:
                     frame,
                     step_names=step_names,
                     ignored_steps=ignored_steps,
+                    rich_buf=rich_buf,
                 )
                 if hit_id is not None:
                     pending_id = hit_id
@@ -152,6 +154,7 @@ class InProcessRuntimeEvalTransport:
                             task_uid=created.task_uid,
                             emit_created_event=False,
                         )
+            rich_buf.apply_defaults(acc.telemetry)
             return pending_id
 
         try:
@@ -209,6 +212,7 @@ class InProcessRuntimeEvalTransport:
             artifact_bytes=artifact_bytes,
         )
         acc.failures.extend(common_fails)
+        rich_buf.apply_defaults(acc.telemetry)
         prelim = _build_prelim_result(
             case,
             acc,

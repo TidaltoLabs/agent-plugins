@@ -2,6 +2,37 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0-rc.1] - 2026-12-20
+
+### 修复
+- **`tidaltolabs-agent-eval`【P0-1】修复 `action="revise"` 审批对称校验崩溃**：`async_models.py` 中 `_build_hitl_resolution_from_script` 缺省 `approved` 判定由 `action != "cancel"` 修正为 `action == "confirm"`，彻底避免 `action="revise"` 未显式传 `approved=False` 时触发 `HitlResolution` 校验冲突。
+- **`tidaltolabs-agent-eval`【P1-3】对齐进程内与远端富遥测**：`InProcessRuntimeEvalTransport` 补挂 `RichTelemetryBuffer` 并在每轮与全例结束时调用 `rich_buf.apply_defaults(acc.telemetry)`，与 `RemoteHttpSseEvalTransport` 100% 对齐 `evidenceTables`/`charts`/`customArtifacts`/`evidenceMeta`/`thinkingText`。
+- **`tidaltolabs-agent-plugins`【P1-1】彻底封堵非 runtime 子包 `agent-runtime` 顶层渗漏**：
+  - `report/__init__.py` 改为 `TYPE_CHECKING` + `_RUNTIME_LAZY_EXPORTS` + PEP 562 `__getattr__` 懒加载；
+  - `report/config.py` 改从 `agent_plugins._sanitize` 导入 `DEFAULT_PROTECTED_ARG_KEYS`，将 `hitl_config` 回调类型移入 `TYPE_CHECKING`；
+  - `hitl_confirm.py` 将 `HitlDraft` 运行期依赖改为按需懒导入，`report/hitl.py` 与 `excel/hitl.py` 将 `HitlDraft` 移入 `TYPE_CHECKING`；
+  - `excel/__init__.py` 将依赖 `safe-sql` 的子模块（`chunker`/`dialects`/`granularity`/`intent`/`policies`/`sql_parser`/`strategies`）同步改为 PEP 562 懒加载，确保裸装环境下导入 `excel.config`/`excel.workbook` 零 `safe-sql`、零 `agent-runtime` 依赖渗漏。
+- **`tidaltolabs-agent-plugins`【P1-5】补齐单轮报告防重派发**：`SingleReportPerTurnGateHook` 演进为基于 `SingleAsyncDispatchPerTurnHook`，完整实现 `before_tool` 短路拦截 `ASYNC_TASK_ALREADY_DISPATCHED`（保留原有公开类名与签名 100% 向后兼容）。
+- **红队审查加固（6 项 P1 + 5 项 P2）**：
+  - `dispatch.py` 新增同批并发 in-flight 占位防 TOCTOU 双穿透，失败或占位结果（`is_placeholder`）自动清理占位允许重试；
+  - `im/delivery.py` 将载荷解析/视图构建全段包入 Fail-Open 异常保护、`progressPct` 校验 `math.isfinite`、`artifact_url` 严格限制 `http`/`https` scheme 防 URL 注入、重复 `on_task_created(same task_uid)` 幂等 PATCH；
+  - `im/sink.py` 与 `im/delivery.py` 向 `self._renderer` 传播 `bind_prompt_catalog` 前先浅拷贝，防共享 renderer 跨实例污染；
+  - `hitl_confirm.py` 在 `ui.locale is None` 时继承 `ui._locale`，消除预绑定语种分裂态；
+  - `report/pipeline.py` 与 `excel/exporter.py` 经 `_i18n.resolve_app_locale(app)` 优先读公开属性并迁移 `immediate_reply_builder` 文案至双语字典；
+  - `excel/dialects.py` 的 `resolve_dialect_adapter` 对未知对象抛 `TypeError`；
+  - `agent-eval` 严格区分 `bool`/`int` 等值比较、校验 `evidence_tables_min`/`evidence_table_meta` 非法入参、`RichTelemetryBuffer.apply_defaults` 改为深拷贝隔离、`protocol_fixtures` 补充捕获 `AttributeError` 升级诊断；`.github/workflows/release.yml` 隔离冒烟补齐 `report`/`report.hitl`/`excel`/`hitl_confirm`/`im.delivery`。
+
+### 新增
+- **`tidaltolabs-agent-eval` 共享 `agent-protocol` Golden Fixtures（`protocol_fixtures.py`）**：提供延迟导入兼容 `1.1.0` 诊断的 `load_golden_fixtures`、`load_sse_golden_cases`、`iter_golden_sse_frames` 与 `replay_frames_through_accumulator`，直接回放全部 19 类 SSE 黄金帧验证归约状态机与富遥测缓冲。
+- **`tidaltolabs-agent-eval` 统一证据表元数据 Helper 与规则（`evidence.py`、`rules.py`）**：导出 `extract_evidence_tables`、`get_evidence_table_meta`（优先读 `metadata` 并自动互查 `camelCase <-> snake_case`，支持回退旧顶层键开关）与 `find_evidence_table`；`RuleTurnResult` 增加可选 `telemetry` 并由 `case_result_to_rule_turn` 自动填充；`EvalRuleEngine` 新增内置规则 `evidence_tables_min` 与 `evidence_table_meta`。
+- **`tidaltolabs-agent-plugins` 双语 `_i18n.py` 与 `SupportsPromptCatalogBinding` 接入**：新增 `resolve_plugin_locale` 鸭子识别 `str` / `PromptCatalog` / `LocaleProfile` / `AgentKitProfile`；`im/sink.py`（`CardStreamConfig.locale`、`circuit_breaker_error_text=None`）、`im/feishu.py`、`safety/guard.py`、`hitl_config.py`、`hitl_confirm.py`、`excel/hitl.py`、`report/hitl.py`、`report/executor.py`、`gateway/reconciler.py` 支持可选 `locale` 与 `bind_prompt_catalog(catalog)`（默认维持中文 `1.x` 向后兼容，挂载英文 `AgentRuntimeApp` 时自动切换英文文案）。
+- **`tidaltolabs-agent-plugins` 全链 `SafeSqlProfile` 透传**：`excel/dialects.py` 的 `resolve_dialect_adapter` 鸭子识别 `SafeSqlProfile`；`excel/config.py`、`excel/exporter.py`、`excel/intent.py`、`excel/chunker.py`、`excel/strategies.py`、`excel/sql_parser.py` 全面支持透传 `sql_profile`（显式 `dialect` 优先）。
+- **`tidaltolabs-agent-plugins`【P2-7】两个零 `agent-runtime` 正交编排组件**：新增 `dispatch.py`（`SingleAsyncDispatchConfig`、`SingleAsyncDispatchPerTurnHook`）与 `im/delivery.py`（`TaskDeliveryCardView`、`TaskDeliveryCardRenderer`、`FeishuTaskDeliveryCardRenderer`、`AsyncTaskDeliveryCardBridge`，并在 `im/__init__.py` 导出）。
+
+### 工程与 CI
+- 双包锁步升版至 `1.2.0rc1`（内部 `tidaltolabs-agent-eval` 依赖边界更新为 `>=1.2.0rc1,<2.0`，外部上游暂维持 `>=1.1.0,<2.0` 待发版波统一对齐）。
+- `.github/scripts/release_check.py` 附加国内 PyPI 镜像滞后 `--extra-index-url https://pypi.org/simple` 折叠安装提示块；`.github/workflows/release.yml` 冒烟步骤追加 `--default-index https://pypi.org/simple` 并扩展全 11 个非 runtime 模块零渗漏断言；新增 `.github/PULL_REQUEST_TEMPLATE.md`。
+
 ## [1.1.0] - 2026-12-20
 
 ### 正式版发布（GA）

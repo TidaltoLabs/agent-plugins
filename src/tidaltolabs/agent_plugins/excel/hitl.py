@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tidaltolabs.agent_core import AgentContext, ToolCallRequest
 from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
-from tidaltolabs.agent_runtime.hitl_store import HitlDraft
 
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
+)
 from tidaltolabs.agent_plugins.excel.policies import (
     DEFAULT_AGGREGATE_INTENT_KEYWORDS,
     DEFAULT_DETAIL_INTENT_KEYWORDS,
@@ -20,7 +25,10 @@ from tidaltolabs.agent_plugins.excel.policies import (
     detect_detail_intent,
 )
 from tidaltolabs.agent_plugins.excel.sql_parser import analyze_plain_select
-from tidaltolabs.agent_plugins.hitl_confirm import DraftInspectionResult
+from tidaltolabs.agent_plugins.hitl_config import DraftInspectionResult
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
 
 _GRANULARITY_LABELS: dict[str, str] = {
     "detail": "逐条明细数据",
@@ -43,6 +51,7 @@ class ExcelHitlGranularityInspector:
     candidate_state_key: str = "_excel_export_candidate"
     intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = None
     preaggregated_classifier: Callable[[str], bool] | None = None
+    locale: str | None = None
 
     _tiny_agg_max_rows: int = field(init=False, repr=False)
     _detail_keywords: tuple[str, ...] = field(init=False, repr=False)
@@ -54,6 +63,8 @@ class ExcelHitlGranularityInspector:
     _candidate_state_key: str = field(init=False, repr=False)
     _intent_resolver: Callable[[HitlDraft, AgentContext], str] | None = field(init=False, repr=False)
     _preaggregated_classifier: Callable[[str], bool] | None = field(init=False, repr=False)
+    _explicit_catalog: PluginLocale | None = field(init=False, repr=False, default=None)
+    _locale: PluginLocale = field(init=False, repr=False, default="zh")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_tiny_agg_max_rows", max(1, int(self.tiny_aggregate_max_rows)))
@@ -66,6 +77,14 @@ class ExcelHitlGranularityInspector:
         object.__setattr__(self, "_candidate_state_key", str(self.candidate_state_key))
         object.__setattr__(self, "_intent_resolver", self.intent_resolver)
         object.__setattr__(self, "_preaggregated_classifier", self.preaggregated_classifier)
+        explicit_loc = extract_explicit_locale(self.locale)
+        object.__setattr__(self, "_explicit_catalog", explicit_loc)
+        object.__setattr__(self, "_locale", explicit_loc or "zh")
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动跟随控制平面的 `PromptCatalog`。"""
+        if self._explicit_catalog is None:
+            object.__setattr__(self, "_locale", resolve_plugin_locale(catalog, default=self._locale))
 
     @staticmethod
     def _normalize_sql_ws(sql: str) -> str:
@@ -102,9 +121,9 @@ class ExcelHitlGranularityInspector:
             )
         user_text = self._resolve_user_text(ctx)
         draft_text = self._resolve_draft_text(draft)
-        wants_detail = detect_detail_intent(
-            user_text, detail_keywords=self._detail_keywords
-        ) or detect_detail_intent(draft_text, detail_keywords=self._detail_keywords)
+        wants_detail = detect_detail_intent(user_text, detail_keywords=self._detail_keywords) or detect_detail_intent(
+            draft_text, detail_keywords=self._detail_keywords
+        )
         agg_source = user_text if user_text else draft_text
         wants_aggregate = self._respect_aggregate_intent and detect_aggregate_intent(
             agg_source, aggregate_keywords=self._aggregate_keywords
@@ -198,21 +217,19 @@ class ExcelHitlGranularityInspector:
 
         wants_detail, wants_aggregate = self._resolve_intent_flags(draft, ctx)
 
+        loc = self._locale
         if self._block_probe_sql and gran == "probe":
             if self._consume_correction_quota(draft, ctx):
                 return DraftInspectionResult(
                     ok=False,
                     error_code="EXCEL_PROBE_SQL_NOT_EXPORTABLE",
-                    hint=(
-                        "当前待导出 SQL 仅属于探查/计数或小样本窥探口径，不可作为 Excel 导出数据源。"
-                        "请先查询完整的目标数据集或明细表后再重新调用导出工具。"
-                    ),
+                    hint=get_plugin_message("excel.hitl.probe_hint", loc),
                     granularity="probe",
                 )
             return DraftInspectionResult(
                 ok=True,
                 granularity="probe",
-                warnings=("当前候选 SQL 疑似探查口径，建议先通过自定义意见调整范围后再确认导出。",),
+                warnings=(get_plugin_message("excel.hitl.probe_warn", loc),),
             )
 
         if self._block_detail_mismatch and wants_detail and not wants_aggregate and gran == "aggregate":
@@ -221,25 +238,19 @@ class ExcelHitlGranularityInspector:
                     return DraftInspectionResult(
                         ok=False,
                         error_code="EXCEL_GRANULARITY_MISMATCH",
-                        hint=(
-                            "用户明确需要导出明细清单，但当前候选 SQL 为聚合汇总口径"
-                            "（含 GROUP BY / 聚合函数且行数较少）。"
-                            "请先切换至明细表或下钻数据空间查询逐条明细数据，再重新调用导出工具。"
-                        ),
+                        hint=get_plugin_message("excel.hitl.agg_hint", loc),
                         granularity="aggregate",
                     )
                 return DraftInspectionResult(
                     ok=True,
                     granularity="aggregate",
-                    warnings=("当前候选为聚合汇总口径且行数较少，与明细导出诉求可能存在差异，请核实后确认或修订。",),
+                    warnings=(get_plugin_message("excel.hitl.agg_warn_small", loc),),
                 )
             self._clear_correction_quota(draft, ctx)
             return DraftInspectionResult(
                 ok=True,
                 granularity="aggregate",
-                warnings=(
-                    "检测到当前待导出数据为聚合汇总口径（非逐条原始明细）；如只需汇总结果可直接确认，如需逐条明细请填写修订意见。",
-                ),
+                warnings=(get_plugin_message("excel.hitl.agg_warn_large", loc),),
             )
 
         self._clear_correction_quota(draft, ctx)
@@ -266,13 +277,10 @@ def _opt_nonneg_int(val: Any) -> int | None:
 class ExcelExportHitlSpec:
     """Excel 导出多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口与真实量级预估提示）。"""
 
-    prompt_prefix: str = (
-        "请确认以下 Excel 导出配置；如需调整时间范围、过滤条件或字段口径，"
-        "可直接修改表单或在下方填写自定义意见："
-    )
-    submit_label: str = "确认并开始导出"
-    custom_input_label: str = "其他导出调整意见"
-    custom_input_placeholder: str = "例如：仅导出近 7 天、按金额降序排列或补充部门列"
+    prompt_prefix: str | None = None
+    submit_label: str | None = None
+    custom_input_label: str | None = None
+    custom_input_placeholder: str | None = None
     available_columns: tuple[str, ...] = ()
     extra_fields: tuple[HitlFormField, ...] = field(default_factory=tuple)
     show_granularity_notice: bool = True
@@ -280,6 +288,46 @@ class ExcelExportHitlSpec:
     hard_max_rows: int = 1_000_000
     warning_max_rows: int | None = None
     show_estimate_details: bool = True
+    locale: str | None = None
+
+    _explicit_catalog: PluginLocale | None = field(init=False, repr=False, default=None)
+    _locale: PluginLocale = field(init=False, repr=False, default="zh")
+    _explicit_fields: frozenset[str] = field(init=False, repr=False, default=frozenset())
+
+    def __post_init__(self) -> None:
+        explicit_loc = extract_explicit_locale(self.locale)
+        eff_loc: PluginLocale = explicit_loc or "zh"
+        defaults_map = {
+            "prompt_prefix": "excel.hitl.prompt_prefix",
+            "submit_label": "excel.hitl.submit_label",
+            "custom_input_label": "excel.hitl.custom_input_label",
+            "custom_input_placeholder": "excel.hitl.custom_input_placeholder",
+        }
+        explicit_names: set[str] = set()
+        for attr, msg_key in defaults_map.items():
+            if getattr(self, attr) is not None:
+                explicit_names.add(attr)
+            else:
+                object.__setattr__(self, attr, get_plugin_message(msg_key, eff_loc))
+        object.__setattr__(self, "_explicit_catalog", explicit_loc)
+        object.__setattr__(self, "_locale", eff_loc)
+        object.__setattr__(self, "_explicit_fields", frozenset(explicit_names))
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动切换未显式覆盖的默认表单文案。"""
+        if self._explicit_catalog is not None:
+            return
+        eff_loc = resolve_plugin_locale(catalog, default=self._locale)
+        object.__setattr__(self, "_locale", eff_loc)
+        defaults_map = {
+            "prompt_prefix": "excel.hitl.prompt_prefix",
+            "submit_label": "excel.hitl.submit_label",
+            "custom_input_label": "excel.hitl.custom_input_label",
+            "custom_input_placeholder": "excel.hitl.custom_input_placeholder",
+        }
+        for attr, msg_key in defaults_map.items():
+            if attr not in self._explicit_fields:
+                object.__setattr__(self, attr, get_plugin_message(msg_key, eff_loc))
 
     @staticmethod
     def build_export_count_sql(sql: str) -> str:
@@ -291,13 +339,33 @@ def build_excel_confirm_request(
     draft: HitlDraft,
     *,
     spec: ExcelExportHitlSpec | None = None,
+    locale: str | None = None,
 ) -> HitlRequestPayload:
-    """为 Excel 全量导出草案构造标准多轮 HITL 动态表单确认请求。"""
+    """为 Excel 全量导出草案构造标准多轮 HITL 动态表单确认请求（支持中英双语）。"""
     eff_spec = spec or ExcelExportHitlSpec()
+    explicit_arg_loc = extract_explicit_locale(locale)
+    eff_loc: PluginLocale = (
+        eff_spec._explicit_catalog
+        if eff_spec._explicit_catalog is not None
+        else (explicit_arg_loc if explicit_arg_loc is not None else eff_spec._locale)
+    )
+
+    def _spec_text(attr: str, msg_key: str) -> str:
+        if attr in eff_spec._explicit_fields:
+            return str(getattr(eff_spec, attr))
+        return get_plugin_message(msg_key, eff_loc)
+
+    prompt_prefix = _spec_text("prompt_prefix", "excel.hitl.prompt_prefix")
+    submit_label = _spec_text("submit_label", "excel.hitl.submit_label")
+    custom_input_label = _spec_text("custom_input_label", "excel.hitl.custom_input_label")
+    custom_input_placeholder = _spec_text("custom_input_placeholder", "excel.hitl.custom_input_placeholder")
+
     pub = draft.public_args
     meta = draft.metadata
-    title = str(pub.get("title") or draft.title or "全量明细导出")
-    sheet_name = str(pub.get("sheet_name") or "数据明细")
+    default_title = get_plugin_message("excel.hitl.default_title", eff_loc)
+    default_sheet = get_plugin_message("excel.hitl.default_sheet", eff_loc)
+    title = str(pub.get("title") or draft.title or default_title)
+    sheet_name = str(pub.get("sheet_name") or default_sheet)
     scope_desc = str(pub.get("scope_desc") or pub.get("scope") or pub.get("space_name") or "").strip()
 
     real_total_est = _opt_nonneg_int(meta.get("realTotalEstimated"))
@@ -305,9 +373,7 @@ def build_excel_confirm_request(
     meta_est_rows = _opt_nonneg_int(meta.get("estimatedRows"))
     pub_est_rows = _opt_nonneg_int(pub.get("estimated_rows"))
     est_rows = (
-        real_total_est
-        if real_total_est is not None
-        else (meta_est_rows if meta_est_rows is not None else pub_est_rows)
+        real_total_est if real_total_est is not None else (meta_est_rows if meta_est_rows is not None else pub_est_rows)
     )
     sheet_cap = max(1, int(eff_spec.sheet_max_rows))
     hard_cap = max(1, int(eff_spec.hard_max_rows))
@@ -321,62 +387,62 @@ def build_excel_confirm_request(
         else list(eff_spec.available_columns)
     )
 
-    prompt_lines = [eff_spec.prompt_prefix]
+    prompt_lines = [prompt_prefix]
     if scope_desc:
-        prompt_lines.append(f"- 导出范围：{scope_desc}")
+        prompt_lines.append(get_plugin_message("excel.hitl.scope_line", eff_loc, scope=scope_desc))
     if est_rows is not None:
         if eff_spec.show_estimate_details and real_total_est is not None:
             sheet_note = (
-                f"（预计自动分片为 {estimated_sheet_count} 个工作表）"
+                get_plugin_message("excel.hitl.sheet_note", eff_loc, count=estimated_sheet_count)
                 if estimated_sheet_count and estimated_sheet_count > 1
                 else ""
             )
-            prompt_lines.append(f"- 预估量级：真实总计约 {real_total_est:,} 行{sheet_note}")
+            prompt_lines.append(
+                get_plugin_message("excel.hitl.real_total_line", eff_loc, rows=real_total_est, sheet_note=sheet_note)
+            )
         else:
-            prompt_lines.append(f"- 预估量级：约 {est_rows:,} 行")
+            prompt_lines.append(get_plugin_message("excel.hitl.est_rows_line", eff_loc, rows=est_rows))
     if eff_spec.show_estimate_details and exceeds_hard_max:
-        prompt_lines.append(
-            f"- ⚠️ 注意：预计总行数已超过单次硬上限（{hard_cap:,} 行），执行时将按上限截断或建议缩小筛选范围。"
-        )
+        prompt_lines.append(get_plugin_message("excel.hitl.exceeds_hard_max", eff_loc, cap=hard_cap))
     elif (
         eff_spec.show_estimate_details
         and eff_spec.warning_max_rows is not None
         and est_rows is not None
         and est_rows > eff_spec.warning_max_rows
     ):
-        prompt_lines.append(
-            f"- ⚠️ 注意：预计导出超过 {eff_spec.warning_max_rows:,} 行，耗时可能较长。"
-        )
+        prompt_lines.append(get_plugin_message("excel.hitl.warning_max_rows", eff_loc, cap=eff_spec.warning_max_rows))
     granularity = str(meta.get("granularity") or "").strip()
     raw_warnings = meta.get("inspectionWarnings")
     warnings: list[str] = (
-        [str(w).strip() for w in raw_warnings if str(w).strip()]
-        if isinstance(raw_warnings, (list, tuple))
-        else []
+        [str(w).strip() for w in raw_warnings if str(w).strip()] if isinstance(raw_warnings, (list, tuple)) else []
     )
     if eff_spec.show_granularity_notice:
-        gran_label = _GRANULARITY_LABELS.get(granularity)
-        if gran_label:
-            prompt_lines.append(f"- 数据粒度：{gran_label}")
+        if granularity in _GRANULARITY_LABELS:
+            gran_label = get_plugin_message(f"excel.hitl.gran.{granularity}", eff_loc)
+            prompt_lines.append(get_plugin_message("excel.hitl.gran_line", eff_loc, label=gran_label))
         for warn_text in warnings:
-            prompt_lines.append(f"- ⚠️ 注意：{warn_text}")
+            prompt_lines.append(get_plugin_message("excel.hitl.warn_line", eff_loc, text=warn_text))
     if draft.round_num > 1:
-        prompt_lines.append(f"- 当前修订轮次：第 {draft.round_num} / {draft.max_revisions} 轮")
+        prompt_lines.append(
+            get_plugin_message(
+                "excel.hitl.round_line", eff_loc, round_num=draft.round_num, max_revisions=draft.max_revisions
+            )
+        )
 
     fields: list[HitlFormField] = [
         HitlFormField(
             name="title",
-            label="导出文件标题",
+            label=get_plugin_message("excel.hitl.field_title_label", eff_loc),
             field_type="text",
             required=True,
-            placeholder="请输入导出文件名标题",
+            placeholder=get_plugin_message("excel.hitl.field_title_placeholder", eff_loc),
         ),
         HitlFormField(
             name="sheet_name",
-            label="工作表名称",
+            label=get_plugin_message("excel.hitl.field_sheet_label", eff_loc),
             field_type="text",
             required=False,
-            placeholder="默认：数据明细",
+            placeholder=get_plugin_message("excel.hitl.field_sheet_placeholder", eff_loc),
         ),
     ]
     initial_values: dict[str, Any] = {
@@ -387,7 +453,7 @@ def build_excel_confirm_request(
         fields.append(
             HitlFormField(
                 name="columns",
-                label="导出字段列（按业务表头勾选）",
+                label=get_plugin_message("excel.hitl.field_columns_label", eff_loc),
                 field_type="multiselect",
                 required=False,
                 allow_custom=False,
@@ -423,16 +489,28 @@ def build_excel_confirm_request(
         prompt="\n".join(prompt_lines),
         entity_type="excel_export",
         options=[
-            HitlOption(id="confirm", label=eff_spec.submit_label, description="按当前配置立即异步生成 Excel"),
-            HitlOption(id="revise", label="按意见调整方案", description="携带表单改动或自定义意见继续修订"),
-            HitlOption(id="cancel", label="取消导出", description="终止本次导出且不创建任务"),
+            HitlOption(
+                id="confirm",
+                label=submit_label,
+                description=get_plugin_message("excel.hitl.confirm_desc", eff_loc),
+            ),
+            HitlOption(
+                id="revise",
+                label=get_plugin_message("excel.hitl.revise_label", eff_loc),
+                description=get_plugin_message("excel.hitl.revise_desc", eff_loc),
+            ),
+            HitlOption(
+                id="cancel",
+                label=get_plugin_message("excel.hitl.cancel_label", eff_loc),
+                description=get_plugin_message("excel.hitl.cancel_desc", eff_loc),
+            ),
         ],
         fields=fields,
         initial_values=initial_values,
-        submit_label=eff_spec.submit_label,
+        submit_label=submit_label,
         allow_custom_input=True,
-        custom_input_label=eff_spec.custom_input_label,
-        custom_input_placeholder=eff_spec.custom_input_placeholder,
+        custom_input_label=custom_input_label,
+        custom_input_placeholder=custom_input_placeholder,
         metadata=out_meta,
     )
 

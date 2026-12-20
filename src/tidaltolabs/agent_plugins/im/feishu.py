@@ -7,6 +7,12 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
+)
 from tidaltolabs.agent_plugins.im.sink import (
     PatchCardFn,
     ProcessCardState,
@@ -200,17 +206,22 @@ def _step_to_mapping(step: ProcessStepView | Mapping[str, Any]) -> Mapping[str, 
 def build_feishu_process_card(
     steps: Sequence[ProcessStepView | Mapping[str, Any]],
     *,
-    status_line: str = "正在处理你的请求…",
+    status_line: str | None = None,
     preview_text: str | None = None,
-    header_title: str = "正在处理",
+    header_title: str | None = None,
     header_template: str = "blue",
     preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS,
     show_step_summary: bool = True,
     show_preview_text: bool = True,
+    locale: str | None = None,
 ) -> dict[str, Any]:
-    """构造支持原地 PATCH 的飞书 Schema 2.0 过程状态卡片。"""
+    """构造支持原地 PATCH 的飞书 Schema 2.0 过程状态卡片（支持 `locale` 中英文默认文案）。"""
+    eff_locale = resolve_plugin_locale(locale, default="zh")
+    eff_status = status_line if status_line is not None else get_plugin_message("im.status.running", eff_locale)
+    eff_header = header_title if header_title is not None else get_plugin_message("im.header.running", eff_locale)
+    step_fallback = get_plugin_message("feishu.step_fallback", eff_locale)
     elements: list[dict[str, Any]] = [
-        {"tag": "markdown", "content": status_line or "正在处理…"},
+        {"tag": "markdown", "content": eff_status or get_plugin_message("im.header.running", eff_locale) + "…"},
     ]
     if steps:
         lines: list[str] = []
@@ -218,7 +229,7 @@ def build_feishu_process_card(
             s = _step_to_mapping(raw_step)
             st = str(s.get("status") or "running")
             icon = _PROCESS_STEP_ICONS.get(st, "🔄")
-            title = escape_feishu_markdown(str(s.get("title") or s.get("tool_name") or "处理步骤"))
+            title = escape_feishu_markdown(str(s.get("title") or s.get("tool_name") or step_fallback))
             line = f"{icon} {title}"
             count = int(s.get("count") or 1)
             if count > 1:
@@ -239,7 +250,7 @@ def build_feishu_process_card(
         "schema": "2.0",
         "config": {"update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": header_title},
+            "title": {"tag": "plain_text", "content": eff_header},
             "template": header_template,
         },
         "body": {"elements": elements},
@@ -249,7 +260,7 @@ def build_feishu_process_card(
 
 
 class FeishuProcessCardRenderer:
-    """`ProcessCardRenderer` 的飞书 Schema 2.0 默认实现。"""
+    """`ProcessCardRenderer` 的飞书 Schema 2.0 默认实现（支持 `locale` 与 `bind_prompt_catalog`）。"""
 
     def __init__(
         self,
@@ -257,36 +268,51 @@ class FeishuProcessCardRenderer:
         preview_max_chars: int = DEFAULT_PROCESS_PREVIEW_MAX_CHARS,
         show_step_summary: bool = True,
         show_preview_text: bool = True,
+        locale: str | None = None,
     ) -> None:
         self._preview_max_chars = max(100, int(preview_max_chars))
         self._show_step_summary = bool(show_step_summary)
         self._show_preview_text = bool(show_preview_text)
+        explicit_loc = extract_explicit_locale(locale)
+        self._explicit_catalog: PluginLocale | None = explicit_loc
+        self._locale: PluginLocale = explicit_loc or "zh"
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动跟随控制平面的 `PromptCatalog`。"""
+        if self._explicit_catalog is None:
+            self._locale = resolve_plugin_locale(catalog, default=self._locale)
 
     def render(self, state: ProcessCardState) -> dict[str, Any]:
         """将通用过程状态快照渲染为飞书 Schema 2.0 卡片。"""
+        eff_header = state.header_title
+        if self._locale == "en" and eff_header == "正在处理" and state.phase in {"running", "completed"}:
+            eff_header = get_plugin_message("im.header.running", self._locale)
         return build_feishu_process_card(
             state.steps,
             status_line=state.status_line,
             preview_text=state.preview_text,
-            header_title=state.header_title,
+            header_title=eff_header,
             header_template=state.header_template,
             preview_max_chars=self._preview_max_chars,
             show_step_summary=self._show_step_summary,
             show_preview_text=self._show_preview_text,
+            locale=self._locale,
         )
 
 
 def build_feishu_text_reply_card(
     text: str,
     *,
-    title: str = "智能助手",
+    title: str | None = None,
     header_template: str = "blue",
     update_multi: bool = False,
+    locale: str | None = None,
 ) -> dict[str, Any]:
     """构造飞书 Schema 2.0 终态回复卡片（可选声明 `update_multi=True` 用于原地替换过程卡）。"""
+    eff_title = title if title is not None else get_plugin_message("feishu.assistant_title", locale)
     card: dict[str, Any] = {
         "schema": "2.0",
-        "header": {"title": {"tag": "plain_text", "content": title}, "template": header_template},
+        "header": {"title": {"tag": "plain_text", "content": eff_title}, "template": header_template},
         "body": {"elements": [{"tag": "markdown", "content": text}]},
     }
     if update_multi:
@@ -300,27 +326,34 @@ def build_feishu_approval_card(
     *,
     approve_value: Mapping[str, Any],
     reject_value: Mapping[str, Any],
-    header_title: str = "待确认操作",
-    approve_label: str = "确认执行",
-    reject_label: str = "取消",
+    header_title: str | None = None,
+    approve_label: str | None = None,
+    reject_label: str | None = None,
+    locale: str | None = None,
 ) -> dict[str, Any]:
     """构造飞书 Schema 2.0 交互式确认卡片（严格使用 `behaviors` 回调与 `update_multi=True`）。"""
+    eff_locale = resolve_plugin_locale(locale, default="zh")
+    eff_header = header_title if header_title is not None else get_plugin_message("feishu.approval.header", eff_locale)
+    eff_approve = (
+        approve_label if approve_label is not None else get_plugin_message("feishu.approval.approve", eff_locale)
+    )
+    eff_reject = reject_label if reject_label is not None else get_plugin_message("feishu.approval.reject", eff_locale)
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"update_multi": True},
-        "header": {"title": {"tag": "plain_text", "content": header_title}, "template": "orange"},
+        "header": {"title": {"tag": "plain_text", "content": eff_header}, "template": "orange"},
         "body": {
             "elements": [
                 {"tag": "markdown", "content": summary},
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": approve_label},
+                    "text": {"tag": "plain_text", "content": eff_approve},
                     "type": "primary",
                     "behaviors": [{"type": "callback", "value": dict(approve_value)}],
                 },
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": reject_label},
+                    "text": {"tag": "plain_text", "content": eff_reject},
                     "type": "default",
                     "behaviors": [{"type": "callback", "value": dict(reject_value)}],
                 },
@@ -335,12 +368,18 @@ def build_feishu_resolved_approval_card(
     summary: str,
     *,
     decision: Literal["approve", "reject"],
+    locale: str | None = None,
 ) -> dict[str, Any]:
     """构造点击确认或取消后的静态终态审批卡片，原地移除交互按钮。"""
+    eff_locale = resolve_plugin_locale(locale, default="zh")
     if decision == "approve":
-        header_title, template, status_line = "已确认", "green", "✅ 已确认，正在执行…"
+        header_title = get_plugin_message("feishu.approval.resolved_approve_header", eff_locale)
+        template = "green"
+        status_line = get_plugin_message("feishu.approval.resolved_approve_status", eff_locale)
     else:
-        header_title, template, status_line = "已取消", "grey", "❌ 已取消，不会执行"
+        header_title = get_plugin_message("feishu.approval.resolved_reject_header", eff_locale)
+        template = "grey"
+        status_line = get_plugin_message("feishu.approval.resolved_reject_status", eff_locale)
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"update_multi": True},
@@ -356,16 +395,27 @@ def build_feishu_resolved_approval_card(
     return res
 
 
-def build_feishu_superseded_approval_card(summary: str) -> dict[str, Any]:
+def build_feishu_superseded_approval_card(
+    summary: str,
+    *,
+    locale: str | None = None,
+) -> dict[str, Any]:
     """构造已被后续同类请求取代的已失效审批卡片。"""
+    eff_locale = resolve_plugin_locale(locale, default="zh")
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"update_multi": True},
-        "header": {"title": {"tag": "plain_text", "content": "已失效"}, "template": "grey"},
+        "header": {
+            "title": {
+                "tag": "plain_text",
+                "content": get_plugin_message("feishu.approval.superseded_header", eff_locale),
+            },
+            "template": "grey",
+        },
         "body": {
             "elements": [
                 {"tag": "markdown", "content": summary},
-                {"tag": "markdown", "content": "⚠️ 这条请求已被新的同类请求取代，请查看最新的那张卡片。"},
+                {"tag": "markdown", "content": get_plugin_message("feishu.approval.superseded_status", eff_locale)},
             ]
         },
     }
@@ -379,16 +429,19 @@ async def deliver_final_card_reply(
     send_card_fn: SendCardFn,
     patch_card_fn: PatchCardFn | None = None,
     process_card_message_id: str | None = None,
-    title: str = "智能助手",
+    title: str | None = None,
     header_template: str = "blue",
     max_chars: int = DEFAULT_FEISHU_CARD_MAX_CHARS,
     neutralize_mentions: bool = False,
     card_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    locale: str | None = None,
 ) -> list[str]:
     """终态卡片交付：超长无损分页，若存在过程卡则优先原地 PATCH 替换第一片，失败时降级新建。
 
     支持可选 `card_transform` 出站卡片后处理与 `neutralize_mentions=True` 再次执行 `<at>` 标签净化。
     """
+    eff_locale = resolve_plugin_locale(locale, default="zh")
+    eff_title = title if title is not None else get_plugin_message("feishu.assistant_title", eff_locale)
     parts = split_markdown_for_cards(text, max_chars=max_chars)
     total = len(parts)
     delivered_ids: list[str] = []
@@ -400,7 +453,12 @@ async def deliver_final_card_reply(
         return out
 
     for idx, chunk in enumerate(parts, start=1):
-        chunk_title = title if total == 1 else f"{title}（{idx}/{total}）"
+        if total == 1:
+            chunk_title = eff_title
+        elif eff_locale == "en":
+            chunk_title = f"{eff_title} ({idx}/{total})"
+        else:
+            chunk_title = f"{eff_title}（{idx}/{total}）"
         if idx == 1 and process_card_message_id and patch_card_fn is not None:
             patch_card = _finalize_card(
                 build_feishu_text_reply_card(
@@ -408,6 +466,7 @@ async def deliver_final_card_reply(
                     title=chunk_title,
                     header_template=header_template,
                     update_multi=True,
+                    locale=eff_locale,
                 )
             )
             patched = False
@@ -429,6 +488,7 @@ async def deliver_final_card_reply(
                 title=chunk_title,
                 header_template=header_template,
                 update_multi=False,
+                locale=eff_locale,
             )
         )
         msg_id = await send_card_fn(new_card)

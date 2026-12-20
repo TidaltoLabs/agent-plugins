@@ -23,6 +23,7 @@ from tidaltolabs.agent_plugins.excel._write_config import (
 if TYPE_CHECKING:
     from tidaltolabs.agent_runtime.hitl_store import HitlDraftStore
 
+    from tidaltolabs.agent_plugins.excel.dialects import SqlDialectAdapter
     from tidaltolabs.agent_plugins.excel.hitl import ExcelExportHitlSpec
     from tidaltolabs.agent_plugins.excel.profiler import SummaryTableSection  # noqa: F401
     from tidaltolabs.agent_plugins.hitl_config import (
@@ -81,12 +82,20 @@ class ExcelHitlConfig:
 
 @dataclass(frozen=True)
 class ExcelExportConfig:
-    """`ExcelExportCapability` 顶层聚合配置对象。"""
+    """`ExcelExportCapability` 顶层聚合配置对象（支持透传 `sql_profile` / `dialect`）。"""
 
     write: ExcelWriteConfig = field(default_factory=ExcelWriteConfig)
     formatting: ExcelFormattingConfig = field(default_factory=ExcelFormattingConfig)
     hitl: ExcelHitlConfig = field(default_factory=ExcelHitlConfig)
     modes: tuple[str, ...] = ()
+    sql_profile: Any = None
+    dialect: str | SqlDialectAdapter | None = None
+
+    def resolved_dialect_adapter(self) -> SqlDialectAdapter:
+        """按 `dialect > sql_profile > ansi` 优先级解析当前导出配置绑定的 SQL 方言适配器。"""
+        from tidaltolabs.agent_plugins.excel.dialects import resolve_dialect_adapter
+
+        return resolve_dialect_adapter(self.dialect if self.dialect is not None else self.sql_profile)
 
 
 __all__ = [

@@ -1,14 +1,31 @@
-"""深度专项报告多轮 HITL 确认卡规格与构建工具。"""
+"""深度专项报告多轮 HITL 确认卡规格与构建工具（支持中英双语及 `bind_prompt_catalog`）。"""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_core import AgentContext
 from tidaltolabs.agent_protocol import HitlFormField, HitlOption, HitlRequestPayload
-from tidaltolabs.agent_runtime.hitl_store import HitlDraft
+
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
+)
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_runtime.hitl_store import HitlDraft
+
+
+def _default_theme_options(locale: PluginLocale) -> tuple[tuple[str, str], ...]:
+    return (
+        ("formal-report", get_plugin_message("report.hitl.theme.formal", locale)),
+        ("business-brief", get_plugin_message("report.hitl.theme.business", locale)),
+        ("tech-spec", get_plugin_message("report.hitl.theme.tech", locale)),
+    )
 
 
 @dataclass(frozen=True)
@@ -32,71 +49,145 @@ ReportOutlinePlannerFn = Callable[
 class ReportPlanHitlSpec:
     """深度专项报告多轮 HITL 确认卡表单配置规格（强制标配自定义输入出口与可配置锁定项）。"""
 
-    prompt_prefix: str = "请确认以下深度报告规划大纲与参数；您可直接编辑章节大纲，或在下方填写自定义调整意见："
-    submit_label: str = "确认大纲并生成报告"
-    custom_input_label: str = "其他大纲或口径调整意见"
-    custom_input_placeholder: str = "例如：增加同比趋势章节、聚焦华东区域或精简为 3 节"
+    prompt_prefix: str | None = None
+    submit_label: str | None = None
+    custom_input_label: str | None = None
+    custom_input_placeholder: str | None = None
     default_theme: str = "formal-report"
-    theme_options: tuple[tuple[str, str], ...] = (
-        ("formal-report", "正式公文风（formal-report）"),
-        ("business-brief", "商务简报风（business-brief）"),
-        ("tech-spec", "技术评审风（tech-spec）"),
-    )
+    theme_options: tuple[tuple[str, str], ...] | None = None
     extra_fields: tuple[HitlFormField, ...] = field(default_factory=tuple)
     allow_theme_selection: bool = True
     allow_output_format_selection: bool = True
     locked_theme: str | None = None
     locked_output_format: Literal["markdown", "pdf"] | None = None
     default_output_format: Literal["markdown", "pdf"] = "markdown"
+    locale: str | None = None
+
+    _explicit_catalog: PluginLocale | None = field(init=False, repr=False, default=None)
+    _locale: PluginLocale = field(init=False, repr=False, default="zh")
+    _explicit_fields: frozenset[str] = field(init=False, repr=False, default=frozenset())
+
+    def __post_init__(self) -> None:
+        explicit_loc = extract_explicit_locale(self.locale)
+        eff_loc: PluginLocale = explicit_loc or "zh"
+        defaults_map = {
+            "prompt_prefix": "report.hitl.prompt_prefix",
+            "submit_label": "report.hitl.submit_label",
+            "custom_input_label": "report.hitl.custom_input_label",
+            "custom_input_placeholder": "report.hitl.custom_input_placeholder",
+        }
+        explicit_names: set[str] = set()
+        for attr, msg_key in defaults_map.items():
+            if getattr(self, attr) is not None:
+                explicit_names.add(attr)
+            else:
+                object.__setattr__(self, attr, get_plugin_message(msg_key, eff_loc))
+        if self.theme_options is not None:
+            explicit_names.add("theme_options")
+        else:
+            object.__setattr__(self, "theme_options", _default_theme_options(eff_loc))
+        object.__setattr__(self, "_explicit_catalog", explicit_loc)
+        object.__setattr__(self, "_locale", eff_loc)
+        object.__setattr__(self, "_explicit_fields", frozenset(explicit_names))
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动切换未显式覆盖的默认报告确认卡文案。"""
+        if self._explicit_catalog is not None:
+            return
+        eff_loc = resolve_plugin_locale(catalog, default=self._locale)
+        object.__setattr__(self, "_locale", eff_loc)
+        defaults_map = {
+            "prompt_prefix": "report.hitl.prompt_prefix",
+            "submit_label": "report.hitl.submit_label",
+            "custom_input_label": "report.hitl.custom_input_label",
+            "custom_input_placeholder": "report.hitl.custom_input_placeholder",
+        }
+        for attr, msg_key in defaults_map.items():
+            if attr not in self._explicit_fields:
+                object.__setattr__(self, attr, get_plugin_message(msg_key, eff_loc))
+        if "theme_options" not in self._explicit_fields:
+            object.__setattr__(self, "theme_options", _default_theme_options(eff_loc))
 
 
 def build_report_confirm_request(
     draft: HitlDraft,
     *,
     spec: ReportPlanHitlSpec | None = None,
+    locale: str | None = None,
 ) -> HitlRequestPayload:
-    """为深度专项报告草案构造标准多轮 HITL 确认请求（支持大纲可编辑、表单项隐藏与主题锁定）。"""
+    """为深度专项报告草案构造标准多轮 HITL 确认请求（支持大纲可编辑、表单项隐藏、主题锁定与双语）。"""
     eff_spec = spec or ReportPlanHitlSpec()
+    explicit_arg_loc = extract_explicit_locale(locale)
+    eff_loc: PluginLocale = (
+        eff_spec._explicit_catalog
+        if eff_spec._explicit_catalog is not None
+        else (explicit_arg_loc if explicit_arg_loc is not None else eff_spec._locale)
+    )
+
+    def _spec_text(attr: str, msg_key: str) -> str:
+        if attr in eff_spec._explicit_fields:
+            return str(getattr(eff_spec, attr))
+        return get_plugin_message(msg_key, eff_loc)
+
+    prompt_prefix = _spec_text("prompt_prefix", "report.hitl.prompt_prefix")
+    submit_label = _spec_text("submit_label", "report.hitl.submit_label")
+    custom_input_label = _spec_text("custom_input_label", "report.hitl.custom_input_label")
+    custom_input_placeholder = _spec_text("custom_input_placeholder", "report.hitl.custom_input_placeholder")
+    theme_options = (
+        eff_spec.theme_options
+        if ("theme_options" in eff_spec._explicit_fields and eff_spec.theme_options is not None)
+        else _default_theme_options(eff_loc)
+    )
+
     pub = draft.public_args
-    topic = str(pub.get("topic") or draft.title or "专项分析报告").strip()
-    title = str(pub.get("title") or f"{topic[:24]}专项报告")
+    default_topic = get_plugin_message("report.hitl.default_topic", eff_loc)
+    title_suffix = get_plugin_message("report.hitl.default_title_suffix", eff_loc)
+    topic = str(pub.get("topic") or draft.title or default_topic).strip()
+    title = str(pub.get("title") or f"{topic[:24]}{title_suffix}")
     raw_outline = pub.get("locked_outline") or pub.get("outline")
     if isinstance(raw_outline, (list, tuple)):
         outline_text = "\n".join(str(x) for x in raw_outline if str(x).strip())
     elif isinstance(raw_outline, str) and raw_outline.strip():
         outline_text = raw_outline.strip()
     else:
-        outline_text = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
+        outline_text = get_plugin_message("report.hitl.default_outline", eff_loc)
     theme = str(eff_spec.locked_theme or pub.get("theme") or eff_spec.default_theme)
     output_format = str(
         eff_spec.locked_output_format or pub.get("output_format") or eff_spec.default_output_format
     ).lower()
 
-    prompt_lines = [eff_spec.prompt_prefix]
+    prompt_lines = [prompt_prefix]
     if draft.round_num > 1:
-        prompt_lines.append(f"- 当前修订轮次：第 {draft.round_num} / {draft.max_revisions} 轮")
+        prompt_lines.append(
+            get_plugin_message(
+                "report.hitl.round_line",
+                eff_loc,
+                round_num=draft.round_num,
+                max_revisions=draft.max_revisions,
+            )
+        )
 
     fields: list[HitlFormField] = [
         HitlFormField(
             name="title",
-            label="报告标题",
+            label=get_plugin_message("report.hitl.field_title_label", eff_loc),
             field_type="text",
             required=True,
-            placeholder="请输入报告标题",
+            placeholder=get_plugin_message("report.hitl.field_title_placeholder", eff_loc),
         ),
         HitlFormField(
             name="topic",
-            label="分析对象与周期",
+            label=get_plugin_message("report.hitl.field_topic_label", eff_loc),
             field_type="text",
             required=True,
-            placeholder="请输入分析主题、范围与时间周期",
+            placeholder=get_plugin_message("report.hitl.field_topic_placeholder", eff_loc),
         ),
         HitlFormField(
             name="locked_outline",
-            label="章节大纲（可直接编辑，确认后严格按此大纲生成）",
+            label=get_plugin_message("report.hitl.field_outline_label", eff_loc),
             field_type="textarea",
             required=True,
-            placeholder="每行一个章节标题",
+            placeholder=get_plugin_message("report.hitl.field_outline_placeholder", eff_loc),
         ),
     ]
     initial_values: dict[str, Any] = {
@@ -108,11 +199,11 @@ def build_report_confirm_request(
         fields.append(
             HitlFormField(
                 name="theme",
-                label="排版主题",
+                label=get_plugin_message("report.hitl.field_theme_label", eff_loc),
                 field_type="select",
                 required=False,
                 allow_custom=False,
-                options=[HitlOption(id=tid, label=tlabel) for tid, tlabel in eff_spec.theme_options],
+                options=[HitlOption(id=tid, label=tlabel) for tid, tlabel in theme_options],
             )
         )
         initial_values["theme"] = theme
@@ -120,13 +211,13 @@ def build_report_confirm_request(
         fields.append(
             HitlFormField(
                 name="output_format",
-                label="产出格式",
+                label=get_plugin_message("report.hitl.field_format_label", eff_loc),
                 field_type="select",
                 required=False,
                 allow_custom=False,
                 options=[
-                    HitlOption(id="markdown", label="Markdown（含图表）"),
-                    HitlOption(id="pdf", label="PDF 分页报告"),
+                    HitlOption(id="markdown", label=get_plugin_message("report.hitl.format_md", eff_loc)),
+                    HitlOption(id="pdf", label=get_plugin_message("report.hitl.format_pdf", eff_loc)),
                 ],
             )
         )
@@ -157,16 +248,28 @@ def build_report_confirm_request(
         prompt="\n".join(prompt_lines),
         entity_type="deep_report",
         options=[
-            HitlOption(id="confirm", label=eff_spec.submit_label, description="锁定大纲并直接启动异步报告生成"),
-            HitlOption(id="revise", label="按意见修订大纲", description="携带编辑结果或自定义意见继续完善大纲"),
-            HitlOption(id="cancel", label="取消生成", description="取消本次报告任务"),
+            HitlOption(
+                id="confirm",
+                label=submit_label,
+                description=get_plugin_message("report.hitl.confirm_desc", eff_loc),
+            ),
+            HitlOption(
+                id="revise",
+                label=get_plugin_message("report.hitl.revise_label", eff_loc),
+                description=get_plugin_message("report.hitl.revise_desc", eff_loc),
+            ),
+            HitlOption(
+                id="cancel",
+                label=get_plugin_message("report.hitl.cancel_label", eff_loc),
+                description=get_plugin_message("report.hitl.cancel_desc", eff_loc),
+            ),
         ],
         fields=fields,
         initial_values=initial_values,
-        submit_label=eff_spec.submit_label,
+        submit_label=submit_label,
         allow_custom_input=True,
-        custom_input_label=eff_spec.custom_input_label,
-        custom_input_placeholder=eff_spec.custom_input_placeholder,
+        custom_input_label=custom_input_label,
+        custom_input_placeholder=custom_input_placeholder,
         metadata=req_meta,
     )
 

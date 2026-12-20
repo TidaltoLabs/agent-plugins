@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from tidaltolabs.safe_sql import (
     AllowedTableSpec,
@@ -35,12 +36,31 @@ class ExportLimitResult:
 
 @dataclass(frozen=True)
 class ExportIntentPolicy:
-    """Top-N 导出意图策略配置对象。"""
+    """Top-N 导出意图策略配置对象（支持透传 `sql_profile` / `dialect`）。"""
 
     top_n_intent_pattern: re.Pattern[str] = DEFAULT_TOP_N_INTENT_RE
     default_top_cap: int = 100
     explicit_top_cap: int = 500
-    dialect: str | SqlDialectAdapter = "ansi"
+    dialect: str | SqlDialectAdapter | None = None
+    sql_profile: Any = None
+
+
+def _pick_dialect_source(
+    dialect: str | SqlDialectAdapter | None,
+    sql_profile: Any,
+    policy: ExportIntentPolicy | None = None,
+) -> Any:
+    """按显式 `dialect > sql_profile > policy.dialect > policy.sql_profile > ansi` 解析方言源。"""
+    if dialect is not None:
+        return dialect
+    if sql_profile is not None:
+        return sql_profile
+    if policy is not None:
+        if policy.dialect is not None:
+            return policy.dialect
+        if policy.sql_profile is not None:
+            return policy.sql_profile
+    return None
 
 
 def strip_or_preserve_export_limit(
@@ -53,6 +73,7 @@ def strip_or_preserve_export_limit(
     default_top_cap: int | None = None,
     explicit_top_cap: int | None = None,
     dialect: str | SqlDialectAdapter | None = None,
+    sql_profile: Any = None,
 ) -> ExportLimitResult:
     """结合用户意图与顶层 `ORDER BY` 语义，智能决定保留 Top-N 还是剥离抽样预览 `LIMIT`。
 
@@ -63,7 +84,7 @@ def strip_or_preserve_export_limit(
         return ExportLimitResult(sql=raw_sql, limit_mode="full_export_capped")
 
     eff_policy = policy or ExportIntentPolicy()
-    adapter = resolve_dialect_adapter(dialect if dialect is not None else eff_policy.dialect)
+    adapter = resolve_dialect_adapter(_pick_dialect_source(dialect, sql_profile, eff_policy))
     eff_re = top_n_intent_pattern or eff_policy.top_n_intent_pattern
     eff_default_cap = eff_policy.default_top_cap if default_top_cap is None else int(default_top_cap)
     eff_explicit_cap = eff_policy.explicit_top_cap if explicit_top_cap is None else int(explicit_top_cap)
@@ -115,10 +136,11 @@ def validate_export_sql_tables(
     allowed_tables: Sequence[AllowedTableSpec],
     *,
     dialect: str | SqlDialectAdapter | None = None,
+    sql_profile: Any = None,
     require_schema: bool = False,
 ) -> QueryStaticResult:
     """对接 `safe_sql.AllowedTableSpec` 对待导出 SQL 执行只读表/列静态白名单校验。"""
-    adapter = resolve_dialect_adapter(dialect)
+    adapter = resolve_dialect_adapter(dialect if dialect is not None else sql_profile)
     return check_query_static(
         sql,
         {"type": "object", "properties": {}},

@@ -924,11 +924,11 @@ async def test_m04b_review_fixes_eval_scheduler_and_versions() -> None:
     assert not bad_sch.ok and bad_sch.error_code == "INVALID_SCHEDULE"
 
     pdf_c = PdfRenderClient(base_url="http://mock.pdf", config=PdfClientConfig(http_client=httpx.AsyncClient()))
-    assert ExcelExportCapability(lambda *_a: None).version == "1.1.0"  # type: ignore[arg-type]
-    assert PdfCapability(pdf_c).version == "1.1.0"
-    assert ReportCapability().version == "1.1.0"
-    assert SafetyCapability(s_hook).version == "1.1.0"
-    assert sched_cap.version == "1.1.0"
+    assert ExcelExportCapability(lambda *_a: None).version == "1.2.0rc1"  # type: ignore[arg-type]
+    assert PdfCapability(pdf_c).version == "1.2.0rc1"
+    assert ReportCapability().version == "1.2.0rc1"
+    assert SafetyCapability(s_hook).version == "1.2.0rc1"
+    assert sched_cap.version == "1.2.0rc1"
 
     # DeepReportExecutor 输出文件名清洗 ../../ 等危险符号
     pipe = DeepReportExecutor()

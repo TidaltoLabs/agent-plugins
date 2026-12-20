@@ -11,6 +11,12 @@ from typing import Any
 from tidaltolabs.agent_core import AgentContext, ArtifactResult, CoreError
 from tidaltolabs.agent_llm import ChatOptions, LlmMessage
 
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
+)
 from tidaltolabs.agent_plugins.report.config import ReportExecutionConfig, ReportPostProcessConfig
 from tidaltolabs.agent_plugins.report.postprocess import process_report_markdown_single_pass
 
@@ -23,6 +29,7 @@ class DeepReportExecutor:
         *,
         execution: ReportExecutionConfig | None = None,
         post_process: ReportPostProcessConfig | None = None,
+        locale: str | None = None,
     ) -> None:
         exec_cfg = execution or ReportExecutionConfig()
         pp_cfg = post_process or ReportPostProcessConfig()
@@ -47,16 +54,25 @@ class DeepReportExecutor:
         self._invalid_fence_policy = pp_cfg.invalid_fence_policy
         self._extra_boilerplate_patterns = tuple(pp_cfg.extra_boilerplate_patterns)
         self._drop_zero_series_echarts = bool(pp_cfg.drop_zero_series_echarts)
+        explicit_loc = extract_explicit_locale(locale if locale is not None else exec_cfg.locale)
+        self._explicit_catalog: PluginLocale | None = explicit_loc
+        self._locale: PluginLocale = explicit_loc or "zh"
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动跟随控制平面的 `PromptCatalog`。"""
+        if self._explicit_catalog is None:
+            self._locale = resolve_plugin_locale(catalog, default=self._locale)
 
     @property
     def task_kind(self) -> str:
         return "deep_report"
 
     async def _check_cancelled(self, ctx: AgentContext | None = None) -> None:
+        cancel_msg = get_plugin_message("report.exec.cancelled", self._locale)
         if ctx is not None and await ctx.is_cancelled():
-            raise asyncio.CancelledError("深度报告任务已被取消")
+            raise asyncio.CancelledError(cancel_msg)
         if self._is_cancelled is not None and await self._is_cancelled():
-            raise asyncio.CancelledError("深度报告任务已被取消")
+            raise asyncio.CancelledError(cancel_msg)
 
     def _stage_allow_fallback(self, stage: str) -> bool:
         return self._plan_fallback if stage == "plan" else self._draft_fallback
@@ -86,7 +102,11 @@ class DeepReportExecutor:
             resp = await asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec is not None else await coro
             text = resp.content.strip()
             if not text and not allow_fallback:
-                raise CoreError("REPORT_EMPTY_LLM_RESPONSE", f"深度报告 {stage} 阶段模型返回空响应", status_code=502)
+                raise CoreError(
+                    "REPORT_EMPTY_LLM_RESPONSE",
+                    get_plugin_message("report.exec.empty_llm", self._locale, stage=stage),
+                    status_code=502,
+                )
             return text or None
         except asyncio.CancelledError:
             raise
@@ -104,9 +124,14 @@ class DeepReportExecutor:
     ) -> ArtifactResult:
         """执行完整四阶段深度报告生成流水线并返回 Markdown 或 PDF 产物。"""
         _ = task_uid
-        topic = str(payload.get("topic") or payload.get("title") or "专项分析报告").strip()
+        loc = self._locale
+        topic = str(
+            payload.get("topic") or payload.get("title") or get_plugin_message("report.exec.default_topic", loc)
+        ).strip()
         output_format = str(payload.get("output_format") or "markdown").lower()
-        title = str(payload.get("title") or f"{topic[:24]}专项报告")
+        title = str(
+            payload.get("title") or f"{topic[:24]}{get_plugin_message('report.exec.default_title_suffix', loc)}"
+        )
 
         await self._check_cancelled(ctx)
         raw_locked = payload.get("locked_outline")
@@ -123,15 +148,15 @@ class DeepReportExecutor:
 
         if outline_locked and outline_cand is not None:
             outline = outline_cand
-            await progress("plan", 15, f"已采用确认大纲，跳过大纲规划直奔《{title}》证据采集")
+            await progress("plan", 15, get_plugin_message("report.exec.plan_locked", loc, title=title))
         else:
-            await progress("plan", 15, f"正在规划《{title}》分析提纲")
+            await progress("plan", 15, get_plugin_message("report.exec.plan_running", loc, title=title))
             plan_sys, plan_usr = (
                 self._plan_prompt_builder(topic, payload, ctx)
                 if self._plan_prompt_builder is not None
                 else (
-                    "你是严谨的商业与技术研究专家，请给出简洁的3节Markdown报告提纲。",
-                    f"专题：{topic}",
+                    get_plugin_message("report.exec.plan_sys", loc),
+                    get_plugin_message("report.exec.plan_user", loc, topic=topic),
                 )
             )
             outline_cand = await self._complete_llm(ctx, plan_sys, plan_usr, stage="plan", payload=payload)
@@ -141,12 +166,12 @@ class DeepReportExecutor:
                     if self._fallback_outline_builder is not None
                     else ""
                 )
-                outline = custom_fallback or "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 结论与行动建议"
+                outline = custom_fallback or get_plugin_message("report.exec.fallback_outline", loc)
             else:
                 outline = outline_cand
 
         await self._check_cancelled(ctx)
-        await progress("gather", 45, "正在采集并整合多维分析证据")
+        await progress("gather", 45, get_plugin_message("report.exec.gather_running", loc))
         gather_timeout = self._stage_timeouts.get("gather")
         if self._collector is not None:
             gather_coro = self._collector(topic, payload, ctx)
@@ -156,25 +181,39 @@ class DeepReportExecutor:
                 else await gather_coro
             )
         else:
-            evidence = str(payload.get("evidence_context") or f"围绕「{topic}」的核查上下文与既定事实。")
+            evidence = str(
+                payload.get("evidence_context") or get_plugin_message("report.exec.default_evidence", loc, topic=topic)
+            )
 
         await self._check_cancelled(ctx)
-        await progress("draft", 75, "正在撰写正文并合成可视化图表")
+        await progress("draft", 75, get_plugin_message("report.exec.draft_running", loc))
         draft_sys, draft_usr = (
             self._draft_prompt_builder(title, outline, evidence, payload, ctx)
             if self._draft_prompt_builder is not None
             else (
-                "基于大纲与事实证据撰写专业 Markdown 报告；严禁编造未提供的数值。",
-                f"标题：{title}\n提纲：\n{outline}\n\n事实证据：\n{evidence}",
+                get_plugin_message("report.exec.draft_sys", loc),
+                get_plugin_message(
+                    "report.exec.draft_user",
+                    loc,
+                    title=title,
+                    outline=outline,
+                    evidence=evidence,
+                ),
             )
         )
         draft = await self._complete_llm(ctx, draft_sys, draft_usr, stage="draft", payload=payload)
         if draft is None:
-            draft = f"# {title}\n\n## 一、规划大纲\n{outline}\n\n## 二、事实证据\n{evidence}\n"
+            draft = get_plugin_message(
+                "report.exec.fallback_draft",
+                loc,
+                title=title,
+                outline=outline,
+                evidence=evidence,
+            )
 
         await self._check_cancelled(ctx)
         # 阶段 4：合并为单趟 CommonMark 后处理（split_commonmark_blocks 仅调 1 次）
-        await progress("validate_and_export", 95, "正在校验图表/结构图安全性并封装交付物")
+        await progress("validate_and_export", 95, get_plugin_message("report.exec.validate_running", loc))
         cleaned_md, chart_cnt, mermaid_cnt = process_report_markdown_single_pass(
             draft,
             extra_boilerplate_patterns=self._extra_boilerplate_patterns,
@@ -213,7 +252,7 @@ class DeepReportExecutor:
         }
         if pdf_fallback:
             summary_meta["pdfFallback"] = True
-            summary_meta["fallbackReason"] = "未配置 PDF 渲染客户端，已自动降级为 Markdown"
+            summary_meta["fallbackReason"] = get_plugin_message("report.exec.pdf_fallback_reason", loc)
 
         safe_name = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", title).replace("..", "_").strip(" ._") or "report"
         if effective_format == "pdf" and self._pdf_client is not None:

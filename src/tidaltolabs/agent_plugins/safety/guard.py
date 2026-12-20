@@ -14,6 +14,12 @@ from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, ModeSpec, Turn
 from tidaltolabs.agent_core.hooks import GuardAllow, GuardRefuse, GuardVerdict
 from tidaltolabs.agent_llm import JudgmentInput, JudgmentSpec, LlmRouter, SupportsJudgmentRouter, run_judgment
 
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
+)
 from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.safety.matcher import AhoCorasickMatcher, _normalize_with_mapping
 
@@ -421,17 +427,35 @@ class TwoStageSafetyGuardHook:
         order: int = 5,
         failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed",
         rechecker: SemanticSafetyRechecker | None = None,
-        refuse_message: str = "当前请求触发安全规范限制，请调整表述后重试。",
+        refuse_message: str | None = None,
         error_code: str = "SAFETY_CONTENT_BLOCKED",
         modes: Collection[str] | None = None,
+        locale: str | None = None,
     ) -> None:
         self.order = order
         self.failure_policy: Literal["fail_open", "fail_closed"] = failure_policy
         self._matcher = matcher
         self._rechecker = rechecker
-        self._refuse_message = refuse_message
+        explicit_loc = extract_explicit_locale(locale)
+        self._explicit_catalog: PluginLocale | None = explicit_loc
+        self._locale: PluginLocale = explicit_loc or "zh"
+        self._explicit_refuse_message: str | None = refuse_message
+        self._refuse_message = (
+            refuse_message
+            if refuse_message is not None
+            else get_plugin_message("safety.refuse_message", self._locale)
+        )
         self._error_code = error_code
         self._modes = frozenset(str(m) for m in modes) if modes is not None else None
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `locale` 时自动跟随控制平面的 `PromptCatalog` 切换默认拦截文案。"""
+        if self._explicit_catalog is not None:
+            return
+        eff_locale = resolve_plugin_locale(catalog, default=self._locale)
+        self._locale = eff_locale
+        if self._explicit_refuse_message is None:
+            self._refuse_message = get_plugin_message("safety.refuse_message", eff_locale)
 
     async def check(self, text: str, ctx: AgentContext | None = None) -> SafetyCheckResult:
         """执行两阶段安全判定（透传 `self.failure_policy` 至语义复核器）。"""

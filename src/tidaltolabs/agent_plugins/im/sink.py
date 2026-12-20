@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -18,6 +19,13 @@ from tidaltolabs.agent_protocol import (
     SseEventPayload,
     StepEndPayload,
     StepStartPayload,
+)
+
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,7 +79,7 @@ _DEFAULT_CIRCUIT_BREAKER_ERROR_TEXT = "处理因熔断机制已中止，请稍�
 
 @dataclass(frozen=True, kw_only=True)
 class CardStreamConfig:
-    """`ThrottledCardStreamSink` 延迟建卡、节流刷新、展示裁剪与熔断文案配置。"""
+    """`ThrottledCardStreamSink` 延迟建卡、节流刷新、展示裁剪、语种与熔断文案配置。"""
 
     existing_card_message_id: str | None = None
     initial_delay_seconds: float = 2.5
@@ -82,7 +90,8 @@ class CardStreamConfig:
     step_visibility_resolver: StepVisibilityResolver | None = None
     step_title_resolver: StepTitleResolver | None = None
     clock: Callable[[], float] | None = None
-    circuit_breaker_error_text: str = _DEFAULT_CIRCUIT_BREAKER_ERROR_TEXT
+    locale: str | None = None
+    circuit_breaker_error_text: str | None = None
 
 
 class ThrottledCardStreamSink:
@@ -109,7 +118,15 @@ class ThrottledCardStreamSink:
         self._step_visibility_resolver = cfg.step_visibility_resolver
         self._step_title_resolver = cfg.step_title_resolver
         self._clock = cfg.clock or time.monotonic
-        self._circuit_breaker_error_text = str(cfg.circuit_breaker_error_text or _DEFAULT_CIRCUIT_BREAKER_ERROR_TEXT)
+        explicit_loc = extract_explicit_locale(cfg.locale)
+        self._explicit_catalog: PluginLocale | None = explicit_loc
+        self._locale: PluginLocale = explicit_loc or "zh"
+        self._explicit_cb_error_text: str | None = cfg.circuit_breaker_error_text
+        self._circuit_breaker_error_text = (
+            str(cfg.circuit_breaker_error_text)
+            if cfg.circuit_breaker_error_text is not None
+            else get_plugin_message("im.circuit_breaker_error", self._locale)
+        )
 
         self.card_message_id: str | None = cfg.existing_card_message_id or None
         self._lock = asyncio.Lock()
@@ -129,6 +146,26 @@ class ThrottledCardStreamSink:
         self._hidden_step_ids: set[str] = set()
         self._preview_parts: list[str] = []
         self._preview_len: int = 0
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `config.locale` 时自动跟随控制平面的 `PromptCatalog`（浅拷贝 renderer 防污染）。"""
+        if self._explicit_catalog is not None:
+            return
+        eff_locale = resolve_plugin_locale(catalog, default=self._locale)
+        self._locale = eff_locale
+        if self._explicit_cb_error_text is None:
+            self._circuit_breaker_error_text = get_plugin_message("im.circuit_breaker_error", eff_locale)
+        if (
+            hasattr(self._renderer, "bind_prompt_catalog")
+            and getattr(self._renderer, "_explicit_catalog", None) is None
+        ):
+            try:
+                cloned_renderer = copy.copy(self._renderer)
+            except Exception:
+                logger.warning("[im_sink] 浅拷贝共享 renderer 失败，跳过语种传播", exc_info=True)
+            else:
+                cloned_renderer.bind_prompt_catalog(catalog)
+                self._renderer = cloned_renderer
 
     def _cancel_timer(self) -> None:
         # 仅在延迟等待阶段取消定时器；已启动的 HTTP 建卡任务通过 `_await_inflight_create` 保护不拦腰打断
@@ -189,6 +226,7 @@ class ThrottledCardStreamSink:
             )
             for s in self._steps[-self._max_visible_steps :]
         )
+        loc = self._locale
         if self._error_text:
             return ProcessCardState(
                 phase="error",
@@ -196,27 +234,27 @@ class ThrottledCardStreamSink:
                 status_line=f"⚠️ {self._error_text}",
                 preview_text=None,
                 error_text=self._error_text,
-                header_title="处理异常",
+                header_title=get_plugin_message("im.header.error", loc),
                 header_template="red",
             )
         if self._paused_for_hitl:
             return ProcessCardState(
                 phase="waiting_hitl",
                 steps=visible,
-                status_line="⏸️ 已发起操作确认，请在下方审批卡片中点击确认或取消。",
+                status_line=get_plugin_message("im.status.waiting_hitl", loc),
                 preview_text=None,
-                header_title="等待操作确认",
+                header_title=get_plugin_message("im.header.waiting_hitl", loc),
                 header_template="orange",
             )
         running_steps = [s for s in self._steps if s.status == "running"]
         if running_steps:
-            status_line = "正在处理你的请求…"
+            status_line = get_plugin_message("im.status.running", loc)
             phase: Literal["running", "waiting_hitl", "error", "completed"] = "running"
         elif self._steps:
-            status_line = "信息已收集完毕，正在整理回复…"
+            status_line = get_plugin_message("im.status.summarizing", loc)
             phase = "completed" if self._closed else "running"
         else:
-            status_line = "正在理解你的请求…"
+            status_line = get_plugin_message("im.status.understanding", loc)
             phase = "completed" if self._closed else "running"
         preview = ("".join(self._preview_parts).strip() or None) if self._include_content_preview else None
         return ProcessCardState(
@@ -224,6 +262,7 @@ class ThrottledCardStreamSink:
             steps=visible,
             status_line=status_line,
             preview_text=preview,
+            header_title=get_plugin_message("im.header.running", loc),
         )
 
     def _snapshot_state(self) -> ProcessCardState:
@@ -312,7 +351,7 @@ class ThrottledCardStreamSink:
                     return custom
             except Exception:
                 logger.warning("[im_sink] step_title_resolver 执行异常，回退默认标题", exc_info=True)
-        return tool_name or "处理请求"
+        return tool_name or get_plugin_message("im.step_fallback", self._locale)
 
     async def on_frame(self, frame: SseEventFrame) -> None:
         """消费单条 SSE v1 事件帧并推进过程卡片状态机。"""
@@ -426,7 +465,7 @@ class ThrottledCardStreamSink:
         if isinstance(payload, ErrorPayload):
             self._cancel_timer()
             await self._await_inflight_create()
-            self._error_text = payload.message or "处理异常"
+            self._error_text = payload.message or get_plugin_message("im.error_fallback", self._locale)
             self._closed = True
             if self.card_message_id is not None:
                 await self._maybe_patch(force=True)
@@ -435,11 +474,7 @@ class ThrottledCardStreamSink:
         if ev == "done":
             self._cancel_timer()
             await self._await_inflight_create()
-            if (
-                isinstance(payload, DonePayload)
-                and payload.finish_reason == "circuit_breaker"
-                and not self._error_text
-            ):
+            if isinstance(payload, DonePayload) and payload.finish_reason == "circuit_breaker" and not self._error_text:
                 self._error_text = payload.reason_detail or self._circuit_breaker_error_text
             self._closed = True
             if self.card_message_id is not None:

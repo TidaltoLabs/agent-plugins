@@ -1,21 +1,19 @@
-"""深度专项报告快车道与单轮去重门禁 Hook。"""
+"""深度专项报告快车道与单轮去重门禁 Hook（基于 `SingleAsyncDispatchPerTurnHook` 复用）。"""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
 
-from tidaltolabs.agent_core import AgentContext, ModeSpec, ToolCallRequest, ToolResult, ToolSpec, TurnInput
+from tidaltolabs.agent_core import AgentContext, ModeSpec, TurnInput
 from tidaltolabs.agent_core.hooks import (
-    AfterToolOutcome,
-    ExitAccept,
-    ExitForceContinue,
-    ExitVerdict,
     FailurePolicy,
     RouteContinue,
     RouteDispatchAsync,
     RouteVerdict,
 )
+
+from tidaltolabs.agent_plugins.dispatch import SingleAsyncDispatchPerTurnHook
 
 REPORT_DISPATCHED_KEY = "report_dispatched_in_turn"
 
@@ -55,8 +53,8 @@ class ReportFastRouteHook:
         return RouteContinue()
 
 
-class SingleReportPerTurnGateHook:
-    """记录报告派发状态并在 PreExit 拦截无实物承诺的空口回执，避免单轮重复或空跑。"""
+class SingleReportPerTurnGateHook(SingleAsyncDispatchPerTurnHook):
+    """单轮深度报告防重派发与空口承诺拦截 Hook（完整实现 `before_tool`/`after_tool`/`check_exit`）。"""
 
     def __init__(
         self,
@@ -64,45 +62,28 @@ class SingleReportPerTurnGateHook:
         order: int = 20,
         failure_policy: FailurePolicy = "fail_open",
         require_dispatch_when_promised: bool = True,
+        prevent_duplicate_in_turn: bool = True,
         tool_names: Collection[str] = ("delegate_deep_report",),
         promise_phrases: tuple[str, ...] = ("报告已加入后台生成",),
         modes: Collection[str] | None = None,
+        locale: str | None = None,
     ) -> None:
-        self.order = order
-        self.failure_policy: FailurePolicy = failure_policy
-        self._require_dispatch = require_dispatch_when_promised
-        self._tool_names = frozenset(tool_names)
-        self._promise_phrases = tuple(promise_phrases)
-        self._modes = frozenset(str(m) for m in modes) if modes is not None else None
+        super().__init__(
+            task_kind="deep_report",
+            tool_names=tool_names,
+            extra_key=REPORT_DISPATCHED_KEY,
+            promise_phrases=promise_phrases,
+            require_dispatch_when_promised=require_dispatch_when_promised,
+            prevent_duplicate_in_turn=prevent_duplicate_in_turn,
+            error_code="ASYNC_TASK_ALREADY_DISPATCHED",
+            modes=modes,
+            order=order,
+            failure_policy=failure_policy,
+            locale=locale,
+        )
 
-    async def after_tool(
-        self,
-        call: ToolCallRequest,
-        result: ToolResult,
-        spec: ToolSpec | None,
-        mode: ModeSpec,
-        ctx: AgentContext,
-    ) -> AfterToolOutcome:
-        _ = spec
-        if self._modes is not None and mode.name not in self._modes:
-            return AfterToolOutcome(observation_text=result.text)
-        if call.name in self._tool_names and result.ok:
-            ctx.extras[REPORT_DISPATCHED_KEY] = True
-        return AfterToolOutcome(observation_text=result.text)
-
-    async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
-        if self._modes is not None and mode.name not in self._modes:
-            return ExitAccept(final_text=draft_text)
-        if (
-            self._require_dispatch
-            and any(phrase in draft_text for phrase in self._promise_phrases)
-            and not ctx.extras.get(REPORT_DISPATCHED_KEY)
-        ):
-            target_tools = " / ".join(sorted(self._tool_names))
-            return ExitForceContinue(
-                nudge_message=f"检测到回复宣称已启动报告任务，但尚未调用 {target_tools}；请实际调用工具后再结束。"
-            )
-        return ExitAccept(final_text=draft_text)
+    def _promise_message_key(self) -> str:
+        return "dispatch.report_unfulfilled_promise"
 
 
 __all__ = [

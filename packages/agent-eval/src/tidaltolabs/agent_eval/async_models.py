@@ -251,7 +251,7 @@ def _build_hitl_resolution_from_script(request_id: str, cfg: Mapping[str, Any]) 
     action_raw = str(cfg.get("action") or "confirm")
     action: Any = action_raw if action_raw in {"confirm", "revise", "cancel"} else "confirm"
     approved_raw = cfg.get("approved")
-    approved = bool(approved_raw) if isinstance(approved_raw, bool) else (action != "cancel")
+    approved = bool(approved_raw) if isinstance(approved_raw, bool) else (action == "confirm")
     payload = dict(cfg.get("payload") or {}) if isinstance(cfg.get("payload"), Mapping) else {}
     if "values" in cfg and isinstance(cfg["values"], Mapping) and "values" not in payload:
         payload["values"] = dict(cfg["values"])

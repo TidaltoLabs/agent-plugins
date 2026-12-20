@@ -23,6 +23,7 @@ from tidaltolabs.agent_core import (
 )
 from tidaltolabs.agent_runtime.hitl_store import InMemoryHitlDraftStore
 
+from tidaltolabs.agent_plugins._i18n import get_plugin_message, resolve_app_locale
 from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.excel.cells import sanitize_export_filename, sanitize_sheet_name
 from tidaltolabs.agent_plugins.excel.config import (
@@ -31,6 +32,7 @@ from tidaltolabs.agent_plugins.excel.config import (
     ExcelWriteConfig,
     WorkbookStyleConfig,
 )
+from tidaltolabs.agent_plugins.excel.dialects import SqlDialectAdapter, resolve_dialect_adapter
 from tidaltolabs.agent_plugins.excel.hitl import build_excel_confirm_request
 from tidaltolabs.agent_plugins.excel.workbook import StreamingDualSheetWorkbookWriter
 from tidaltolabs.agent_plugins.hitl_confirm import (
@@ -71,12 +73,16 @@ class ExcelExportExecutor:
         *,
         write: ExcelWriteConfig | None = None,
         formatting: ExcelFormattingConfig | None = None,
+        sql_profile: Any = None,
+        dialect: str | SqlDialectAdapter | None = None,
     ) -> None:
         w_cfg = write or ExcelWriteConfig()
         f_cfg = formatting or ExcelFormattingConfig()
         self._fetcher = fetcher
         self._write = w_cfg
         self._formatting = f_cfg
+        self._sql_profile = sql_profile
+        self._dialect_adapter = resolve_dialect_adapter(dialect if dialect is not None else sql_profile)
         self._max_rows = max(1, int(w_cfg.max_rows))
         self._sheet_max_rows = max(1, min(1_048_575, int(w_cfg.sheet_max_rows)))
         self._is_cancelled = w_cfg.is_cancelled
@@ -99,6 +105,16 @@ class ExcelExportExecutor:
     @property
     def task_kind(self) -> str:
         return "excel_export"
+
+    @property
+    def sql_profile(self) -> Any:
+        """返回当前执行器绑定的可选 `SafeSqlProfile`。"""
+        return self._sql_profile
+
+    @property
+    def dialect_adapter(self) -> SqlDialectAdapter:
+        """返回按 `dialect > sql_profile > ansi` 解析后的 SQL 方言适配器。"""
+        return self._dialect_adapter
 
     async def _check_cancelled(self, ctx: AgentContext | None = None) -> None:
         if ctx is not None and await ctx.is_cancelled():
@@ -250,10 +266,8 @@ class ExcelExportExecutor:
                         prev_rows = exported_rows
                         exported_rows += len(pulled)
                         await asyncio.to_thread(writer.write_rows, pulled)
-                        if (
-                            self._progress_interval_rows > 0
-                            and (exported_rows // self._progress_interval_rows)
-                            > (prev_rows // self._progress_interval_rows)
+                        if self._progress_interval_rows > 0 and (exported_rows // self._progress_interval_rows) > (
+                            prev_rows // self._progress_interval_rows
                         ):
                             pct = min(94, 70 + int(24 * exported_rows / max(1, self._max_rows)))
                             await progress("writing_workbook", pct, f"已流式写入 {exported_rows:,} 行明细")
@@ -358,8 +372,12 @@ class ExcelExportCapability:
                 self._fetcher,
                 write=write_cfg,
                 formatting=fmt_cfg,
+                sql_profile=self._config.sql_profile,
+                dialect=self._config.dialect,
             )
         )
+        app_locale = resolve_app_locale(app)
+        eff_locale = app_locale or "zh"
         if hitl_cfg.require_confirmation:
             store = hitl_cfg.draft_store or InMemoryHitlDraftStore()
             app.register_hook(
@@ -371,6 +389,7 @@ class ExcelExportCapability:
                         request_builder=lambda draft, _ctx: build_excel_confirm_request(
                             draft,
                             spec=hitl_cfg.confirm_spec,
+                            locale=app_locale,
                         ),
                         policy=HitlPolicyConfig(
                             confirm_policy=hitl_cfg.confirm_policy,
@@ -385,13 +404,15 @@ class ExcelExportCapability:
                             draft_enricher=hitl_cfg.draft_enricher,
                             on_revise=hitl_cfg.on_revise,
                             on_before_confirm=hitl_cfg.on_before_confirm,
-                            immediate_reply_builder=lambda _d, payload: (
-                                f"已按您确认的配置提交 Excel 导出任务「{payload.get('title', '全量明细导出')}」，"
-                                "完成后下载卡片将自动呈现在会话中。"
+                            immediate_reply_builder=lambda _d, payload: get_plugin_message(
+                                "excel.hitl.immediate_reply",
+                                eff_locale,
+                                title=payload.get("title", get_plugin_message("excel.hitl.default_title", eff_locale)),
                             ),
                         ),
                         ui=HitlUiDefaults(
                             expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
+                            locale=app_locale,
                         ),
                     )
                 )

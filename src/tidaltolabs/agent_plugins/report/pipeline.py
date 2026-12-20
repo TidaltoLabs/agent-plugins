@@ -12,6 +12,7 @@ from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, ToolResult, To
 from tidaltolabs.agent_core.hooks import RouteHitlPause, RouteVerdict
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, InMemoryHitlDraftStore
 
+from tidaltolabs.agent_plugins._i18n import get_plugin_message, resolve_app_locale
 from tidaltolabs.agent_plugins._version import __version__
 from tidaltolabs.agent_plugins.hitl_confirm import (
     HitlCallbacks,
@@ -87,10 +88,16 @@ class ReportCapability:
         protected_keys = tuple(hitl_cfg.protected_arg_keys)
         max_revisions = max(0, int(hitl_cfg.max_revisions))
 
-        eff_executor = self._executor or DeepReportExecutor(
-            execution=exec_cfg,
-            post_process=pp_cfg,
-        )
+        app_locale = resolve_app_locale(app)
+        eff_locale = exec_cfg.locale if exec_cfg.locale is not None else (app_locale or "zh")
+        if self._executor is not None:
+            eff_executor = self._executor
+        else:
+            eff_executor = DeepReportExecutor(
+                execution=exec_cfg,
+                post_process=pp_cfg,
+                locale=exec_cfg.locale if exec_cfg.locale is not None else app_locale,
+            )
         app.register_executor(eff_executor)
         if self._config.enable_fast_route:
             if hitl_cfg.require_confirmation:
@@ -139,9 +146,7 @@ class ReportCapability:
                     elif isinstance(fallback_outline, str) and fallback_outline.strip():
                         merged["locked_outline"] = fallback_outline.strip()
                     else:
-                        merged["locked_outline"] = (
-                            "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
-                        )
+                        merged["locked_outline"] = "1. 背景与核心目标\n2. 关键指标与事实依据\n3. 问题诊断与行动建议"
                 if eff_confirm_spec is not None:
                     if eff_confirm_spec.locked_theme is not None:
                         merged["theme"] = eff_confirm_spec.locked_theme
@@ -198,7 +203,11 @@ class ReportCapability:
                 )
                 saved_next = await store.save(next_draft, ttl_seconds=draft_ttl_seconds)
                 try:
-                    req = build_report_confirm_request(saved_next, spec=eff_confirm_spec)
+                    req = build_report_confirm_request(
+                        saved_next,
+                        spec=eff_confirm_spec,
+                        locale=app_locale,
+                    )
                 except Exception:
                     await store.delete(saved_next.draft_id)
                     raise
@@ -239,6 +248,7 @@ class ReportCapability:
                         request_builder=lambda draft, _ctx: build_report_confirm_request(
                             draft,
                             spec=eff_confirm_spec,
+                            locale=app_locale,
                         ),
                         policy=HitlPolicyConfig(
                             confirm_policy=hitl_cfg.confirm_policy,
@@ -253,13 +263,15 @@ class ReportCapability:
                             draft_enricher=hitl_cfg.draft_enricher,
                             on_revise=hitl_cfg.on_revise or _default_outline_revise,
                             on_confirmed_dispatch=_mark_dispatched,
-                            immediate_reply_builder=lambda _d, payload: (
-                                f"已按您确认的大纲提交深度报告任务「{payload.get('title', '专项分析报告')}」，"
-                                "完成后报告卡片将自动呈现在会话中。"
+                            immediate_reply_builder=lambda _d, payload: get_plugin_message(
+                                "report.hitl.immediate_reply",
+                                eff_locale,
+                                title=payload.get("title", get_plugin_message("report.hitl.default_topic", eff_locale)),
                             ),
                         ),
                         ui=HitlUiDefaults(
                             expose_tool_name_in_metadata=hitl_cfg.expose_tool_name_in_metadata,
+                            locale=app_locale,
                         ),
                     )
                 )

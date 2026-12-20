@@ -20,14 +20,18 @@ from tidaltolabs.agent_core.hooks import (
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
 from tidaltolabs.agent_plugins._hitl_flows import (
-    _CONSUMED_MSG,
-    _MAX_REVISIONS_MSG_TMPL,
     build_initial_draft,
     cleanup_orphan_draft,
     finalize_pause_request,
     handle_cancel_or_confirm_flow,
     handle_revise_flow,
     verify_resolution_flow,
+)
+from tidaltolabs.agent_plugins._i18n import (
+    PluginLocale,
+    extract_explicit_locale,
+    get_plugin_message,
+    resolve_plugin_locale,
 )
 from tidaltolabs.agent_plugins._sanitize import (
     DEFAULT_PROTECTED_ARG_KEYS,
@@ -61,13 +65,18 @@ from tidaltolabs.agent_plugins.hitl_config import (
 if TYPE_CHECKING:
     from tidaltolabs.agent_runtime.hitl_store import HitlDraft
 
-try:
-    from tidaltolabs.agent_runtime.hitl_store import HitlDraft as _HitlDraft
-except ImportError as exc:  # pragma: no cover - 仅当未安装 agent-runtime 时触发指引
-    raise ImportError(
-        f"tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>={__version__},<2.0；"
-        "请安装 tidaltolabs-agent-runtime 或带 runtime 的 extra（如 [report]/[excel]/[scheduler]）。"
-    ) from exc
+
+def _require_hitl_draft_cls() -> type[Any]:
+    """按需惰性导入 `HitlDraft`，避免仅导入本模块时强制触发 `agent-runtime`。"""
+    try:
+        from tidaltolabs.agent_runtime.hitl_store import HitlDraft as _HitlDraft
+    except ImportError as exc:  # pragma: no cover - 仅当未安装 agent-runtime 时触发指引
+        raise ImportError(
+            f"tidaltolabs.agent_plugins.hitl_confirm 需要 tidaltolabs-agent-runtime>={__version__},<2.0；"
+            "请安装 tidaltolabs-agent-runtime 或带 runtime 的 extra（如 [report]/[excel]/[scheduler]）。"
+        ) from exc
+    return _HitlDraft
+
 
 logger = logging.getLogger(__name__)
 
@@ -113,8 +122,19 @@ class MultiRoundHitlConfirmHook:
         self._max_revisions = max(0, int(policy.max_revisions))
         self._ttl_seconds = max(60, int(policy.ttl_seconds))
         self._modes = frozenset(str(m) for m in policy.modes) if policy.modes is not None else None
-        self._default_custom_label = ui.default_custom_input_label
-        self._default_custom_placeholder = ui.default_custom_input_placeholder
+        explicit_loc = extract_explicit_locale(ui.locale)
+        self._explicit_catalog: PluginLocale | None = explicit_loc
+        # 当 ui.locale 未显式指定时，继承 ui 预绑定的 _locale，避免语种与默认文案分裂
+        inherited_loc = resolve_plugin_locale(getattr(ui, "_locale", None), default="zh")
+        self._locale: PluginLocale = explicit_loc if explicit_loc is not None else inherited_loc
+        self._explicit_label: bool = bool(getattr(ui, "_explicit_label", False))
+        self._explicit_placeholder: bool = bool(getattr(ui, "_explicit_placeholder", False))
+        self._default_custom_label = ui.default_custom_input_label or get_plugin_message(
+            "hitl.custom_input_label", self._locale
+        )
+        self._default_custom_placeholder = ui.default_custom_input_placeholder or get_plugin_message(
+            "hitl.custom_input_placeholder", self._locale
+        )
         self._expose_tool_name_in_metadata = ui.expose_tool_name_in_metadata
         self._draft_locks = _KeyedAsyncLockPool()
         if self._confirm_policy == "when_ambiguous" and self._ambiguity_detector is None:
@@ -123,6 +143,17 @@ class MultiRoundHitlConfirmHook:
                 "但未提供 ambiguity_detector，将跳过确认拦截",
                 self._task_kind,
             )
+
+    def bind_prompt_catalog(self, catalog: Any) -> None:
+        """在未显式指定 `ui.locale` 时自动切换未显式覆盖的默认 HITL 提示文案。"""
+        if self._explicit_catalog is not None:
+            return
+        eff_locale = resolve_plugin_locale(catalog, default=self._locale)
+        self._locale = eff_locale
+        if not self._explicit_label:
+            self._default_custom_label = get_plugin_message("hitl.custom_input_label", eff_locale)
+        if not self._explicit_placeholder:
+            self._default_custom_placeholder = get_plugin_message("hitl.custom_input_placeholder", eff_locale)
 
     def _mode_matches(self, mode_name: str) -> bool:
         return self._modes is None or mode_name in self._modes
@@ -160,9 +191,7 @@ class MultiRoundHitlConfirmHook:
                 "allow_custom_input": allow_custom_input,
                 "metadata": pause_meta,
                 "custom_input_label": cleaned.custom_input_label or self._default_custom_label,
-                "custom_input_placeholder": (
-                    cleaned.custom_input_placeholder or self._default_custom_placeholder
-                ),
+                "custom_input_placeholder": (cleaned.custom_input_placeholder or self._default_custom_placeholder),
             }
         )
 
@@ -221,22 +250,24 @@ class MultiRoundHitlConfirmHook:
             return RouteContinue()
         if peek is None:
             if self._is_own_draft_id(res.request_id):
-                return RouteDirectAnswer(
-                    content="该确认草案已过期或已被处理，请重新发起请求以生成最新确认方案。"
-                )
+                return RouteDirectAnswer(content=get_plugin_message("hitl.expired_msg", self._locale))
             return RouteContinue()
         if peek.task_kind != self._task_kind:
             return RouteContinue()
 
         eff_action, is_revise, custom_text = _resolve_action(res)
         if not self._owner_matches(peek, mode.name, ctx):
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", self._locale))
 
         # 上限检查与修订回调执行均在 consume() 之前，彻底杜绝异常/超时丢草案
         if eff_action != "cancel" and is_revise:
             if peek.round_num >= peek.max_revisions:
                 return RouteDirectAnswer(
-                    content=_MAX_REVISIONS_MSG_TMPL.format(max_revisions=peek.max_revisions)
+                    content=get_plugin_message(
+                        "hitl.max_revisions_msg",
+                        self._locale,
+                        max_revisions=peek.max_revisions,
+                    )
                 )
             user_values = _extract_user_values(res.payload)
             blocked_keys = _expand_protected_keys(self._protected_keys | _SYSTEM_RESERVED_PAYLOAD_KEYS)
@@ -256,7 +287,8 @@ class MultiRoundHitlConfirmHook:
 
     def _apply_enriched_draft(self, draft: HitlDraft, enriched: Any) -> HitlDraft:
         """合并 `draft_enricher` 返回的草案对象或局部补丁，并强制递归脱敏公开字段。"""
-        res: HitlDraft = _apply_enriched_draft_helper(_HitlDraft, draft, enriched, self._protected_keys)
+        draft_cls = _require_hitl_draft_cls()
+        res: HitlDraft = _apply_enriched_draft_helper(draft_cls, draft, enriched, self._protected_keys)
         return res
 
     async def before_tool(
@@ -268,17 +300,13 @@ class MultiRoundHitlConfirmHook:
     ) -> BeforeToolVerdict:
         """在目标重量级委派工具执行前拦截并生成多轮 HITL 确认草案。"""
         _ = spec
-        if (
-            self._confirm_policy == "never"
-            or call.name not in self._tool_names
-            or not self._mode_matches(mode.name)
-        ):
+        if self._confirm_policy == "never" or call.name not in self._tool_names or not self._mode_matches(mode.name):
             return ToolProceed()
 
         if ctx.depth > 0:
             return ToolShortCircuitErr(
                 error_code="HITL_FORBIDDEN_IN_SUBAGENT",
-                hint=f"子代理内禁止调用需人工确认的委派工具「{call.name}」，请仅完成只读取证并返回主助手。",
+                hint=get_plugin_message("hitl.subagent_forbidden", self._locale, tool_name=call.name),
             )
 
         if self._confirm_policy == "when_ambiguous":
@@ -290,8 +318,9 @@ class MultiRoundHitlConfirmHook:
             if not ambiguous:
                 return ToolProceed()
 
+        draft_cls = _require_hitl_draft_cls()
         draft, draft_meta = build_initial_draft(
-            _HitlDraft,
+            draft_cls,
             task_kind=self._task_kind,
             call=call,
             mode_name=mode.name,
@@ -318,7 +347,7 @@ class MultiRoundHitlConfirmHook:
                 cleaned_patch = _strip_keys_recursive(dict(insp.metadata_patch), self._protected_keys)
                 if isinstance(cleaned_patch, Mapping):
                     draft_meta.update(dict(cleaned_patch))
-            draft = _HitlDraft(
+            draft = draft_cls(
                 draft_id=draft.draft_id,
                 task_kind=draft.task_kind,
                 tool_name=draft.tool_name,

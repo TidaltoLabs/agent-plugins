@@ -20,6 +20,7 @@ from tidaltolabs.agent_core.hooks import (
 )
 from tidaltolabs.agent_protocol import HitlRequestPayload
 
+from tidaltolabs.agent_plugins._i18n import get_plugin_message, resolve_plugin_locale
 from tidaltolabs.agent_plugins._sanitize import _expand_protected_keys, _strip_keys_recursive, strip_protected_dict_keys
 from tidaltolabs.agent_plugins.hitl_config import (
     HitlResolutionVerification,
@@ -40,6 +41,10 @@ _MAX_REVISIONS_MSG_TMPL = (
     "已达到最大修订轮次上限（{max_revisions} 轮），无法继续修订。"
     "请基于当前确认卡直接点击「确认」执行（勿再填写修改意见），或点击「取消」重新发起。"
 )
+
+
+def _hook_locale(hook: Any) -> str:
+    return resolve_plugin_locale(getattr(hook, "_locale", None), default="zh")
 
 
 async def cleanup_orphan_draft(draft_store: HitlDraftStore, draft_id: str) -> None:
@@ -170,12 +175,12 @@ async def _reconcile_pause_verdict(
     target_id = pause_verdict.request.request_id
     if target_id == request_id:
         if not await _is_same_draft_still_valid(hook, request_id, current, mode_name, ctx):
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", _hook_locale(hook)))
     else:
         orphan_id = target_id if (target_id and target_id != request_id) else None
         consumed = await _consume_or_cleanup_orphan(hook, request_id, orphan_id, mode_name, ctx)
         if consumed is None:
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", _hook_locale(hook)))
     if clear_prev_extra:
         ctx.extras.pop(hook._prev_draft_extra_key(), None)
     exhausted = bool((pause_verdict.request.metadata or {}).get("revisionsExhausted"))
@@ -204,10 +209,14 @@ async def handle_revise_flow(
             or current.task_kind != hook._task_kind
             or not hook._owner_matches(current, mode.name, ctx)
         ):
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", _hook_locale(hook)))
         if current.round_num >= current.max_revisions:
             return RouteDirectAnswer(
-                content=_MAX_REVISIONS_MSG_TMPL.format(max_revisions=current.max_revisions)
+                content=get_plugin_message(
+                    "hitl.max_revisions_msg",
+                    _hook_locale(hook),
+                    max_revisions=current.max_revisions,
+                )
             )
         next_round = current.round_num + 1
         if hook._on_revise is not None:
@@ -227,7 +236,7 @@ async def handle_revise_flow(
                     )
                 consumed = await _consume_or_cleanup_orphan(hook, request_id, None, mode.name, ctx)
                 if consumed is None:
-                    return RouteDirectAnswer(content=_CONSUMED_MSG)
+                    return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", _hook_locale(hook)))
                 ctx.extras.pop(hook._prev_draft_extra_key(), None)
                 revise_out: RouteVerdict = revise_verdict
                 return revise_out
@@ -240,10 +249,18 @@ async def handle_revise_flow(
             mode=mode.name,
         )
         if consumed_draft is None:
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", _hook_locale(hook)))
         ctx.extras[hook._prev_draft_extra_key()] = consumed_draft
         return RouteContinue(
-            user_directives=[_build_revise_directive(consumed_draft, sanitized_values, custom_text, next_round)]
+            user_directives=[
+                _build_revise_directive(
+                    consumed_draft,
+                    sanitized_values,
+                    custom_text,
+                    next_round,
+                    locale=_hook_locale(hook),
+                )
+            ]
         )
 
 
@@ -259,6 +276,7 @@ async def handle_cancel_or_confirm_flow(
 ) -> RouteVerdict:
     """按草案锁串行处理 `cancel` 销毁与 `confirm` 零 LLM 推理直通发车。"""
     async with hook._draft_locks.acquire(request_id):
+        loc = _hook_locale(hook)
         if eff_action == "cancel":
             draft = await hook._draft_store.consume(
                 request_id,
@@ -267,10 +285,12 @@ async def handle_cancel_or_confirm_flow(
                 mode=mode.name,
             )
             if draft is None:
-                return RouteDirectAnswer(content=_CONSUMED_MSG)
+                return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", loc))
             label = draft.title or hook._task_kind
-            suffix = f"（备注：{custom_text}）" if custom_text else ""
-            return RouteDirectAnswer(content=f"已取消「{label}」操作，未提交任何后台任务{suffix}。")
+            suffix = get_plugin_message("hitl.cancel_remark", loc, remark=custom_text) if custom_text else ""
+            return RouteDirectAnswer(
+                content=get_plugin_message("hitl.cancel_msg", loc, label=label, suffix=suffix)
+            )
 
         # confirm 分支先锁内重读并完成载荷构建与前置校验，通过后再 consume()，防止回调抛错或拒绝丢单
         current = await hook._draft_store.get(request_id)
@@ -279,7 +299,7 @@ async def handle_cancel_or_confirm_flow(
             or current.task_kind != hook._task_kind
             or not hook._owner_matches(current, mode.name, ctx)
         ):
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", loc))
 
         user_values = _extract_user_values(payload)
         blocked_keys = _expand_protected_keys(hook._protected_keys | reserved_keys)
@@ -315,7 +335,7 @@ async def handle_cancel_or_confirm_flow(
                         mode=mode.name,
                     )
                     if consumed is None:
-                        return RouteDirectAnswer(content=_CONSUMED_MSG)
+                        return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", loc))
                     base_summary = (
                         guard_verdict.summary_payload
                         if guard_verdict.summary_payload is not None
@@ -343,7 +363,7 @@ async def handle_cancel_or_confirm_flow(
             mode=mode.name,
         )
         if draft is None:
-            return RouteDirectAnswer(content=_CONSUMED_MSG)
+            return RouteDirectAnswer(content=get_plugin_message("hitl.consumed_msg", loc))
 
         if hook._on_confirmed_dispatch is not None:
             hook._on_confirmed_dispatch(draft, dispatch_payload, ctx)
@@ -351,7 +371,7 @@ async def handle_cancel_or_confirm_flow(
         immediate_reply = (
             hook._immediate_reply_builder(draft, dispatch_payload)
             if hook._immediate_reply_builder is not None
-            else f"已按您确认的方案提交「{dispatch_payload['title']}」后台任务，完成后将自动呈现在会话中。"
+            else get_plugin_message("hitl.immediate_reply", loc, title=dispatch_payload["title"])
         )
         public_summary = strip_protected_dict_keys(dispatch_payload, hook._protected_keys)
         return RouteDispatchAsync(

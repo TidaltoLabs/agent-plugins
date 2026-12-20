@@ -183,6 +183,7 @@ def case_result_to_rule_turn(
         tool_results=result.tool_results,
         trace=trace,
         usage=usage,
+        telemetry=dict(result.telemetry) if result.telemetry is not None else None,
     )
 
 

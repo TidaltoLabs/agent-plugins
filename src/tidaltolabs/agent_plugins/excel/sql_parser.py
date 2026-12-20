@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 from tidaltolabs.safe_sql import scan_top_level_order_and_limit
 
@@ -129,20 +130,19 @@ def analyze_plain_select(
     *,
     escape_backslash: bool | None = None,
     dialect: str | SqlDialectAdapter | None = None,
+    sql_profile: Any = None,
 ) -> PlainSelectContext:
     """复用 `safe_sql.iter_sql_tokens` 分析单句顶层 `SELECT` 结构并提取尾部外层 `LIMIT/OFFSET`。
 
-    `escape_backslash` 未显式传入时按 `dialect` 取方言默认值；均未传入时按标准 ANSI（`False`）解析。
+    `escape_backslash` 未显式传入时按 `dialect > sql_profile` 取方言默认值；均未传入时按标准 ANSI（`False`）解析。
     """
-    dialect_name = (
-        resolve_dialect_adapter(dialect).safe_sql_dialect
-        if dialect is not None
-        else "ansi"
-    )
+    dialect_src = dialect if dialect is not None else sql_profile
+    adapter = resolve_dialect_adapter(dialect_src) if dialect_src is not None else None
+    dialect_name = adapter.safe_sql_dialect if adapter is not None else "ansi"
     eff_escape_bs = (
         bool(escape_backslash)
         if escape_backslash is not None
-        else (resolve_dialect_adapter(dialect).escape_backslash if dialect is not None else False)
+        else (adapter.escape_backslash if adapter is not None else False)
     )
     cleaned = _strip_trailing_semicolons(sql, escape_backslash=eff_escape_bs, dialect=dialect_name)
     if not cleaned:
@@ -263,10 +263,18 @@ def prepare_export_sql(
     user_goal: str = "",
     preserve_top_n: bool = False,
     dialect: str | SqlDialectAdapter | None = None,
+    sql_profile: Any = None,
     intent_policy: ExportIntentPolicy | None = None,
 ) -> PreparedExportSql:
     """准备全量导出 SQL：智能保留 Top-N、剥离探查小 LIMIT，对非 PlainSelect 自动补硬上限包裹。"""
-    eff_dialect = dialect if dialect is not None else (intent_policy.dialect if intent_policy else None)
+    if dialect is not None:
+        eff_dialect: Any = dialect
+    elif sql_profile is not None:
+        eff_dialect = sql_profile
+    elif intent_policy is not None:
+        eff_dialect = intent_policy.dialect if intent_policy.dialect is not None else intent_policy.sql_profile
+    else:
+        eff_dialect = None
     adapter = resolve_dialect_adapter(eff_dialect)
     cleaned = _strip_trailing_semicolons(
         sql,

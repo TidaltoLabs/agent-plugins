@@ -10,17 +10,17 @@ from typing import TYPE_CHECKING, Any, Literal
 from tidaltolabs.agent_core import AgentContext
 from tidaltolabs.agent_llm import ChatOptions
 
-from tidaltolabs.agent_plugins.hitl_confirm import (
-    DEFAULT_PROTECTED_ARG_KEYS,
-    AmbiguityDetectorFn,
-    DraftDispatchPayloadFn,
-    DraftEnricherFn,
-    ReviseHandlerFn,
-)
+from tidaltolabs.agent_plugins._sanitize import DEFAULT_PROTECTED_ARG_KEYS
 
 if TYPE_CHECKING:
     from tidaltolabs.agent_runtime.hitl_store import HitlDraftStore
 
+    from tidaltolabs.agent_plugins.hitl_config import (
+        AmbiguityDetectorFn,
+        DraftDispatchPayloadFn,
+        DraftEnricherFn,
+        ReviseHandlerFn,
+    )
     from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient
     from tidaltolabs.agent_plugins.report.hitl import ReportOutlinePlannerFn, ReportPlanHitlSpec
 
@@ -48,6 +48,7 @@ class ReportExecutionConfig:
     fallback_outline_builder: FallbackOutlineBuilderFn | None = None
     stage_timeouts: Mapping[str, float] | None = None
     is_cancelled: Callable[[], Awaitable[bool]] | None = None
+    locale: str | None = None
 
 
 @dataclass(frozen=True)

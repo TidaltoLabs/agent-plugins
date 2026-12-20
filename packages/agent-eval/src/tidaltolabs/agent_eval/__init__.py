@@ -45,6 +45,11 @@ from tidaltolabs.agent_eval.coverage import (
     load_cases_from_yaml_dir,
     scan_branch_calls_ast,
 )
+from tidaltolabs.agent_eval.evidence import (
+    extract_evidence_tables,
+    find_evidence_table,
+    get_evidence_table_meta,
+)
 from tidaltolabs.agent_eval.judge import (
     DEFAULT_JUDGE_DIMENSIONS,
     DEFAULT_JUDGE_SYSTEM_PROMPT,
@@ -63,6 +68,12 @@ from tidaltolabs.agent_eval.metrics import (
     percentile_value,
     render_eval_metrics_markdown,
     summarize_eval_metrics,
+)
+from tidaltolabs.agent_eval.protocol_fixtures import (
+    iter_golden_sse_frames,
+    load_golden_fixtures,
+    load_sse_golden_cases,
+    replay_frames_through_accumulator,
 )
 from tidaltolabs.agent_eval.rules import (
     DEFAULT_META_TOOLS,
@@ -94,7 +105,7 @@ from tidaltolabs.agent_eval.trace import (
     summarize_trace_events,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 
 __all__ = [
     "__version__",
@@ -159,14 +170,21 @@ __all__ = [
     "case_result_to_rule_turn",
     "diff_eval_baselines",
     "extract_case_references",
+    "extract_evidence_tables",
+    "find_evidence_table",
+    "get_evidence_table_meta",
+    "iter_golden_sse_frames",
     "judge_prompt_sha",
     "load_async_eval_cases",
     "load_cases_from_yaml_dir",
+    "load_golden_fixtures",
+    "load_sse_golden_cases",
     "make_agent_llm_judge_call",
     "parse_judge_scores",
     "percentile_value",
     "render_baseline_diff_markdown",
     "render_eval_metrics_markdown",
+    "replay_frames_through_accumulator",
     "scan_branch_calls_ast",
     "suite_report_to_baseline",
     "summarize_eval_metrics",
