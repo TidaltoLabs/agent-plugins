@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0-rc.2] - 2026-12-21
+
+### 版本同步
+- 依 `TidaltoLabs/agent-kit` 全生态严格锁步发版纪律，双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）锁步升版至 `1.2.0rc2`（`v1.2.0-rc.2`）。
+- 单仓内部 `eval`、`all`、`dev` extras 对 `tidaltolabs-agent-eval` 依赖下界同步升至 `>=1.2.0rc2,<2.0`（外部上游暂保持 `>=1.2.0rc1,<2.0` 与 `markdown-kit>=0.8.1,<1.0`）。
+
 ## [1.2.0-rc.1] - 2026-12-20
 
 ### 修复
