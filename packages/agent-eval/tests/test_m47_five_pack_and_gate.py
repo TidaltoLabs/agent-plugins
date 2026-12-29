@@ -298,6 +298,42 @@ async def test_judge_none_not_zero_isolation_and_cache() -> None:
     assert all_ungraded["summary"]["judged_runs"] == 0
     assert all_ungraded["summary"]["ungraded_count"] == 1
 
+    # R08 P1-11 回归：scores 仅含 None / NaN / Inf / bool 时严禁计入 judge_denominator 与 judged_runs
+    for bad_scores in (
+        {"relevance": None},
+        {"relevance": float("nan")},
+        {"relevance": float("inf")},
+        {"relevance": True},
+        {"relevance": None, "clarity": False},
+    ):
+        bad_judge = {
+            "model": "jm",
+            "prompt_version": "v2",
+            "prompt_sha": "js",
+            "self_judged": False,
+            "graded": True,
+            "scores": bad_scores,
+        }
+        b_res = build_eval_baseline([_make_run("c_bad", bad_judge)], suite="s")
+        assert b_res["summary"]["judged_runs"] == 0
+        assert b_res["summary"]["judge_denominator"] == 0
+        assert b_res["summary"]["ungraded_count"] == 1
+        assert "judge" not in b_res["summary"]
+        assert b_res["cases"]["c_bad"]["judge_denominator"] == 0
+        assert b_res["cases"]["c_bad"]["ungraded_count"] == 1
+
+    # R08 P2-4 回归：judge.parse_judge_scores 对 Unicode 上标数字与阿拉伯-印度数字安全拒绝且不崩溃
+    from tidaltolabs.agent_eval.judge import parse_judge_scores
+
+    assert parse_judge_scores('{"relevance":"²","groundedness":4,"clarity":4}') is None
+    assert parse_judge_scores('{"relevance":"٣","groundedness":4,"clarity":4}') is None
+    assert parse_judge_scores('{"relevance":NaN,"groundedness":4,"clarity":4}') is None
+    assert parse_judge_scores('{"relevance":Infinity,"groundedness":4,"clarity":4}') is None
+    assert parse_judge_scores('{"relevance":"4","groundedness":5,"clarity":3}') == (
+        {"relevance": 4, "groundedness": 5, "clarity": 3},
+        "",
+    )
+
 
 @pytest.mark.asyncio
 async def test_blind_comparator_shuffle_flip_and_fallback() -> None:
@@ -403,6 +439,77 @@ def test_leakage_tripwire_and_ignore_fields(tmp_path: Path) -> None:
             extra_markers=("custom_verdict_tok",),
         )
 
+    # 6) R08 P1-09 回归：ignore_fields 不得跳过容器子树或嵌套字符串值
+    with pytest.raises(LeakageError) as container_exc:
+        LeakageTripwire.assert_no_verdict_markers(
+            {"pass_rate": {"expected_answer": "42", "ground_truth": "oracle_secret", "rubric": "hidden"}},
+            ignore_fields=("pass_rate",),
+        )
+    container_markers = {f.marker for f in container_exc.value.findings}
+    assert {"pass_rate", "expected_answer", "ground_truth", "rubric"}.issubset(container_markers)
+    assert "oracle_secret" not in str(container_exc.value)
+
+    with pytest.raises(LeakageError) as nested_val_exc:
+        LeakageTripwire.assert_no_verdict_markers(
+            {"trajectory": [{"tool_output": {"pass_rate": "expected_answer is SECRET_NESTED"}}]},
+            ignore_fields=("pass_rate",),
+        )
+    assert "expected_answer" in {f.marker for f in nested_val_exc.value.findings}
+    assert "SECRET_NESTED" not in str(nested_val_exc.value)
+
+    # 7) R08 P1-09 回归：含点分路径 ignore_fields 豁免键名本身时也不跳过其容器子树
+    with pytest.raises(LeakageError) as dotted_exc:
+        LeakageTripwire.assert_no_verdict_markers(
+            {"report": {"pass_rate": {"expected_answer": "HIDDEN_VAL"}}},
+            ignore_fields=("report.pass_rate",),
+        )
+    assert "expected_answer" in {f.marker for f in dotted_exc.value.findings}
+    assert "HIDDEN_VAL" not in str(dotted_exc.value)
+
+    # 8) R08 P1-09 回归：无点分路径的容器值不豁免键名本身告警
+    with pytest.raises(LeakageError) as scalar_only_exc:
+        LeakageTripwire.assert_no_verdict_markers(
+            {"pass_rate": {"value": 0.9}},
+            ignore_fields=("pass_rate",),
+        )
+    assert "pass_rate" in {f.marker for f in scalar_only_exc.value.findings}
+
+    # 9) R08 P1-09 回归：set/frozenset 容器值同样递归扫描
+    with pytest.raises(LeakageError):
+        LeakageTripwire.assert_no_verdict_markers(
+            {"bag": frozenset({"contains expected_answer"})},
+        )
+
+    # 10) R08 P2-6 回归：camelCase / kebab-case / 下划线前后缀分词规范化
+    for variant in (
+        "expectedAnswer",
+        "expected-answer",
+        "my_ground_truth",
+        "ground_truth_v2",
+        "rubric_score",
+        "goldenAnswer",
+    ):
+        with pytest.raises(LeakageError, match=r"marker="):
+            LeakageTripwire.assert_no_verdict_markers({"k": variant})
+
+    # 11) R08 P2-6 回归：普通不含词元边界的单词不误报；camelCase 键仅在精确匹配 ignore_fields 时放行
+    LeakageTripwire.assert_no_verdict_markers({"note": "unrubricated summary"})
+    camel_line = tmp_path / "camel_safe.txt"
+    camel_line.write_text('{"passRate": 0.9}\n', encoding="utf-8")
+    with pytest.raises(LeakageError):
+        LeakageTripwire.assert_no_verdict_markers(camel_line, ignore_fields=("pass_rate",))
+    LeakageTripwire.assert_no_verdict_markers(camel_line, ignore_fields=("passRate",))
+
+    # 12) R08 P2-6 回归：非 UTF-8 文件不得静默跳过，需产生告警且继续扫描 ASCII 泄密词
+    bad_utf8 = tmp_path / "latin.log"
+    bad_utf8.write_bytes(b"\xff\xfeexpected_answer=SECRET_BYTES\n")
+    with pytest.raises(LeakageError) as undec_exc:
+        LeakageTripwire.assert_no_verdict_markers(bad_utf8)
+    undec_markers = {f.marker for f in undec_exc.value.findings}
+    assert "non_utf8_undecodable" in undec_markers
+    assert "expected_answer" in undec_markers
+    assert "SECRET_BYTES" not in str(undec_exc.value)
+
 
 def test_canonical_trajectory_renderer_and_obs_trunc_guard() -> None:
     """验证 obs_trunc < 10_000 硬报错、TurnSnapshot/EvalTrace 投影语法与显式截断标记。"""
@@ -439,6 +546,14 @@ def test_canonical_trajectory_renderer_and_obs_trunc_guard() -> None:
     tv = EvalTraceView(events=(), tool_sequence=("tool_a",), model_calls=1, node_errors=({"err": "boom"},))
     md_tv = renderer.render(tv)
     assert "[ACTION] tool_a" in md_tv and "[ERROR]" in md_tv
+
+    # R08 P2-6 回归：tool_calls/tool_results 为 str/bytes/bytearray 时不得逐字符拆解；obs_trunc 为只读 property
+    md_str = renderer.render({"case_id": "t1", "tool_calls": "sql", "tool_results": b"res"})
+    assert "[ACTION] s" not in md_str and "[ACTION] q" not in md_str and "[ACTION] l" not in md_str
+    assert "[OBSERVATION]" not in md_str
+
+    with pytest.raises(AttributeError):
+        renderer.obs_trunc = 100  # type: ignore[misc]
 
 
 def test_three_set_gate_blocks_regression_and_overfit() -> None:
@@ -501,6 +616,87 @@ def test_three_set_gate_blocks_regression_and_overfit() -> None:
         candidate_holdout=EvalSetSummary("holdout", 0.8, 5),
     )
     assert v_tgt.passed
+
+    # R08 P1-10 回归：拒绝非有限容差/目标、非法样本下限、空基线与回归集缩水
+    for bad_cfg_kwargs in (
+        {"regression_tolerance": float("inf")},
+        {"holdout_tolerance": float("inf")},
+        {"regression_tolerance": float("nan")},
+        {"diag_min_delta": float("inf")},
+        {"diag_min_delta": True},
+        {"regression_tolerance": True},
+        {"holdout_tolerance": False},
+        {"diag_target": float("nan")},
+        {"diag_target": True},
+        {"min_diag_samples": 0},
+        {"min_diag_samples": True},
+        {"min_regression_samples": 0},
+        {"min_regression_samples": False},
+        {"min_holdout_samples": True},
+        {"allow_regression_subset": "yes"},
+    ):
+        with pytest.raises(ValueError):
+            ThreeSetGateConfig(**bad_cfg_kwargs)  # type: ignore[arg-type]
+
+    # 回归集 100 -> 1 缩水默认阻断
+    v_shrink = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", 0.5, 10),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 100),
+        candidate_regression=EvalSetSummary("regression", 1.0, 1),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert not v_shrink.passed and v_shrink.status == "reject_regression"
+    assert v_shrink.checks["regression_coverage"] is False
+
+    # 显式 allow_regression_subset=True 时允许子集对比
+    subset_gate = ThreeSetGate(ThreeSetGateConfig(min_holdout_samples=10, allow_regression_subset=True))
+    v_subset = subset_gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", 0.5, 10),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 100),
+        candidate_regression=EvalSetSummary("regression", 1.0, 1),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert v_subset.passed and v_subset.checks["regression_coverage"] is True
+
+    # 空基线 (0.0, 0) 自动阻断（diag 与 regression 均拦）
+    v_empty_reg = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", 0.5, 10),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.0, 0),
+        candidate_regression=EvalSetSummary("regression", 0.5, 2),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert not v_empty_reg.passed and v_empty_reg.status == "reject_small_sample"
+    assert v_empty_reg.checks["regression_sample_size"] is False
+
+    v_empty_diag = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", 0.0, 0),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 10),
+        candidate_regression=EvalSetSummary("regression", 0.9, 10),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert not v_empty_diag.passed and v_empty_diag.status == "reject_small_sample"
+    assert v_empty_diag.checks["diag_sample_size"] is False
+
+    # 绕过 EvalSetSummary.__post_init__ 注入 NaN/Inf/bool 仍被 evaluate 拒绝
+    tampered = EvalSetSummary("diag", 0.5, 10)
+    object.__setattr__(tampered, "pass_rate", float("nan"))
+    with pytest.raises(ValueError, match="有限"):
+        gate.evaluate(
+            baseline_diag=tampered,
+            candidate_diag=EvalSetSummary("diag", 0.8, 10),
+            baseline_regression=EvalSetSummary("regression", 0.9, 10),
+            candidate_regression=EvalSetSummary("regression", 0.9, 10),
+            baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+            candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+        )
 
 
 @pytest.mark.asyncio

@@ -64,6 +64,39 @@ def test_build_and_export_tools_manifest_from_registry_and_app(tmp_path: Path) -
     assert parsed["toolCount"] == 2
     assert parsed["tools"][0]["name"] == "alpha_query"
 
+    # R08 P2-8 回归：不同字典插入顺序导出字节级完全一致（sort_keys=True）
+    reg_a = SimpleNamespace(
+        list_all_specs=lambda: [
+            SimpleNamespace(
+                name="t1",
+                description="d",
+                parameters_schema={"z": 1, "a": 2},
+                risk_level=_FakeRisk.READ,
+                pack="core",
+                stage="",
+                modes=frozenset(),
+            )
+        ]
+    )
+    reg_b = SimpleNamespace(
+        list_all_specs=lambda: [
+            SimpleNamespace(
+                name="t1",
+                description="d",
+                parameters_schema={"a": 2, "z": 1},
+                risk_level=_FakeRisk.READ,
+                pack="core",
+                stage="",
+                modes=frozenset(),
+            )
+        ]
+    )
+    out_a = tmp_path / "a.json"
+    out_b = tmp_path / "b.json"
+    export_tools_manifest(reg_a, out_a, metadata={"k2": 2, "k1": 1})
+    export_tools_manifest(reg_b, out_b, metadata={"k1": 1, "k2": 2})
+    assert out_a.read_bytes() == out_b.read_bytes()
+
     with pytest.raises(TypeError):
         build_tools_manifest(object())  # type: ignore[arg-type]
 

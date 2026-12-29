@@ -56,6 +56,36 @@ class EvalSetSummary:
         return cls(name=name, pass_rate=rate, sample_size=cases, passed_count=passed)
 
 
+def _validate_finite_number(name: str, value: Any, *, non_negative: bool = False) -> float:
+    """校验配置数值非布尔、为有限实数（可选要求非负）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为有限实数：{value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} 必须为有限数值：{value!r}")
+    if non_negative and num < 0.0:
+        raise ValueError(f"{name} 不得为负数：{value!r}")
+    return num
+
+
+def _validate_positive_int(name: str, value: Any) -> int:
+    """校验样本量下限非布尔且为 >= 1 的整数。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} 必须为 >= 1 的整数：{value!r}")
+    return value
+
+
+def _validate_eval_summary(role: str, summary: EvalSetSummary) -> None:
+    """二次校验评估集汇总的得分与样本量合法性（防绕过 `__post_init__` 注入非有限值）。"""
+    if isinstance(summary.pass_rate, bool) or not isinstance(summary.pass_rate, (int, float)):
+        raise ValueError(f"{role}（{summary.name!r}）的 pass_rate 必须为数值：{summary.pass_rate!r}")
+    rate = float(summary.pass_rate)
+    if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
+        raise ValueError(f"{role}（{summary.name!r}）的 pass_rate 必须在 [0.0, 1.0] 的有限区间内：{rate!r}")
+    if isinstance(summary.sample_size, bool) or not isinstance(summary.sample_size, int) or summary.sample_size < 0:
+        raise ValueError(f"{role}（{summary.name!r}）的 sample_size 必须为非负整数：{summary.sample_size!r}")
+
+
 @dataclass(frozen=True)
 class ThreeSetGateConfig:
     """三集防过拟合门禁阈值与样本量下限配置。"""
@@ -68,16 +98,34 @@ class ThreeSetGateConfig:
     min_diag_samples: int = 1
     min_regression_samples: int = 1
     min_holdout_samples: int = 10
+    allow_regression_subset: bool = False
 
     def __post_init__(self) -> None:
-        if self.regression_tolerance < 0.0:
-            raise ValueError("regression_tolerance 不得为负数")
-        if self.holdout_tolerance < 0.0:
-            raise ValueError("holdout_tolerance 不得为负数")
-        if self.diag_target is not None and not (0.0 <= self.diag_target <= 1.0):
-            raise ValueError("diag_target 必须在 [0.0, 1.0] 内")
-        if self.min_holdout_samples < 1:
-            raise ValueError("min_holdout_samples 必须 >= 1")
+        object.__setattr__(
+            self,
+            "regression_tolerance",
+            _validate_finite_number("regression_tolerance", self.regression_tolerance, non_negative=True),
+        )
+        object.__setattr__(
+            self,
+            "holdout_tolerance",
+            _validate_finite_number("holdout_tolerance", self.holdout_tolerance, non_negative=True),
+        )
+        object.__setattr__(
+            self,
+            "diag_min_delta",
+            _validate_finite_number("diag_min_delta", self.diag_min_delta, non_negative=False),
+        )
+        if self.diag_target is not None:
+            target = _validate_finite_number("diag_target", self.diag_target, non_negative=True)
+            if target > 1.0:
+                raise ValueError("diag_target 必须在 [0.0, 1.0] 内")
+            object.__setattr__(self, "diag_target", target)
+        _validate_positive_int("min_diag_samples", self.min_diag_samples)
+        _validate_positive_int("min_regression_samples", self.min_regression_samples)
+        _validate_positive_int("min_holdout_samples", self.min_holdout_samples)
+        if not isinstance(self.allow_regression_subset, bool):
+            raise ValueError(f"allow_regression_subset 必须为布尔值：{self.allow_regression_subset!r}")
 
 
 @dataclass(frozen=True)
@@ -138,6 +186,16 @@ class ThreeSetGate:
         candidate_holdout: EvalSetSummary,
     ) -> ThreeSetGateVerdict:
         """综合对比基线与候选在三集上的表现并返回结构化 `ThreeSetGateVerdict`。"""
+        for role, item in (
+            ("baseline_diag", baseline_diag),
+            ("candidate_diag", candidate_diag),
+            ("baseline_regression", baseline_regression),
+            ("candidate_regression", candidate_regression),
+            ("baseline_holdout", baseline_holdout),
+            ("candidate_holdout", candidate_holdout),
+        ):
+            _validate_eval_summary(role, item)
+
         cfg = self.config
         diag_delta = round(candidate_diag.pass_rate - baseline_diag.pass_rate, 6)
         reg_delta = round(candidate_regression.pass_rate - baseline_regression.pass_rate, 6)
@@ -146,18 +204,30 @@ class ThreeSetGate:
         reasons: list[str] = []
         failed_kinds: list[str] = []
 
-        # 样本量下限校验（防小样本噪声）
-        diag_sample_ok = candidate_diag.sample_size >= cfg.min_diag_samples
-        reg_sample_ok = candidate_regression.sample_size >= cfg.min_regression_samples
+        # 样本量下限校验（防小样本噪声与空基线绕过）
+        diag_sample_ok = (
+            baseline_diag.sample_size >= cfg.min_diag_samples
+            and candidate_diag.sample_size >= cfg.min_diag_samples
+        )
+        reg_sample_ok = (
+            baseline_regression.sample_size >= cfg.min_regression_samples
+            and candidate_regression.sample_size >= cfg.min_regression_samples
+        )
         hold_sample_ok = (
             candidate_holdout.sample_size >= cfg.min_holdout_samples
             and baseline_holdout.sample_size >= cfg.min_holdout_samples
         )
         if not diag_sample_ok:
-            reasons.append(f"diag 样本量不足：{candidate_diag.sample_size} < {cfg.min_diag_samples}")
+            reasons.append(
+                f"diag 样本量不足：baseline={baseline_diag.sample_size}, "
+                f"candidate={candidate_diag.sample_size}, 下限={cfg.min_diag_samples}"
+            )
             failed_kinds.append("small_sample")
         if not reg_sample_ok:
-            reasons.append(f"regression 样本量不足：{candidate_regression.sample_size} < {cfg.min_regression_samples}")
+            reasons.append(
+                f"regression 样本量不足：baseline={baseline_regression.sample_size}, "
+                f"candidate={candidate_regression.sample_size}, 下限={cfg.min_regression_samples}"
+            )
             failed_kinds.append("small_sample")
         if not hold_sample_ok:
             reasons.append(
@@ -166,6 +236,18 @@ class ThreeSetGate:
                 f"下限={cfg.min_holdout_samples}"
             )
             failed_kinds.append("small_sample")
+
+        # 回归集防缩水校验（默认禁止子集对比绕过全量回归）
+        reg_coverage_ok = cfg.allow_regression_subset or (
+            candidate_regression.sample_size >= baseline_regression.sample_size
+        )
+        if not reg_coverage_ok:
+            reasons.append(
+                f"regression 样本量较基线缩水：baseline={baseline_regression.sample_size}, "
+                f"candidate={candidate_regression.sample_size}"
+                "（如确需子集对比请显式开启 allow_regression_subset=True）"
+            )
+            failed_kinds.append("regression")
 
         # 1) diag：达标或提升
         if cfg.diag_target is not None:
@@ -236,6 +318,7 @@ class ThreeSetGate:
                 "holdout": hold_ok,
                 "diag_sample_size": diag_sample_ok,
                 "regression_sample_size": reg_sample_ok,
+                "regression_coverage": reg_coverage_ok,
                 "holdout_sample_size": hold_sample_ok,
             },
             deltas={

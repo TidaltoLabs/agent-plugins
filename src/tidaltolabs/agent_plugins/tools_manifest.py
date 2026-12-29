@@ -113,7 +113,7 @@ def export_tools_manifest(
     manifest = build_tools_manifest(source, schema_version=schema_version, metadata=metadata)
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(manifest, ensure_ascii=False, indent=indent) + "\n"
+    rendered = json.dumps(manifest, ensure_ascii=False, indent=indent, sort_keys=True) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(

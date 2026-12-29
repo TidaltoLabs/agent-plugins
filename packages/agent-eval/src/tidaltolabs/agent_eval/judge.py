@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -44,9 +45,17 @@ def judge_prompt_sha(
 def _as_score(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, str) and value.strip().isdigit():
-        value = int(value.strip())
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not (stripped.isascii() and stripped.isdigit()):
+            return None
+        try:
+            value = int(stripped)
+        except ValueError:
+            return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
         value = int(value)
     if isinstance(value, int) and 1 <= value <= 5:
         return value

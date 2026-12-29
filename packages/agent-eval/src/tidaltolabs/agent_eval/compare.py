@@ -47,13 +47,15 @@ def _detect_cache_suspects(runs: Sequence[Mapping[str, Any]], *, suspect_seconds
 
 
 def _is_graded_judge(judge_obj: Any) -> bool:
-    """判定评审记录是否有效已评（严守 `None != 0`：graded=False 或无有效分数均不算已评）。"""
+    """判定评审记录是否有效已评（严守 `None != 0`：需至少存在 1 个有限实数维度才算已评）。"""
     if not isinstance(judge_obj, Mapping):
         return False
     if judge_obj.get("graded") is False or judge_obj.get("error") is not None:
         return False
     scores = judge_obj.get("scores")
-    return isinstance(scores, Mapping) and len(scores) > 0
+    if not isinstance(scores, Mapping) or len(scores) == 0:
+        return False
+    return any(_valid_numeric_scores(scores, dim) is not None for dim in scores)
 
 
 def _valid_numeric_scores(scores: Mapping[str, Any], dim: str) -> float | None:

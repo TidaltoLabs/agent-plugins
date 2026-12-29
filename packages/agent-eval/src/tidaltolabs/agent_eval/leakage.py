@@ -65,12 +65,91 @@ class LeakageError(AssertionError):
         super().__init__(f"{head}\n{summary}{more}")
 
 
-def _compile_marker_pattern(markers: Sequence[str]) -> re.Pattern[str] | None:
+_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|[^A-Za-z0-9]|$)|[A-Z]?[a-z]+|\d+")
+_CONNECTOR_CHARS = frozenset({"_", "-"})
+_CONTAINER_TYPES = (Mapping, list, tuple, set, frozenset)
+_NON_IDENT_MARKER_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _split_ident_tokens(text: str) -> list[tuple[int, int, str]]:
+    """按 camelCase / PascalCase / snake_case / kebab-case 切分标识符词元（保留字符偏移）。"""
+    return [(m.start(), m.end(), m.group(0).lower()) for m in _TOKEN_RE.finditer(text)]
+
+
+@dataclass(frozen=True)
+class _CompiledMarkers:
+    """编译后的裁决标记匹配器：支持分词归一化序列与非标识符字面量双轨扫描。"""
+
+    token_sequences: tuple[tuple[str, tuple[str, ...]], ...]
+    literal_pattern: re.Pattern[str] | None
+
+    def iter_matches(self, text: str) -> list[tuple[str, int, int]]:
+        """返回文本中全部命中的 `(规范化标记名, 起始偏移, 结束偏移)` 列表（按偏移升序且去重）。"""
+        hits: list[tuple[int, int, str]] = []
+        seen_spans: set[tuple[int, int, str]] = set()
+
+        if self.token_sequences:
+            tokens = _split_ident_tokens(text)
+            n = len(tokens)
+            for idx in range(n):
+                for raw_marker, seq in self.token_sequences:
+                    k = len(seq)
+                    if idx + k > n:
+                        continue
+                    # 连续词元匹配，且相邻词元之间仅允许空串（camelCase）或 `_`/`-` 连接符
+                    matched = True
+                    for offset in range(k):
+                        if tokens[idx + offset][2] != seq[offset]:
+                            matched = False
+                            break
+                        if offset > 0:
+                            gap = text[tokens[idx + offset - 1][1] : tokens[idx + offset][0]]
+                            if gap and gap not in _CONNECTOR_CHARS:
+                                matched = False
+                                break
+                    if not matched:
+                        continue
+                    start_pos = tokens[idx][0]
+                    end_pos = tokens[idx + k - 1][1]
+                    span_key = (start_pos, end_pos, raw_marker)
+                    if span_key not in seen_spans:
+                        seen_spans.add(span_key)
+                        hits.append((start_pos, end_pos, raw_marker))
+
+        if self.literal_pattern is not None:
+            for match in self.literal_pattern.finditer(text):
+                marker = match.group(0).lower()
+                span_key = (match.start(), match.end(), marker)
+                if span_key not in seen_spans:
+                    seen_spans.add(span_key)
+                    hits.append((match.start(), match.end(), marker))
+
+        hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [(marker, start_pos, end_pos) for start_pos, end_pos, marker in hits]
+
+
+def _compile_marker_matcher(markers: Sequence[str]) -> _CompiledMarkers | None:
     cleaned = sorted({str(m).strip() for m in markers if str(m).strip()}, key=len, reverse=True)
     if not cleaned:
         return None
-    joined = "|".join(re.escape(m) for m in cleaned)
-    return re.compile(rf"(?<![A-Za-z0-9_])(?:{joined})(?![A-Za-z0-9_])", re.IGNORECASE)
+    token_seqs: list[tuple[str, tuple[str, ...]]] = []
+    literal_markers: list[str] = []
+    for raw in cleaned:
+        if _NON_IDENT_MARKER_RE.search(raw):
+            literal_markers.append(raw)
+            continue
+        toks = tuple(t for _, _, t in _split_ident_tokens(raw))
+        if toks:
+            token_seqs.append((raw.lower(), toks))
+        else:
+            literal_markers.append(raw)
+    literal_pattern: re.Pattern[str] | None = None
+    if literal_markers:
+        joined = "|".join(re.escape(m) for m in literal_markers)
+        literal_pattern = re.compile(rf"(?<![A-Za-z0-9_])(?:{joined})(?![A-Za-z0-9_])", re.IGNORECASE)
+    if not token_seqs and literal_pattern is None:
+        return None
+    return _CompiledMarkers(token_sequences=tuple(token_seqs), literal_pattern=literal_pattern)
 
 
 def _match_glob(rel_posix: str, filename: str, pattern: str) -> bool:
@@ -89,11 +168,48 @@ def _match_glob(rel_posix: str, filename: str, pattern: str) -> bool:
     return False
 
 
-def _is_ignored_field(key: str, field_path: str, ignore_set: frozenset[str]) -> bool:
-    """精确放行宿主声明的合法业务键（支持键名或完整点分路径，如 `metrics.pass_rate`）。"""
+def _is_ignored_key_for_value(
+    key: str,
+    field_path: str,
+    val: Any,
+    ignore_set: frozenset[str],
+    *,
+    is_container: bool | None = None,
+) -> bool:
+    """判定键名本身是否可被 `ignore_fields` 豁免（绝不豁免子树扫描）。
+
+    - 含 `.` 的项按精确点分路径 `field_path` 匹配（仍会递归扫描 `val` 子树）；
+    - 无 `.` 的项仅在 `val` 为标量（非容器）时豁免键名告警，其字符串值正文仍必须扫描。
+    """
     if not ignore_set:
         return False
-    return key in ignore_set or field_path in ignore_set
+    # 含 `.` 的精确点分路径仅豁免键名本身（仍会递归扫描 val 子树）
+    if "." in field_path and field_path in ignore_set:
+        return True
+    # 无 `.` 的裸键名无论位于顶层还是嵌套层，均仅在 val 为标量时豁免键名告警
+    if "." not in key and key in ignore_set:
+        container_flag = isinstance(val, _CONTAINER_TYPES) if is_container is None else is_container
+        return not container_flag
+    return False
+
+
+def _is_plain_ignored_line_key(
+    tok: str,
+    after_text: str,
+    plain_ignore_lower: frozenset[str],
+) -> bool:
+    """纯文本行扫描时仅放行无点分路径的合法标量键名（紧跟键值分隔符且非容器起始）。"""
+    if tok.lower() not in plain_ignore_lower:
+        return False
+    after = after_text.lstrip()
+    for sep in ('":', "':", ":", "="):
+        if after.startswith(sep):
+            val_prefix = after[len(sep) :].lstrip()
+            # 值若为容器（对象/数组），绝不豁免键名告警
+            if val_prefix.startswith(("{", "[")):
+                return False
+            return True
+    return False
 
 
 def _scan_text_line_markers(
@@ -101,25 +217,27 @@ def _scan_text_line_markers(
     *,
     location: str,
     line_no: int,
-    pattern: re.Pattern[str],
+    matcher: _CompiledMarkers,
     ignore_set: frozenset[str],
     findings: list[LeakageFinding],
 ) -> None:
-    """扫描单行文本中的标记词；对形如 `"<ignored>":` 或 `<ignored>:` 的键仅跳过该键词元本身。"""
-    for match in pattern.finditer(line_text):
-        tok = match.group(0)
-        if tok in ignore_set or tok.lower() in {x.lower() for x in ignore_set}:
-            # 仅当该词元紧跟键值分隔符（JSON/YAML/赋值）时按合法业务键放行
-            after = line_text[match.end() :].lstrip()
-            if after.startswith(('":', "':", ":", "=")):
-                continue
+    """扫描单行文本中的标记词；对形如 `"<ignored>": <scalar>` 的键仅跳过该键词元本身。"""
+    plain_ignore_lower = frozenset(x.lower() for x in ignore_set if "." not in x)
+    for marker, offset, end_offset in matcher.iter_matches(line_text):
+        # 仅当匹配范围精确对应键词元本身（如 `"pass_rate": 0.9`）时检查是否豁免
+        if plain_ignore_lower and _is_plain_ignored_line_key(
+            line_text[offset:end_offset],
+            line_text[end_offset:],
+            plain_ignore_lower,
+        ):
+            continue
         findings.append(
             LeakageFinding(
                 kind="marker",
                 location=location,
-                marker=tok.lower(),
+                marker=marker,
                 line=line_no,
-                offset=match.start(),
+                offset=offset,
                 value_len=len(line_text),
             )
         )
@@ -130,54 +248,57 @@ def _scan_structured_tree(
     *,
     location: str,
     field_path: str,
-    pattern: re.Pattern[str],
+    matcher: _CompiledMarkers,
     ignore_set: frozenset[str],
     findings: list[LeakageFinding],
 ) -> None:
-    """递归扫描内存字典/列表结构中的键名与字符串值，严格执行 `ignore_fields` 精确放行。"""
+    """递归扫描内存字典/列表/集合结构中的键名与字符串值。
+
+    命中 `ignore_fields` 时仅豁免键名本身告警，严禁 `continue` 跳过递归扫描 `val` 子树或字符串值。
+    """
     if isinstance(node, Mapping):
         for raw_key, val in node.items():
             key = str(raw_key)
             next_path = f"{field_path}.{key}" if field_path else key
-            if _is_ignored_field(key, next_path, ignore_set):
-                continue
-            for match in pattern.finditer(key):
-                findings.append(
-                    LeakageFinding(
-                        kind="marker",
-                        location=location,
-                        marker=match.group(0).lower(),
-                        offset=match.start(),
-                        field_path=next_path,
+            if not _is_ignored_key_for_value(key, next_path, val, ignore_set):
+                for marker, offset, _end_offset in matcher.iter_matches(key):
+                    findings.append(
+                        LeakageFinding(
+                            kind="marker",
+                            location=location,
+                            marker=marker,
+                            offset=offset,
+                            field_path=next_path,
+                        )
                     )
-                )
+            # 无论键名是否豁免，始终递归扫描值（含嵌套容器与字符串值正文）
             _scan_structured_tree(
                 val,
                 location=location,
                 field_path=next_path,
-                pattern=pattern,
+                matcher=matcher,
                 ignore_set=ignore_set,
                 findings=findings,
             )
-    elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
+    elif isinstance(node, (Sequence, set, frozenset)) and not isinstance(node, (str, bytes, bytearray)):
         for idx, item in enumerate(node):
             next_path = f"{field_path}[{idx}]"
             _scan_structured_tree(
                 item,
                 location=location,
                 field_path=next_path,
-                pattern=pattern,
+                matcher=matcher,
                 ignore_set=ignore_set,
                 findings=findings,
             )
     elif isinstance(node, str):
-        for match in pattern.finditer(node):
+        for marker, offset, _end_offset in matcher.iter_matches(node):
             findings.append(
                 LeakageFinding(
                     kind="marker",
                     location=location,
-                    marker=match.group(0).lower(),
-                    offset=match.start(),
+                    marker=marker,
+                    offset=offset,
                     field_path=field_path or "$",
                     value_len=len(node),
                 )
@@ -243,8 +364,8 @@ class LeakageTripwire:
         支持宿主通过 `ignore_fields` 仅放行特定合法业务键（如 BI 报表的 `"pass_rate"`），
         不会关闭其余字段或其他标记词扫描。
         """
-        pattern = _compile_marker_pattern((*base_markers, *extra_markers))
-        if pattern is None:
+        matcher = _compile_marker_matcher((*base_markers, *extra_markers))
+        if matcher is None:
             return
         ignore_set = frozenset(str(f).strip() for f in ignore_fields if str(f).strip())
         findings: list[LeakageFinding] = []
@@ -254,7 +375,7 @@ class LeakageTripwire:
                 tree_or_dir,
                 location="<memory>",
                 field_path="",
-                pattern=pattern,
+                matcher=matcher,
                 ignore_set=ignore_set,
                 findings=findings,
             )
@@ -263,7 +384,7 @@ class LeakageTripwire:
                 list(tree_or_dir),
                 location="<memory>",
                 field_path="",
-                pattern=pattern,
+                matcher=matcher,
                 ignore_set=ignore_set,
                 findings=findings,
             )
@@ -277,7 +398,24 @@ class LeakageTripwire:
                 rel = fp.relative_to(base_dir).as_posix()
                 try:
                     raw_text = fp.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
+                except UnicodeDecodeError:
+                    # 非 UTF-8 文件绝不静默跳过：追加不可解码告警并用 latin-1 保留 ASCII 继续扫描
+                    try:
+                        raw_bytes = fp.read_bytes()
+                    except OSError:
+                        findings.append(LeakageFinding(kind="path", location=rel, marker="unreadable_file"))
+                        continue
+                    findings.append(
+                        LeakageFinding(
+                            kind="marker",
+                            location=rel,
+                            marker="non_utf8_undecodable",
+                            value_len=len(raw_bytes),
+                        )
+                    )
+                    raw_text = raw_bytes.decode("latin-1")
+                except OSError:
+                    findings.append(LeakageFinding(kind="path", location=rel, marker="unreadable_file"))
                     continue
 
                 suffix = fp.suffix.lower()
@@ -291,7 +429,7 @@ class LeakageTripwire:
                             doc,
                             location=rel,
                             field_path="",
-                            pattern=pattern,
+                            matcher=matcher,
                             ignore_set=ignore_set,
                             findings=findings,
                         )
@@ -308,7 +446,7 @@ class LeakageTripwire:
                             doc,
                             location=rel,
                             field_path="",
-                            pattern=pattern,
+                            matcher=matcher,
                             ignore_set=ignore_set,
                             findings=findings,
                         )
@@ -327,7 +465,7 @@ class LeakageTripwire:
                                 doc,
                                 location=f"{rel}:{line_no}",
                                 field_path="",
-                                pattern=pattern,
+                                matcher=matcher,
                                 ignore_set=ignore_set,
                                 findings=findings,
                             )
@@ -336,7 +474,7 @@ class LeakageTripwire:
                                 line_text,
                                 location=rel,
                                 line_no=line_no,
-                                pattern=pattern,
+                                matcher=matcher,
                                 ignore_set=ignore_set,
                                 findings=findings,
                             )
@@ -347,7 +485,7 @@ class LeakageTripwire:
                         line_text,
                         location=rel,
                         line_no=line_no,
-                        pattern=pattern,
+                        matcher=matcher,
                         ignore_set=ignore_set,
                         findings=findings,
                     )

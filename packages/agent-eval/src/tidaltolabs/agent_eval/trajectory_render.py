@@ -47,14 +47,19 @@ class CanonicalTrajectoryRenderer:
             raise ValueError(
                 f"obs_trunc 必须 >= {MIN_OBS_TRUNC}（防止下游分析器将截断误判为求解器故障），实际：{obs_trunc}"
             )
-        self.obs_trunc = obs_trunc
+        self._obs_trunc = obs_trunc
+
+    @property
+    def obs_trunc(self) -> int:
+        """只读观测截断字符上限（初始化时强制 >= `MIN_OBS_TRUNC`）。"""
+        return self._obs_trunc
 
     def truncate_observation(self, text: str) -> str:
         """按 `obs_trunc` 截断观测文本，并追加显式 render truncation 标记。"""
-        if len(text) <= self.obs_trunc:
+        if len(text) <= self._obs_trunc:
             return text
-        omitted = len(text) - self.obs_trunc
-        return f"{text[:self.obs_trunc]}…(+{omitted} chars — render truncation)"
+        omitted = len(text) - self._obs_trunc
+        return f"{text[:self._obs_trunc]}…(+{omitted} chars — render truncation)"
 
     def render_action(self, name: str, args: Any = None) -> str:
         """渲染标准 `[ACTION]` 块。"""
@@ -96,7 +101,7 @@ class CanonicalTrajectoryRenderer:
 
         # 1) TurnSnapshot / dict 形态的 steps
         steps = _get_attr_or_key(source, "steps")
-        if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)):
+        if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes, bytearray)):
             for step in steps:
                 tool_name = str(_get_attr_or_key(step, "tool_name", "toolName", "title", default="unknown_tool"))
                 args = _get_attr_or_key(step, "args_summary", "argsSummary", "args")
@@ -114,8 +119,16 @@ class CanonicalTrajectoryRenderer:
             # 2) EvalCaseResult / RuleTurnResult / EvalTraceView 形态
             tool_calls = _get_attr_or_key(source, "tool_calls", "toolCalls") or ()
             tool_results = _get_attr_or_key(source, "tool_results", "toolResults") or ()
-            call_list = list(tool_calls) if isinstance(tool_calls, Sequence) else []
-            res_list = list(tool_results) if isinstance(tool_results, Sequence) else []
+            call_list = (
+                list(tool_calls)
+                if isinstance(tool_calls, Sequence) and not isinstance(tool_calls, (str, bytes, bytearray))
+                else []
+            )
+            res_list = (
+                list(tool_results)
+                if isinstance(tool_results, Sequence) and not isinstance(tool_results, (str, bytes, bytearray))
+                else []
+            )
             max_len = max(len(call_list), len(res_list))
             for idx in range(max_len):
                 if idx < len(call_list):
@@ -146,12 +159,13 @@ class CanonicalTrajectoryRenderer:
             # 3) 兼容仅含 tool_sequence 的 EvalTraceView
             if not call_list and not res_list:
                 tool_seq = _get_attr_or_key(source, "tool_sequence", "toolSequence") or ()
-                for t_name in tool_seq:
-                    body_blocks.append(self.render_action(str(t_name)))
+                if isinstance(tool_seq, Sequence) and not isinstance(tool_seq, (str, bytes, bytearray)):
+                    for t_name in tool_seq:
+                        body_blocks.append(self.render_action(str(t_name)))
 
         # 4) 节点级或轮次级错误
         node_errors = _get_attr_or_key(source, "node_errors", "nodeErrors") or ()
-        if isinstance(node_errors, Sequence) and not isinstance(node_errors, (str, bytes)):
+        if isinstance(node_errors, Sequence) and not isinstance(node_errors, (str, bytes, bytearray)):
             for ne in node_errors:
                 body_blocks.append(self.render_error(ne))
 
