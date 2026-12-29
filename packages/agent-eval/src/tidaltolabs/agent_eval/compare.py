@@ -46,6 +46,25 @@ def _detect_cache_suspects(runs: Sequence[Mapping[str, Any]], *, suspect_seconds
     return suspects
 
 
+def _is_graded_judge(judge_obj: Any) -> bool:
+    """判定评审记录是否有效已评（严守 `None != 0`：graded=False 或无有效分数均不算已评）。"""
+    if not isinstance(judge_obj, Mapping):
+        return False
+    if judge_obj.get("graded") is False or judge_obj.get("error") is not None:
+        return False
+    scores = judge_obj.get("scores")
+    return isinstance(scores, Mapping) and len(scores) > 0
+
+
+def _valid_numeric_scores(scores: Mapping[str, Any], dim: str) -> float | None:
+    """提取指定维度的有效有限数值分（严格排除 bool 与 None）。"""
+    raw = scores.get(dim)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
 def _coerce_case_sha(run: Mapping[str, Any]) -> str | None:
     raw = run.get("case_sha")
     return str(raw) if raw is not None else None
@@ -86,7 +105,7 @@ def build_eval_baseline(
         {
             (r["judge"].get("model"), r["judge"].get("prompt_sha"))
             for r in ran
-            if isinstance(r.get("judge"), Mapping) and r["judge"].get("scores")
+            if _is_graded_judge(r.get("judge"))
         },
         key=str,
     )
@@ -101,11 +120,10 @@ def build_eval_baseline(
     for cid, item_runs in sorted(by_id.items()):
         passed_cnt = sum(1 for r in item_runs if r.get("passed"))
         hard_cnt = sum(1 for r in item_runs if not r.get("hard_failures"))
-        judged = [
-            r["judge"]
-            for r in item_runs
-            if isinstance(r.get("judge"), Mapping) and r["judge"].get("scores")
-        ]
+        judged = [r["judge"] for r in item_runs if _is_graded_judge(r.get("judge"))]
+        ungraded_cnt = sum(
+            1 for r in item_runs if isinstance(r.get("judge"), Mapping) and not _is_graded_judge(r["judge"])
+        )
         case_entry: dict[str, Any] = {
             "category": item_runs[0].get("category"),
             "severity": item_runs[0].get("severity", "normal"),
@@ -130,9 +148,14 @@ def build_eval_baseline(
         if judged:
             dims = sorted({dim for j in judged for dim in j["scores"]})
             case_entry["judge"] = {
-                dim: _mean([float(j["scores"][dim]) for j in judged if dim in j["scores"]]) for dim in dims
+                dim: _mean([v for j in judged if (v := _valid_numeric_scores(j["scores"], dim)) is not None])
+                for dim in dims
             }
             case_entry["judged_runs"] = len(judged)
+            case_entry["judge_denominator"] = len(judged)
+        if judged or ungraded_cnt:
+            case_entry["ungraded_count"] = ungraded_cnt
+            case_entry.setdefault("judge_denominator", 0)
         cases[cid] = case_entry
 
     def _majority(c: Mapping[str, Any]) -> bool:
@@ -150,9 +173,10 @@ def build_eval_baseline(
         agg["runs"] += int(c["runs"])
 
     safety = [c for c in cases.values() if c.get("severity") == "safety"]
-    judge_all = [
-        r["judge"] for r in ran if isinstance(r.get("judge"), Mapping) and r["judge"].get("scores")
-    ]
+    judge_all = [r["judge"] for r in ran if _is_graded_judge(r.get("judge"))]
+    ungraded_total = sum(
+        1 for r in ran if isinstance(r.get("judge"), Mapping) and not _is_graded_judge(r["judge"])
+    )
     first = ran[0]
     summary: dict[str, Any] = {
         "cases": len(cases),
@@ -172,16 +196,22 @@ def build_eval_baseline(
     if judge_all:
         all_dims = sorted({dim for j in judge_all for dim in j["scores"]})
         summary["judge"] = {
-            dim: _mean([float(j["scores"][dim]) for j in judge_all if dim in j["scores"]]) for dim in all_dims
+            dim: _mean([v for j in judge_all if (v := _valid_numeric_scores(j["scores"], dim)) is not None])
+            for dim in all_dims
         }
         summary["judge_model"] = judge_all[0].get("model")
         summary["judge_prompt"] = judge_all[0].get("prompt_version")
         summary["judge_sha"] = judge_all[0].get("prompt_sha")
         summary["judge_self"] = bool(judge_all[0].get("self_judged"))
         summary["judged_runs"] = len(judge_all)
-        summary["unjudged_errors"] = sum(
-            1 for r in ran if isinstance(r.get("judge"), Mapping) and not r["judge"].get("scores")
-        )
+        summary["judge_denominator"] = len(judge_all)
+        summary["unjudged_errors"] = ungraded_total
+        summary["ungraded_count"] = ungraded_total
+    elif ungraded_total:
+        summary["judged_runs"] = 0
+        summary["judge_denominator"] = 0
+        summary["unjudged_errors"] = ungraded_total
+        summary["ungraded_count"] = ungraded_total
 
     suite_fingerprint = hashlib.sha256(
         "|".join(f"{cid}:{c['case_sha']}" for cid, c in sorted(cases.items())).encode("utf-8")

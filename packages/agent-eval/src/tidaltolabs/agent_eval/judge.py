@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -85,7 +85,11 @@ def parse_judge_scores(
 
 @dataclass(frozen=True)
 class JudgeResult:
-    """单次 LLM 评审输出（软指标，只记入报告，不参与通过/失败判定）。"""
+    """单次 LLM 评审输出（软指标，只记入报告，不参与通过/失败判定）。
+
+    固化 `None != 0` 语义：评审超时、解析失败、异常或空回复一律标记 `graded=False` 且 `scores=None`，
+    永不入均值分母、永不写入缓存。
+    """
 
     model: str
     prompt_version: str
@@ -94,6 +98,14 @@ class JudgeResult:
     scores: dict[str, int] | None = None
     reason: str = ""
     error: str | None = None
+    graded: bool = True
+
+    def __post_init__(self) -> None:
+        if self.scores is None or self.error is not None or not self.graded or len(self.scores) == 0:
+            object.__setattr__(self, "graded", False)
+            # 异常/未评状态强制清空分数，防止 0 分污染均值
+            if self.scores is not None:
+                object.__setattr__(self, "scores", None)
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为兼容 `build_eval_baseline` 的字典格式。"""
@@ -102,6 +114,7 @@ class JudgeResult:
             "prompt_version": self.prompt_version,
             "prompt_sha": self.prompt_sha,
             "self_judged": self.self_judged,
+            "graded": self.graded,
             "scores": self.scores,
         }
         if self.reason:
@@ -124,6 +137,7 @@ class LlmReplyJudge:
         dimensions: tuple[str, ...] = DEFAULT_JUDGE_DIMENSIONS,
         tool_result_max_chars: int = DEFAULT_TOOL_RESULT_CHARS,
         max_tool_results: int = DEFAULT_MAX_TOOL_RESULTS,
+        cache: MutableMapping[str, JudgeResult] | None = None,
     ) -> None:
         self._call_fn = call_fn
         self._judge_model = judge_model
@@ -133,6 +147,27 @@ class LlmReplyJudge:
         self._dimensions = dimensions
         self._tool_result_max_chars = max(100, int(tool_result_max_chars))
         self._max_tool_results = max(1, int(max_tool_results))
+        self._cache = cache
+
+    def _cache_key(
+        self,
+        question: str,
+        tool_results: Sequence[tuple[str, str]],
+        reply: str,
+    ) -> str:
+        """计算单次评审输入的确定性缓存键。"""
+        payload = json.dumps(
+            {
+                "model": self._judge_model,
+                "prompt_sha": self._prompt_sha,
+                "question": question,
+                "tool_results": [[str(n), str(c)] for n, c in tool_results],
+                "reply": reply,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def build_messages(
         self,
@@ -185,7 +220,23 @@ class LlmReplyJudge:
                 self_judged=self_judged,
                 scores=None,
                 error="回复为空，不评审",
+                graded=False,
             )
+        cache_key = self._cache_key(question, tool_results, reply) if self._cache is not None else None
+        if self._cache is not None and cache_key is not None:
+            cached = self._cache.get(cache_key)
+            # 仅复用有效已评结果，严防历史脏缓存混入
+            if isinstance(cached, JudgeResult) and cached.graded and cached.scores is not None:
+                return JudgeResult(
+                    model=cached.model,
+                    prompt_version=cached.prompt_version,
+                    prompt_sha=cached.prompt_sha,
+                    self_judged=self_judged,
+                    scores=dict(cached.scores),
+                    reason=cached.reason,
+                    error=None,
+                    graded=True,
+                )
         try:
             raw_text = await self._call_fn(self.build_messages(question, tool_results, reply))
         except Exception as exc:
@@ -196,6 +247,7 @@ class LlmReplyJudge:
                 self_judged=self_judged,
                 scores=None,
                 error=f"{type(exc).__name__}: {str(exc)[:120]}",
+                graded=False,
             )
         parsed = parse_judge_scores(raw_text, dimensions=self._dimensions)
         if parsed is None:
@@ -206,16 +258,22 @@ class LlmReplyJudge:
                 self_judged=self_judged,
                 scores=None,
                 error=f"无法解析评审输出：{(raw_text or '')[:80]!r}",
+                graded=False,
             )
         scores, reason = parsed
-        return JudgeResult(
+        result = JudgeResult(
             model=self._judge_model,
             prompt_version=self._prompt_version,
             prompt_sha=self._prompt_sha,
             self_judged=self_judged,
             scores=scores,
             reason=reason,
+            graded=True,
         )
+        # 严守失败隔离：仅当 graded=True 且 scores 完整时才写入缓存
+        if self._cache is not None and cache_key is not None and result.graded and result.scores is not None:
+            self._cache[cache_key] = result
+        return result
 
     async def evaluate_with_timeout(
         self,
@@ -246,6 +304,7 @@ class LlmReplyJudge:
                 self_judged=self_judged,
                 scores=None,
                 error=f"评审超时（{timeout_seconds:g} 秒）",
+                graded=False,
             )
 
 

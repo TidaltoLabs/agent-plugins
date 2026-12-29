@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -63,6 +63,10 @@ class EvalMetricsSummary:
     total_cached_tokens: int = 0
     cache_hit_pct: float = 0.0
     vllm_cache_hit_delta_pct: float | None = None
+    graded_count: int = 0
+    ungraded_count: int = 0
+    judge_denominator: int = 0
+    judge_mean_scores: dict[str, float] = field(default_factory=dict)
     by_mode: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,6 +87,10 @@ class EvalMetricsSummary:
             "totalCachedTokens": self.total_cached_tokens,
             "cacheHitPct": self.cache_hit_pct,
             "vllmCacheHitDeltaPct": self.vllm_cache_hit_delta_pct,
+            "gradedCount": self.graded_count,
+            "ungradedCount": self.ungraded_count,
+            "judgeDenominator": self.judge_denominator,
+            "judgeMeanScores": dict(self.judge_mean_scores),
             "byMode": {k: dict(v) for k, v in self.by_mode.items()},
         }
 
@@ -143,6 +151,43 @@ def summarize_eval_metrics(
             "cacheHitPct": round((m_cached / m_prompt) * 100, 2) if m_prompt > 0 else 0.0,
         }
 
+    # 严守 None != 0 失败隔离语义：未评/异常/超时样本绝不计入均值分母
+    graded_count = 0
+    ungraded_count = 0
+    judge_dim_values: dict[str, list[float]] = {}
+    for r in results:
+        j_obj = (r.telemetry or {}).get("judge")
+        if not isinstance(j_obj, Mapping):
+            continue
+        scores_obj = j_obj.get("scores")
+        is_valid = (
+            j_obj.get("graded") is not False
+            and j_obj.get("error") is None
+            and isinstance(scores_obj, Mapping)
+            and len(scores_obj) > 0
+        )
+        if not is_valid:
+            ungraded_count += 1
+            continue
+        assert isinstance(scores_obj, Mapping)
+        has_valid_dim = False
+        for dim, raw_score in scores_obj.items():
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                continue
+            val = float(raw_score)
+            if math.isfinite(val):
+                judge_dim_values.setdefault(str(dim), []).append(val)
+                has_valid_dim = True
+        if has_valid_dim:
+            graded_count += 1
+        else:
+            ungraded_count += 1
+    judge_mean_scores = {
+        dim: round(sum(vals) / len(vals), 2)
+        for dim, vals in sorted(judge_dim_values.items())
+        if vals
+    }
+
     return EvalMetricsSummary(
         total=total,
         passed=passed,
@@ -159,6 +204,10 @@ def summarize_eval_metrics(
         total_cached_tokens=sum_cached,
         cache_hit_pct=cache_pct,
         vllm_cache_hit_delta_pct=delta_pct,
+        graded_count=graded_count,
+        ungraded_count=ungraded_count,
+        judge_denominator=graded_count,
+        judge_mean_scores=judge_mean_scores,
         by_mode=by_mode,
     )
 
@@ -190,6 +239,17 @@ def render_eval_metrics_markdown(
         sign = "+" if delta >= 0 else ""
         cache_line += f" ｜ 相对基线变化 **{sign}{delta:.2f}%**"
     lines.append(cache_line)
+
+    if summary.graded_count > 0 or summary.ungraded_count > 0:
+        scores_str = (
+            "、".join(f"{k}={v:.2f}" for k, v in sorted(summary.judge_mean_scores.items()))
+            if summary.judge_mean_scores
+            else "无有效分数"
+        )
+        lines.append(
+            f"- LLM 评审软指标：有效样本分母 **{summary.judge_denominator}** ｜ 未评/隔离 **{summary.ungraded_count}**"
+            f" ｜ 均值（{scores_str}）"
+        )
 
     if summary.by_mode:
         lines.extend(

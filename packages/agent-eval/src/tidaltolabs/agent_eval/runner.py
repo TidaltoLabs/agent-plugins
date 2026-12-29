@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from tidaltolabs.agent_core import AgentRuntimeApp, TurnInput
@@ -36,6 +37,12 @@ from tidaltolabs.agent_eval.models import (
     suite_report_to_baseline,
 )
 from tidaltolabs.agent_eval.rules import LEXICAL_PREFIX, EvalRuleEngine
+from tidaltolabs.agent_eval.runmark import (
+    deserialize_eval_suite_report,
+    persist_runmark_with_cache,
+    serialize_eval_suite_report,
+    try_resume_from_runmark,
+)
 from tidaltolabs.agent_eval.trace import DecisionTraceCollector, summarize_trace_events
 
 # 保持对历史内部引用路径的兼容别名
@@ -236,6 +243,8 @@ class GoldenEvalRunner:
         self._collector_lock = asyncio.Lock()
         self._collector_refcounts: dict[int, int] = {}
         self._preexisting_collectors: set[int] = set()
+        self.last_runmark_reused: bool = False
+        self.last_runmark_reason: str | None = None
 
     async def _acquire_collector(self, collector: DecisionTraceCollector, *, managed: bool) -> None:
         """按引用计数挂载追踪监听器；对外部传入的 collector 保持幂等挂载且不擅自卸载。"""
@@ -375,8 +384,35 @@ class GoldenEvalRunner:
                 judge_timeout_seconds=self._judge_timeout_seconds,
             )
 
-    async def run(self, cases: list[EvalCase] | tuple[EvalCase, ...]) -> EvalSuiteReport:
-        """执行全部黄金评测用例并返回聚合报告（P95 按 nearest-rank 规范计算，复用单一监听器）。"""
+    async def run(
+        self,
+        cases: list[EvalCase] | tuple[EvalCase, ...],
+        *,
+        runmark_path: str | Path | None = None,
+        checkpoint_sha256: str | None = None,
+        contract_version: str = "1",
+        case_inputs_sha256: str | None = None,
+        report_cache_path: str | Path | None = None,
+    ) -> EvalSuiteReport:
+        """执行全部黄金评测用例并返回聚合报告（支持可选双指纹 `runmark` 原子续跑复用）。"""
+        cached_raw, eff_inputs_sha, eff_cache_path, reason = try_resume_from_runmark(
+            runmark_path=runmark_path,
+            checkpoint_sha256=checkpoint_sha256,
+            contract_version=contract_version,
+            case_inputs_sha256=case_inputs_sha256,
+            report_cache_path=report_cache_path,
+            cases=cases,
+        )
+        if cached_raw is not None:
+            cached = deserialize_eval_suite_report(cached_raw)
+            if isinstance(cached, EvalSuiteReport):
+                self.last_runmark_reused = True
+                self.last_runmark_reason = None
+                return cached
+            reason = f"runmark 缓存报告结构无效：{eff_cache_path}"
+        self.last_runmark_reused = False
+        self.last_runmark_reason = reason
+
         sem = asyncio.Semaphore(self._concurrency)
         managed_suite = self._trace_collector is None
         suite_collector = self._trace_collector or DecisionTraceCollector()
@@ -387,7 +423,17 @@ class GoldenEvalRunner:
             )
         finally:
             await self._release_collector(suite_collector, managed=managed_suite)
-        return _build_suite_report(results)
+        report = _build_suite_report(results)
+        if runmark_path is not None and checkpoint_sha256 and eff_inputs_sha and eff_cache_path is not None:
+            persist_runmark_with_cache(
+                runmark_path=runmark_path,
+                checkpoint_sha256=checkpoint_sha256,
+                case_inputs_sha256=eff_inputs_sha,
+                contract_version=contract_version,
+                report_cache_path=eff_cache_path,
+                payload=serialize_eval_suite_report(report),
+            )
+        return report
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -432,6 +478,8 @@ class RemoteSseEvalRunner:
         self._rule_engine = cfg.rule_engine
         self._judge = cfg.judge
         self._judge_timeout_seconds = max(0.05, float(cfg.judge_timeout_seconds))
+        self.last_runmark_reused: bool = False
+        self.last_runmark_reason: str | None = None
 
     async def aclose(self) -> None:
         """释放内部自建的 HTTP 连接池（外部注入的 `transport` 由调用方托管）。"""
@@ -584,11 +632,48 @@ class RemoteSseEvalRunner:
                 judge_timeout_seconds=self._judge_timeout_seconds,
             )
 
-    async def run(self, cases: Sequence[EvalCase]) -> EvalSuiteReport:
-        """并发执行远端黄金评测用例并返回聚合报告（P95 按 nearest-rank 规范计算）。"""
+    async def run(
+        self,
+        cases: Sequence[EvalCase],
+        *,
+        runmark_path: str | Path | None = None,
+        checkpoint_sha256: str | None = None,
+        contract_version: str = "1",
+        case_inputs_sha256: str | None = None,
+        report_cache_path: str | Path | None = None,
+    ) -> EvalSuiteReport:
+        """并发执行远端黄金评测用例并返回聚合报告（支持可选双指纹 `runmark` 原子续跑复用）。"""
+        cached_raw, eff_inputs_sha, eff_cache_path, reason = try_resume_from_runmark(
+            runmark_path=runmark_path,
+            checkpoint_sha256=checkpoint_sha256,
+            contract_version=contract_version,
+            case_inputs_sha256=case_inputs_sha256,
+            report_cache_path=report_cache_path,
+            cases=cases,
+        )
+        if cached_raw is not None:
+            cached = deserialize_eval_suite_report(cached_raw)
+            if isinstance(cached, EvalSuiteReport):
+                self.last_runmark_reused = True
+                self.last_runmark_reason = None
+                return cached
+            reason = f"runmark 缓存报告结构无效：{eff_cache_path}"
+        self.last_runmark_reused = False
+        self.last_runmark_reason = reason
+
         sem = asyncio.Semaphore(self._concurrency)
         results = list(await asyncio.gather(*(self._run_one(c, sem) for c in cases)))
-        return _build_suite_report(results)
+        report = _build_suite_report(results)
+        if runmark_path is not None and checkpoint_sha256 and eff_inputs_sha and eff_cache_path is not None:
+            persist_runmark_with_cache(
+                runmark_path=runmark_path,
+                checkpoint_sha256=checkpoint_sha256,
+                case_inputs_sha256=eff_inputs_sha,
+                contract_version=contract_version,
+                report_cache_path=eff_cache_path,
+                payload=serialize_eval_suite_report(report),
+            )
+        return report
 
 
 __all__ = [

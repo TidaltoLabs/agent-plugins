@@ -7,6 +7,7 @@ import ssl
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,6 +38,12 @@ from tidaltolabs.agent_eval.async_models import (
     load_async_eval_cases,
 )
 from tidaltolabs.agent_eval.metrics import percentile_value
+from tidaltolabs.agent_eval.runmark import (
+    deserialize_async_suite_report,
+    persist_runmark_with_cache,
+    serialize_async_suite_report,
+    try_resume_from_runmark,
+)
 
 
 def _build_prelim_result(
@@ -531,9 +538,38 @@ class AsyncMultiTurnEvalRunner:
     def __init__(self, transport: AsyncEvalTransport, *, concurrency: int = 2) -> None:
         self._transport = transport
         self._concurrency = max(1, int(concurrency))
+        self.last_runmark_reused: bool = False
+        self.last_runmark_reason: str | None = None
 
-    async def run(self, cases: Sequence[AsyncEvalCase]) -> AsyncEvalSuiteReport:
-        """并发执行全部多轮异步评测用例并返回聚合报告（P95 按 nearest-rank 规范计算）。"""
+    async def run(
+        self,
+        cases: Sequence[AsyncEvalCase],
+        *,
+        runmark_path: str | Path | None = None,
+        checkpoint_sha256: str | None = None,
+        contract_version: str = "1",
+        case_inputs_sha256: str | None = None,
+        report_cache_path: str | Path | None = None,
+    ) -> AsyncEvalSuiteReport:
+        """并发执行全部多轮异步评测用例并返回聚合报告（支持可选双指纹 `runmark` 原子续跑复用）。"""
+        cached_raw, eff_inputs_sha, eff_cache_path, reason = try_resume_from_runmark(
+            runmark_path=runmark_path,
+            checkpoint_sha256=checkpoint_sha256,
+            contract_version=contract_version,
+            case_inputs_sha256=case_inputs_sha256,
+            report_cache_path=report_cache_path,
+            cases=cases,
+        )
+        if cached_raw is not None:
+            cached = deserialize_async_suite_report(cached_raw)
+            if isinstance(cached, AsyncEvalSuiteReport):
+                self.last_runmark_reused = True
+                self.last_runmark_reason = None
+                return cached
+            reason = f"runmark 缓存报告结构无效：{eff_cache_path}"
+        self.last_runmark_reused = False
+        self.last_runmark_reason = reason
+
         sem = asyncio.Semaphore(self._concurrency)
 
         async def _run_one(c: AsyncEvalCase) -> AsyncEvalResult:
@@ -551,7 +587,7 @@ class AsyncMultiTurnEvalRunner:
         total_cached = sum(r.cached_tokens for r in results)
         cache_pct = round(total_cached / total_prompt * 100.0, 2) if total_prompt > 0 else 0.0
 
-        return AsyncEvalSuiteReport(
+        report = AsyncEvalSuiteReport(
             total=total,
             passed=passed,
             failed=failed,
@@ -561,6 +597,16 @@ class AsyncMultiTurnEvalRunner:
             cache_hit_pct=cache_pct,
             results=results,
         )
+        if runmark_path is not None and checkpoint_sha256 and eff_inputs_sha and eff_cache_path is not None:
+            persist_runmark_with_cache(
+                runmark_path=runmark_path,
+                checkpoint_sha256=checkpoint_sha256,
+                case_inputs_sha256=eff_inputs_sha,
+                contract_version=contract_version,
+                report_cache_path=eff_cache_path,
+                payload=serialize_async_suite_report(report),
+            )
+        return report
 
 
 __all__ = [
