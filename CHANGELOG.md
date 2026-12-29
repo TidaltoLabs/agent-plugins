@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.0] - 2026-12-29
+
+### 正式版切正说明（GA）
+- 锁步切正发布正式版 `1.3.0`（全 2 包：`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`），与 `agent-kit` 全 9 仓对齐 `v1.3.0` GA，全部跨仓 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖下界统一收敛为纯稳定版 `>=1.3.0,<2.0`。
+- 汇总 `v1.3.0-rc.1 ~ rc.2` 核心演进：
+  - **`tidaltolabs-agent-eval`**：新增五件套与三集防过拟合门禁（`runmark.py`、`blind_comparator.py`、`leakage.py` `LeakageTripwire`、`trajectory_render.py` `obs_trunc>=10_000`、`three_set_gate.py` `ThreeSetGate` 与 `demo.py`），统一 `judge.py` / `compare.py` / `metrics.py` 的 `None != 0` 语义并完成 R08 红队加固。
+  - **`tidaltolabs-agent-plugins`**：新增零 `agent_runtime` 硬依赖的 `tools_manifest.py` 导出工具（强制 `sort_keys=True`）。
+
 ## [1.3.0-rc.2] - 2026-12-29
 
 ### 版本同步
