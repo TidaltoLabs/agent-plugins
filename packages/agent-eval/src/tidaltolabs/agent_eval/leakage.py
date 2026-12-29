@@ -494,6 +494,57 @@ class LeakageTripwire:
             raise LeakageError(findings)
 
 
+def _merge_spans(matches: list[tuple[str, int, int]]) -> list[tuple[int, int]]:
+    """合并重叠字符区间（保留最长覆盖范围，避免短词截断长词）。"""
+    if not matches:
+        return []
+    spans = sorted(((start, end) for _, start, end in matches), key=lambda item: (item[0], -item[1]))
+    merged: list[tuple[int, int]] = [spans[0]]
+    for start, end in spans[1:]:
+        prev_start, prev_end = merged[-1]
+        if start < prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def sanitize_verdict_markers(
+    text: str,
+    markers: Sequence[str] = DEFAULT_VERDICT_MARKERS,
+    *,
+    replacement: str = "[verdict_term]",
+) -> str:
+    """将文本中的裁决标记词中性替换为占位符，语义与 `LeakageTripwire` 完全对齐。
+
+    说明:
+        - 复用 `_compile_marker_matcher`（支持 snake_case / kebab-case / camelCase /
+          PascalCase 大小写不敏感分词匹配与非标识符字面量匹配），避免短词截断长词；
+        - 不误伤不含词元边界的普通英文单词（如 `unrubricated`）；
+        - 替换前校验 `replacement` 本身不命中待清洗标记词，保证结果幂等且清洗后
+          `LeakageTripwire.assert_no_verdict_markers` 零命中。
+    """
+    matcher = _compile_marker_matcher(markers)
+    if matcher is None:
+        return text
+    if matcher.iter_matches(replacement):
+        raise ValueError(f"replacement 不得命中待清洗的裁决标记词：{replacement!r}")
+    if not text:
+        return text
+    merged = _merge_spans(matcher.iter_matches(text))
+    if not merged:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        parts.append(text[cursor:start])
+        parts.append(replacement)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def assert_no_leak_paths(root: str | Path, leak_globs: Sequence[str]) -> None:
     """`LeakageTripwire.assert_no_leak_paths` 的便捷顶层函数入口。"""
     LeakageTripwire.assert_no_leak_paths(root, leak_globs)
@@ -522,4 +573,5 @@ __all__ = [
     "LeakageTripwire",
     "assert_no_leak_paths",
     "assert_no_verdict_markers",
+    "sanitize_verdict_markers",
 ]

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Literal
 
+from tidaltolabs.agent_eval.leakage import sanitize_verdict_markers
+
 _EPS = 1e-9
+_MAX_SAMPLE_NOTES = 50
+_MAX_SAMPLE_NOTE_REASON_CHARS = 500
 
 GateStatus = Literal[
     "pass",
@@ -19,6 +24,155 @@ GateStatus = Literal[
 ]
 
 
+def _normalize_failure_breakdown(
+    name: str,
+    raw: Mapping[str, int] | None,
+) -> Mapping[str, int] | None:
+    """校验并冻结失败分类计数（非空字符串键、非负整数且拒 bool，键名中性清洗）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"评估集 {name!r} 的 failure_breakdown 必须为映射或 None：{raw!r}")
+    cleaned: dict[str, int] = {}
+    for raw_key, raw_val in raw.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError(f"评估集 {name!r} 的 failure_breakdown 键必须为非空字符串：{raw_key!r}")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+            raise ValueError(
+                f"评估集 {name!r} 的 failure_breakdown[{raw_key!r}] 必须为非负整数：{raw_val!r}"
+            )
+        safe_key = sanitize_verdict_markers(raw_key.strip())
+        # 若不同原始键经清洗后折叠为同一占位符，累加计数以免丢失失败数量
+        cleaned[safe_key] = cleaned.get(safe_key, 0) + raw_val
+    return MappingProxyType(cleaned)
+
+
+def _normalize_sample_notes(
+    name: str,
+    raw: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """归一化、清洗、截断并冻结样本摘要（最多 50 条，先清洗再截断确保 reason <= 500）。"""
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise ValueError(f"评估集 {name!r} 的 sample_notes 必须为映射序列：{raw!r}")
+    normalized: list[Mapping[str, Any]] = []
+    for idx, entry in enumerate(raw[:_MAX_SAMPLE_NOTES]):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"评估集 {name!r} 的 sample_notes[{idx}] 必须为映射：{entry!r}")
+        raw_case_id = entry.get("case_id")
+        raw_passed = entry.get("passed")
+        raw_stage = entry.get("stage")
+        raw_reason = entry.get("reason")
+        if raw_passed is not None and not isinstance(raw_passed, bool):
+            raise ValueError(
+                f"评估集 {name!r} 的 sample_notes[{idx}]['passed'] 必须为布尔值或 None：{raw_passed!r}"
+            )
+        safe_case_id = "" if raw_case_id is None else sanitize_verdict_markers(str(raw_case_id).strip())
+        safe_stage = "" if raw_stage is None else sanitize_verdict_markers(str(raw_stage).strip())
+        safe_reason = (
+            ""
+            if raw_reason is None
+            else sanitize_verdict_markers(str(raw_reason).strip())[:_MAX_SAMPLE_NOTE_REASON_CHARS]
+        )
+        normalized.append(
+            MappingProxyType(
+                {
+                    "case_id": safe_case_id,
+                    "passed": raw_passed,
+                    "stage": safe_stage,
+                    "reason": safe_reason,
+                }
+            )
+        )
+    return tuple(normalized)
+
+
+def _extract_failure_summary(report: Any) -> tuple[dict[str, int] | None, list[dict[str, Any]]]:
+    """从包含 `results` 的报告对象提取可选失败分类与失败样本摘要（无失败返回 `(None, [])`）。"""
+    try:
+        results = report.results
+    except AttributeError:
+        return None, []
+    if not isinstance(results, Sequence) or isinstance(results, (str, bytes, bytearray)):
+        return None, []
+
+    breakdown: dict[str, int] = {}
+    notes: list[dict[str, Any]] = []
+    for item in results:
+        try:
+            passed = bool(item.passed)
+        except AttributeError:
+            continue
+        if passed:
+            continue
+        try:
+            raw_case_id = item.case_id
+        except AttributeError:
+            raw_case_id = ""
+        try:
+            raw_reasons = item.failure_reasons
+        except AttributeError:
+            raw_reasons = ()
+        try:
+            raw_telemetry = item.telemetry
+        except AttributeError:
+            raw_telemetry = None
+        try:
+            raw_finish_reason = item.finish_reason
+        except AttributeError:
+            raw_finish_reason = None
+
+        reasons = (
+            [str(reason) for reason in raw_reasons if str(reason).strip()]
+            if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes, bytearray))
+            else []
+        )
+        hard_fails = raw_telemetry.get("hardFailures") if isinstance(raw_telemetry, Mapping) else None
+        lexical_fails = raw_telemetry.get("lexicalFailures") if isinstance(raw_telemetry, Mapping) else None
+        hard_items = (
+            hard_fails
+            if isinstance(hard_fails, Sequence) and not isinstance(hard_fails, (str, bytes, bytearray)) and hard_fails
+            else None
+        )
+        lexical_items = (
+            lexical_fails
+            if isinstance(lexical_fails, Sequence)
+            and not isinstance(lexical_fails, (str, bytes, bytearray))
+            and lexical_fails
+            else None
+        )
+        if hard_items is not None:
+            stage = "hard_failure"
+            fallback_reasons = [str(x) for x in hard_items if str(x).strip()]
+        elif lexical_items is not None:
+            stage = "lexical_failure"
+            fallback_reasons = [str(x) for x in lexical_items if str(x).strip()]
+        elif reasons:
+            stage = "assertion_failure"
+            fallback_reasons = []
+        elif isinstance(raw_finish_reason, str) and raw_finish_reason.strip():
+            stage = raw_finish_reason.strip()
+            fallback_reasons = []
+        else:
+            stage = "failed"
+            fallback_reasons = []
+
+        breakdown[stage] = breakdown.get(stage, 0) + 1
+        if len(notes) < _MAX_SAMPLE_NOTES:
+            merged_reasons = reasons if reasons else fallback_reasons
+            notes.append(
+                {
+                    "case_id": "" if raw_case_id is None else str(raw_case_id),
+                    "passed": False,
+                    "stage": stage,
+                    "reason": "；".join(merged_reasons),
+                }
+            )
+
+    if not breakdown:
+        return None, []
+    return breakdown, notes
+
+
 @dataclass(frozen=True)
 class EvalSetSummary:
     """单个评估集（diag / regression / holdout）的归一化通过率汇总。"""
@@ -27,6 +181,8 @@ class EvalSetSummary:
     pass_rate: float
     sample_size: int
     passed_count: int | None = None
+    failure_breakdown: Mapping[str, int] | None = None
+    sample_notes: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.pass_rate, bool) or not isinstance(self.pass_rate, (int, float)):
@@ -37,14 +193,46 @@ class EvalSetSummary:
         if isinstance(self.sample_size, bool) or not isinstance(self.sample_size, int) or self.sample_size < 0:
             raise ValueError(f"评估集 {self.name!r} 的 sample_size 必须为非负整数：{self.sample_size!r}")
         object.__setattr__(self, "pass_rate", rate)
+        object.__setattr__(
+            self,
+            "failure_breakdown",
+            _normalize_failure_breakdown(self.name, self.failure_breakdown),
+        )
+        object.__setattr__(
+            self,
+            "sample_notes",
+            _normalize_sample_notes(self.name, self.sample_notes),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为 JSON 友好字典；未提供可选诊断字段时保持与 v1.3.0 一致的最简结构。"""
+        out: dict[str, Any] = {
+            "name": self.name,
+            "pass_rate": self.pass_rate,
+            "sample_size": self.sample_size,
+            "passed_count": self.passed_count,
+        }
+        if self.failure_breakdown is not None:
+            out["failure_breakdown"] = dict(self.failure_breakdown)
+        if self.sample_notes:
+            out["sample_notes"] = [dict(note) for note in self.sample_notes]
+        return out
 
     @classmethod
     def from_suite_report(cls, name: str, report: Any) -> EvalSetSummary:
-        """从 `EvalSuiteReport` 或 `AsyncEvalSuiteReport` 构造归一化汇总。"""
+        """从 `EvalSuiteReport` 或 `AsyncEvalSuiteReport` 构造归一化汇总（含可选失败分类与样本摘要）。"""
         total = int(report.total)
         passed = int(report.passed)
         rate = (passed / total) if total > 0 else 0.0
-        return cls(name=name, pass_rate=rate, sample_size=total, passed_count=passed)
+        breakdown, notes = _extract_failure_summary(report)
+        return cls(
+            name=name,
+            pass_rate=rate,
+            sample_size=total,
+            passed_count=passed,
+            failure_breakdown=breakdown,
+            sample_notes=tuple(notes),
+        )
 
     @classmethod
     def from_baseline(cls, name: str, baseline: Mapping[str, Any]) -> EvalSetSummary:

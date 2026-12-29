@@ -79,6 +79,7 @@ from tidaltolabs.agent_eval.leakage import (
     LeakageTripwire,
     assert_no_leak_paths,
     assert_no_verdict_markers,
+    sanitize_verdict_markers,
 )
 from tidaltolabs.agent_eval.metrics import (
     EvalMetricsSummary,
@@ -256,6 +257,7 @@ __all__ = [
     "render_baseline_diff_markdown",
     "render_eval_metrics_markdown",
     "replay_frames_through_accumulator",
+    "sanitize_verdict_markers",
     "scan_branch_calls_ast",
     "suite_report_to_baseline",
     "summarize_eval_metrics",
