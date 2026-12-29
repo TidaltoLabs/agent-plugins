@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.1] - 2026-12-30
+
+### 新增与依赖对齐
+- **`tidaltolabs-agent-eval`**：
+  - 在 `leakage.py` 新增 `sanitize_verdict_markers()` 并在顶层公开导出，复用 `_compile_marker_matcher` 对齐 `LeakageTripwire` 词元边界语义，支持重叠区间合并、大小写不敏感替换、`replacement` 冲突校验与幂等保证。
+  - 增强 `EvalSetSummary`，新增可选 `failure_breakdown`（非空键、非负整数并拒绝 `bool`、键名清洗折叠累加与 `MappingProxyType` 冻结）、`sample_notes`（上限 50 条、受控 4 键、先清洗再截断确保 `reason<=500`）与 `to_dict()`（未提供可选诊断字段时保持与 `v1.3.0` 一致的最简结构）。
+  - 扩展 `from_suite_report` 支持可选自动聚合失败分类与样本摘要明细（无失败时保持 `None`/`()`）。
+- **版本与依赖同步**：双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）锁步升版至 `1.3.1`，全部跨仓 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖下界统一对齐 `>=1.3.1,<2.0`。
+
 ## [1.3.0] - 2026-12-29
 
 ### 正式版切正说明（GA）
