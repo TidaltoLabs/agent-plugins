@@ -386,7 +386,7 @@ async def test_blind_comparator_shuffle_flip_and_fallback() -> None:
 
             return ChatResponse(
                 content="",
-                tool_calls=[ToolCall(id="t1", name="submit_blind_choice", arguments={"winner": "A", "reason": "优"})],
+                tool_calls=(ToolCall(id="t1", name="submit_blind_choice", arguments={"winner": "A", "reason": "优"}),),
                 finish_reason="tool_calls",
             )
 
@@ -515,7 +515,7 @@ def test_canonical_trajectory_renderer_and_obs_trunc_guard() -> None:
     """验证 obs_trunc < 10_000 硬报错、TurnSnapshot/EvalTrace 投影语法与显式截断标记。"""
     for bad in (9_999, 1_000, 0, -5, True):
         with pytest.raises(ValueError):
-            CanonicalTrajectoryRenderer(obs_trunc=bad)  # type: ignore[arg-type]
+            CanonicalTrajectoryRenderer(obs_trunc=bad)
 
     renderer = CanonicalTrajectoryRenderer(obs_trunc=DEFAULT_OBS_TRUNC)
     long_text = "A" * (MIN_OBS_TRUNC * 6 + 77)
@@ -636,7 +636,7 @@ def test_three_set_gate_blocks_regression_and_overfit() -> None:
         {"allow_regression_subset": "yes"},
     ):
         with pytest.raises(ValueError):
-            ThreeSetGateConfig(**bad_cfg_kwargs)  # type: ignore[arg-type]
+            ThreeSetGateConfig(**bad_cfg_kwargs)
 
     # 回归集 100 -> 1 缩水默认阻断
     v_shrink = gate.evaluate(

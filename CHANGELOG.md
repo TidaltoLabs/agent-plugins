@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.0-rc.1] - 2026-12-29
+
+### 新增与安全加固
+- **`tidaltolabs-agent-eval`（五件套与三集合门禁）**：新增 `runmark.py`、`blind_comparator.py`、`leakage.py`（`LeakageTripwire`）、`trajectory_render.py`（`obs_trunc>=10_000`）、`three_set_gate.py`（`ThreeSetGate`）与 `demo.py`；对齐 `judge.py` / `compare.py` / `metrics.py` 的 `None != 0` 语义。
+- **`tidaltolabs-agent-plugins`**：新增零 `agent_runtime` 硬依赖的 `tools_manifest.py` 导出工具。
+- **R08 红队加固**：`LeakageTripwire` 禁止 `ignore_fields` 跳过容器子树并补 camelCase/kebab-case 分词与非 UTF-8 告警；`ThreeSetGate` 拒非有限容差/空基线/回归集缩水；`compare.py` 杜绝 `None/NaN/bool` 评审分母泄漏；`judge.py` 拒 Unicode 伪数字；`trajectory_render.py` 拒 `str/bytes` 且只读 `obs_trunc`；`tools_manifest.py` 强制 `sort_keys=True`。
+- 双包与全部内部 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖锁步升版至 `1.3.0rc1`（`>=1.3.0rc1,<2.0`）。
+
 ## [1.2.0] - 2026-12-21
 
 ### 正式版切正说明（GA）
