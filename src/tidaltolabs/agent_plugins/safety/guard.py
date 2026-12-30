@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -21,7 +21,14 @@ from tidaltolabs.agent_plugins._i18n import (
     resolve_plugin_locale,
 )
 from tidaltolabs.agent_plugins._version import __version__
-from tidaltolabs.agent_plugins.safety.matcher import AhoCorasickMatcher, _normalize_with_mapping
+from tidaltolabs.agent_plugins.safety.matcher import _normalize_with_mapping
+from tidaltolabs.agent_plugins.safety.ports import (
+    LexicalSafetyMatcher,
+    SemanticSafetyRecheckerPort,
+)
+from tidaltolabs.agent_plugins.safety.ports import (
+    SafetyCheckResult as SafetyCheckResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,17 +53,6 @@ _SAFETY_RECHECK_TOOL_SCHEMA = [
         },
     }
 ]
-
-
-@dataclass(frozen=True)
-class SafetyCheckResult:
-    """两阶段安全检查结果载体（内部记录 `hits`，对用户文案严禁透传命中词以防探测）。"""
-
-    blocked: bool
-    stage: Literal["clean", "lexical", "semantic", "fail_closed", "fail_open"]
-    hits: tuple[str, ...] = ()
-    reason: str = ""
-    overflow: bool = False
 
 
 def _collect_merged_intervals(
@@ -269,15 +265,27 @@ class SemanticSafetyRechecker:
         text: str,
         hits: tuple[str, ...],
         *,
-        router: SupportsJudgmentRouter | LlmRouter,
+        router: SupportsJudgmentRouter | LlmRouter | None = None,
         slot: str | None = None,
         spans: Sequence[tuple[int, int, str]] = (),
         failure_policy: Literal["fail_open", "fail_closed"] | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> SafetyCheckResult:
         """执行分批全窗语义复核：受控并发共享总截止时间，任一批违规或失败立即早停取消其余任务。"""
+        _ = context
         eff_policy: Literal["fail_open", "fail_closed"] = (
             failure_policy if failure_policy is not None else self.failure_policy
         )
+        if router is None:
+            logger.warning(
+                "[agent_plugins.safety] 未提供可用 LLM router，按 %s 处理",
+                eff_policy,
+            )
+            return self._fallback_result(
+                eff_policy,
+                hits,
+                f"缺少可用 LLM router，按 {eff_policy} 处理",
+            )
         batches, overflow = self.extract_window_batches(text, hits, spans=spans)
         if overflow:
             logger.warning(
@@ -422,11 +430,11 @@ class TwoStageSafetyGuardHook:
 
     def __init__(
         self,
-        matcher: AhoCorasickMatcher,
+        matcher: LexicalSafetyMatcher,
         *,
         order: int = 5,
         failure_policy: Literal["fail_open", "fail_closed"] = "fail_closed",
-        rechecker: SemanticSafetyRechecker | None = None,
+        rechecker: SemanticSafetyRecheckerPort | None = None,
         refuse_message: str | None = None,
         error_code: str = "SAFETY_CONTENT_BLOCKED",
         modes: Collection[str] | None = None,
@@ -457,26 +465,54 @@ class TwoStageSafetyGuardHook:
         if self._explicit_refuse_message is None:
             self._refuse_message = get_plugin_message("safety.refuse_message", eff_locale)
 
-    async def check(self, text: str, ctx: AgentContext | None = None) -> SafetyCheckResult:
-        """执行两阶段安全判定（透传 `self.failure_policy` 至语义复核器）。"""
+    async def check(
+        self,
+        text: str,
+        ctx: AgentContext | None = None,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> SafetyCheckResult:
+        """执行两阶段安全判定（透传 `self.failure_policy` 与 `context` 至语义复核器）。
+
+        向后兼容约定：
+        - 未注入复核器，或注入默认 `SemanticSafetyRechecker` 且 `ctx is None` 时，保持 `stage="lexical"` 直接拦截；
+        - 注入自定义外部 `SemanticSafetyRecheckerPort` 且 `ctx is None` 时，仍允许触发外部复核并透传 `context`；
+        - 复核器抛出非取消异常时按 `self.failure_policy` 兜底，绝不吞掉 `asyncio.CancelledError`。
+        """
         spans = self._matcher.scan_spans(text)
         if not spans:
             return SafetyCheckResult(blocked=False, stage="clean")
         hits = tuple(sorted({pat for _, _, pat in spans}))
-        if self._rechecker is None or ctx is None:
+        if self._rechecker is None or (isinstance(self._rechecker, SemanticSafetyRechecker) and ctx is None):
             return SafetyCheckResult(
                 blocked=True,
                 stage="lexical",
                 hits=hits,
                 reason="命中安全词库直接拦截",
             )
-        return await self._rechecker.recheck(
-            text,
-            hits,
-            router=ctx.llm,
-            spans=spans,
-            failure_policy=self.failure_policy,
-        )
+        try:
+            return await self._rechecker.recheck(
+                text,
+                hits,
+                router=ctx.llm if ctx is not None else None,
+                spans=spans,
+                failure_policy=self.failure_policy,
+                context=context,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "[agent_plugins.safety] 语义复核器异常，按 %s 处理: %s",
+                self.failure_policy,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return SemanticSafetyRechecker._fallback_result(
+                self.failure_policy,
+                hits,
+                f"语义复核服务异常（{type(exc).__name__}），按 {self.failure_policy} 处理",
+            )
 
     @staticmethod
     def _extract_turn_texts(turn: TurnInput) -> str:

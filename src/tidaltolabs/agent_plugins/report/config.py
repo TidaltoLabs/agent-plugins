@@ -21,7 +21,7 @@ if TYPE_CHECKING:
         DraftEnricherFn,
         ReviseHandlerFn,
     )
-    from tidaltolabs.agent_plugins.pdf.client import PdfRenderClient
+    from tidaltolabs.agent_plugins.pdf.ports import PdfRendererPort
     from tidaltolabs.agent_plugins.report.hitl import ReportOutlinePlannerFn, ReportPlanHitlSpec
 
 EvidenceCollectorFn = Callable[[str, dict[str, Any], AgentContext], Awaitable[str]]
@@ -38,7 +38,7 @@ class ReportExecutionConfig:
 
     chat_slot: str = "chat.main"
     evidence_collector: EvidenceCollectorFn | None = None
-    pdf_client: PdfRenderClient | None = None
+    pdf_client: PdfRendererPort | None = None
     default_theme: str | None = None
     plan_prompt_builder: PlanPromptBuilderFn | None = None
     draft_prompt_builder: DraftPromptBuilderFn | None = None

@@ -34,6 +34,7 @@ from tidaltolabs.agent_plugins.excel.config import (
 )
 from tidaltolabs.agent_plugins.excel.dialects import SqlDialectAdapter, resolve_dialect_adapter
 from tidaltolabs.agent_plugins.excel.hitl import build_excel_confirm_request
+from tidaltolabs.agent_plugins.excel.ports import ExportArtifactMeta
 from tidaltolabs.agent_plugins.excel.workbook import StreamingDualSheetWorkbookWriter
 from tidaltolabs.agent_plugins.hitl_confirm import (
     HitlCallbacks,
@@ -75,6 +76,7 @@ class ExcelExportExecutor:
         formatting: ExcelFormattingConfig | None = None,
         sql_profile: Any = None,
         dialect: str | SqlDialectAdapter | None = None,
+        writer_factory: Callable[..., Any] | None = None,
     ) -> None:
         w_cfg = write or ExcelWriteConfig()
         f_cfg = formatting or ExcelFormattingConfig()
@@ -82,6 +84,7 @@ class ExcelExportExecutor:
         self._write = w_cfg
         self._formatting = f_cfg
         self._sql_profile = sql_profile
+        self._writer_factory = writer_factory
         self._dialect_adapter = resolve_dialect_adapter(dialect if dialect is not None else sql_profile)
         self._max_rows = max(1, int(w_cfg.max_rows))
         self._sheet_max_rows = max(1, min(1_048_575, int(w_cfg.sheet_max_rows)))
@@ -191,10 +194,11 @@ class ExcelExportExecutor:
             buf = io.BytesIO()
             target_dest = buf
 
-        writer: StreamingDualSheetWorkbookWriter | None = None
+        writer: Any = None
+        factory = self._writer_factory or StreamingDualSheetWorkbookWriter
         try:
             writer = await asyncio.to_thread(
-                StreamingDualSheetWorkbookWriter,
+                factory,
                 target_dest,
                 display_headers=display_headers,
                 raw_headers=columns,
@@ -284,7 +288,20 @@ class ExcelExportExecutor:
             ):
                 truncated = True
 
-            summary = await asyncio.to_thread(writer.close, truncated=truncated)
+            if hasattr(writer, "finalize") and callable(writer.finalize):
+                meta = await asyncio.to_thread(writer.finalize, truncated=truncated)
+                if isinstance(meta, ExportArtifactMeta):
+                    summary = dict(meta.summary)
+                    summary.setdefault("rowCount", meta.row_count)
+                    summary.setdefault("truncated", meta.truncated)
+                    if meta.sheet_names:
+                        summary.setdefault("sheetNames", list(meta.sheet_names))
+                elif isinstance(meta, Mapping):
+                    summary = dict(meta)
+                else:
+                    summary = {}
+            else:
+                summary = await asyncio.to_thread(writer.close, truncated=truncated)
         except BaseException:
             if writer is not None:
                 await asyncio.shield(asyncio.to_thread(writer.abort))

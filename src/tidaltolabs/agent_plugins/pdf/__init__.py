@@ -12,6 +12,15 @@ from tidaltolabs.agent_plugins.pdf.client import (
     PdfRenderClient,
     _load_morphdoc_attr,
 )
+from tidaltolabs.agent_plugins.pdf.ports import (
+    InMemoryPdfRenderer,
+    PdfRendererPort,
+    SimplePdfRenderRequest,
+    SimpleRenderedPdf,
+    SimpleRenderedPreviewHtml,
+    SimpleReportThemeSummary,
+    fallback_normalize_pdf_filename,
+)
 
 if TYPE_CHECKING:
     from tidaltolabs.agent_plugins.pdf.client import (
@@ -58,6 +67,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DEFAULT_MARGINS",
+    "InMemoryPdfRenderer",
     "MorphdocClient",
     "MorphdocError",
     "PdfCapability",
@@ -65,10 +75,16 @@ __all__ = [
     "PdfExportExecutor",
     "PdfRenderClient",
     "PdfRenderRequest",
+    "PdfRendererPort",
     "RenderedPdf",
     "RenderedPreviewHtml",
     "ReportThemeSummary",
+    "SimplePdfRenderRequest",
+    "SimpleRenderedPdf",
+    "SimpleRenderedPreviewHtml",
+    "SimpleReportThemeSummary",
     "build_render_payload",
     "deep_merge_config",
+    "fallback_normalize_pdf_filename",
     "normalize_pdf_filename",
 ]

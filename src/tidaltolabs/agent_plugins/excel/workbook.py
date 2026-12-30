@@ -8,7 +8,7 @@ import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from tidaltolabs.agent_core import CoreError
 
@@ -20,6 +20,7 @@ from tidaltolabs.agent_plugins.excel.cells import (
     sanitize_sheet_name,
     sanitize_spreadsheet_cell,
 )
+from tidaltolabs.agent_plugins.excel.ports import ExportArtifactMeta
 from tidaltolabs.agent_plugins.excel.profiler import (
     ColumnCoverageProfile,
     RichCoverageProfiler,
@@ -33,7 +34,7 @@ class StreamingDualSheetWorkbookWriter:
 
     def __init__(
         self,
-        output_path: Path | str | io.BytesIO,
+        output_path: Path | str | BinaryIO,
         *,
         display_headers: Sequence[str],
         raw_headers: Sequence[str],
@@ -54,8 +55,14 @@ class StreamingDualSheetWorkbookWriter:
         self.write_config = w_cfg
         self.style_config = s_cfg
 
-        self._in_memory = isinstance(output_path, io.BytesIO)
-        self.output_path: Path | None = None if self._in_memory else Path(output_path)  # type: ignore[arg-type]
+        if isinstance(output_path, (str, Path, os.PathLike)):
+            self._in_memory = False
+            self._output_stream: BinaryIO | None = None
+            self.output_path: Path | None = Path(output_path)
+        else:
+            self._in_memory = True
+            self._output_stream = output_path
+            self.output_path = None
         self._summary_style: Literal["rich", "profile"] = s_cfg.summary_style
         self._row_transformer = s_cfg.row_transformer
         self._extra_sections_builder = (
@@ -187,6 +194,10 @@ class StreamingDualSheetWorkbookWriter:
         self._ws_data = ws
         self._next_row = 1
         self._current_sheet_rows = 0
+
+    def write_row(self, row: Sequence[Any]) -> int:
+        """流式写入单行明细并返回累计写入总行数。"""
+        return self.write_rows((row,))
 
     def write_rows(self, rows: Sequence[Sequence[Any]]) -> int:
         """流式写入一批明细行并按需懒切换数据分片，返回当前累计写入总行数（线程锁串行保护）。"""
@@ -536,6 +547,48 @@ class StreamingDualSheetWorkbookWriter:
             self._workbook.close()
             self._workbook_closed = True
             return summary
+
+    def finalize(
+        self,
+        *,
+        truncated: bool = False,
+        caliber_note_suffix: str | Callable[[Mapping[str, Any]], str] = "",
+        extra_summary_sections: (
+            Sequence[SummaryTableSection]
+            | Callable[[Mapping[str, Any]], Sequence[SummaryTableSection]]
+        ) = (),
+    ) -> ExportArtifactMeta:
+        """完成工作簿写入并返回标准化 `ExportArtifactMeta`（委托 `close(...)` 并回填路径与字节数）。"""
+        summary = self.close(
+            truncated=truncated,
+            caliber_note_suffix=caliber_note_suffix,
+            extra_summary_sections=extra_summary_sections,
+        )
+        byte_size: int | None = None
+        output_path_str: str | None = None
+        if self.output_path is not None:
+            output_path_str = str(self.output_path)
+            try:
+                if self.output_path.exists():
+                    byte_size = self.output_path.stat().st_size
+            except OSError:
+                byte_size = None
+        elif self._output_stream is not None and not getattr(self._output_stream, "closed", False):
+            try:
+                cur_pos = self._output_stream.tell()
+                end_pos = self._output_stream.seek(0, io.SEEK_END)
+                byte_size = int(end_pos)
+                self._output_stream.seek(cur_pos)
+            except (OSError, ValueError, io.UnsupportedOperation):
+                byte_size = None
+        return ExportArtifactMeta(
+            row_count=int(summary.get("rowCount", self._total_rows)),
+            truncated=bool(summary.get("truncated", truncated)),
+            sheet_names=tuple(str(n) for n in summary.get("sheetNames", ())),
+            output_path=output_path_str,
+            byte_size=byte_size,
+            summary=summary,
+        )
 
     def abort(self) -> None:
         """异常或取消时串行安全关闭底层工作簿句柄并删除残缺临时文件。"""

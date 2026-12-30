@@ -22,6 +22,11 @@ from tidaltolabs.agent_core import (
 )
 
 from tidaltolabs.agent_plugins._version import __version__
+from tidaltolabs.agent_plugins.pdf.ports import (
+    PdfRendererPort,
+    SimplePdfRenderRequest,
+    fallback_normalize_pdf_filename,
+)
 
 if TYPE_CHECKING:
     from tidaltolabs.morphdoc import (
@@ -355,10 +360,39 @@ class PdfRenderClient:
         await self._morphdoc.aclose()
 
 
+def _build_pdf_render_request(pdf_client: PdfRendererPort, **kwargs: Any) -> Any:
+    """按端口类型与依赖可用性构造请求 DTO（无 `morphdoc` 且非 `PdfRenderClient` 时回退 `SimplePdfRenderRequest`）。"""
+    if isinstance(pdf_client, PdfRenderClient):
+        req_cls: Any = _load_morphdoc_attr("PdfRenderRequest")
+    else:
+        try:
+            req_cls = _load_morphdoc_attr("PdfRenderRequest")
+        except CoreError:
+            req_cls = SimplePdfRenderRequest
+    return req_cls(**kwargs)
+
+
+def _normalize_pdf_filename_for_client(
+    pdf_client: PdfRendererPort,
+    source_file_name: str | None,
+    *,
+    fallback_title: str | None = None,
+) -> str:
+    """按端口类型与可选依赖可用性清洗输出 PDF 文件名。"""
+    if isinstance(pdf_client, PdfRenderClient):
+        norm_fn = _load_morphdoc_attr("normalize_pdf_filename")
+        return str(norm_fn(source_file_name, fallback_title=fallback_title))
+    try:
+        norm_fn = _load_morphdoc_attr("normalize_pdf_filename")
+        return str(norm_fn(source_file_name, fallback_title=fallback_title))
+    except CoreError:
+        return fallback_normalize_pdf_filename(source_file_name, fallback_title=fallback_title)
+
+
 class PdfExportExecutor:
     """将 Markdown 文档转绘为可下载 PDF 产物的异步执行器。"""
 
-    def __init__(self, pdf_client: PdfRenderClient, *, default_theme: str | None = None) -> None:
+    def __init__(self, pdf_client: PdfRendererPort, *, default_theme: str | None = None) -> None:
         self._client = pdf_client
         self._default_theme = str(default_theme).strip() if default_theme and str(default_theme).strip() else None
 
@@ -411,8 +445,8 @@ class PdfExportExecutor:
         )
         extra_css = payload.get("extraCss") if "extraCss" in payload else payload.get("extra_css")
         await progress("rendering_pdf", 60, "正在通过同源分页引擎排版生成 PDF")
-        req_cls = _load_morphdoc_attr("PdfRenderRequest")
-        request = req_cls(
+        request = _build_pdf_render_request(
+            self._client,
             markdown=markdown,
             title=title,
             theme=req_theme,
@@ -447,9 +481,12 @@ class PdfExportExecutor:
             pdf_bytes = await self._client.render_pdf(request)
         if await ctx.is_cancelled():
             raise asyncio.CancelledError("PDF 导出任务已取消")
-        norm_filename_fn = _load_morphdoc_attr("normalize_pdf_filename")
         return ArtifactResult(
-            filename=str(norm_filename_fn(resolved_file_name, fallback_title=title)),
+            filename=_normalize_pdf_filename_for_client(
+                self._client,
+                resolved_file_name,
+                fallback_title=title,
+            ),
             mime_type="application/pdf",
             content=pdf_bytes,
             summary_payload={"title": title, "theme": resolved_theme, "sizeBytes": len(pdf_bytes)},
@@ -461,7 +498,7 @@ class PdfCapability:
 
     def __init__(
         self,
-        pdf_client: PdfRenderClient,
+        pdf_client: PdfRendererPort,
         *,
         default_theme: str | None = None,
         modes: tuple[str, ...] = (),

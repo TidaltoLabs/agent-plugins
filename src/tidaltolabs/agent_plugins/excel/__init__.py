@@ -22,6 +22,11 @@ from tidaltolabs.agent_plugins.excel.config import (
     ExcelFormattingConfig,
     ExcelHitlConfig,
 )
+from tidaltolabs.agent_plugins.excel.ports import (
+    ExportArtifactMeta,
+    InMemoryTabularExportWriter,
+    TabularExportWriter,
+)
 from tidaltolabs.agent_plugins.excel.profiler import (
     ColumnCoverageProfile,
     RichCoverageProfiler,
@@ -322,6 +327,7 @@ __all__ = [
     "ExcelHitlConfig",
     "ExcelHitlGranularityInspector",
     "ExcelWriteConfig",
+    "ExportArtifactMeta",
     "ExportCandidate",
     "ExportCandidateCaptureHook",
     "ExportChunkSpec",
@@ -333,6 +339,7 @@ __all__ = [
     "ExportSqlCapturePolicy",
     "FastlaneReuseDecision",
     "GranularityAwareFastlaneGuard",
+    "InMemoryTabularExportWriter",
     "KeyPrefixBucketChunkStrategy",
     "KeyPrefixChunkConfig",
     "MysqlDialectAdapter",
@@ -350,6 +357,7 @@ __all__ = [
     "StreamingDualSheetWorkbookWriter",
     "SummaryTableSection",
     "TabularBatchFetcher",
+    "TabularExportWriter",
     "TopLevelLimitScan",
     "WorkbookStyleConfig",
     "analyze_plain_select",

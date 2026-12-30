@@ -8,7 +8,7 @@ import json
 import math
 from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 from tidaltolabs.agent_llm import ChatOptions, LlmMessage, LlmRouter
 
@@ -131,6 +131,21 @@ class JudgeResult:
         if self.error is not None:
             out["error"] = self.error
         return out
+
+
+@runtime_checkable
+class ReplyJudgeProtocol(Protocol):
+    """回复质量评审器窄端口（严格对齐 `LlmReplyJudge.evaluate_with_timeout` 签名）。"""
+
+    async def evaluate_with_timeout(
+        self,
+        *,
+        timeout_seconds: float,
+        question: str,
+        reply: str,
+        tool_results: Sequence[tuple[str, str]] = (),
+        eval_model: str | None = None,
+    ) -> JudgeResult: ...
 
 
 class LlmReplyJudge:

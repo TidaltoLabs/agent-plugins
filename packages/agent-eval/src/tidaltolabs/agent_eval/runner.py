@@ -23,7 +23,7 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_eval._http_sse import RichTelemetryBuffer, validate_path_template
 from tidaltolabs.agent_eval.async_runner import RemoteHttpSseEvalTransport, RemoteSseTransportConfig
-from tidaltolabs.agent_eval.judge import LlmReplyJudge
+from tidaltolabs.agent_eval.judge import ReplyJudgeProtocol
 from tidaltolabs.agent_eval.metrics import percentile_value
 from tidaltolabs.agent_eval.models import (
     DecisionTelemetryProbe,
@@ -35,6 +35,11 @@ from tidaltolabs.agent_eval.models import (
     _merge_unique,
     case_result_to_rule_turn,
     suite_report_to_baseline,
+)
+from tidaltolabs.agent_eval.ports import (
+    RemoteSseSingleTurnTransport,
+    SingleTurnEvalOutcome,
+    SingleTurnEvalTransport,
 )
 from tidaltolabs.agent_eval.rules import LEXICAL_PREFIX, EvalRuleEngine
 from tidaltolabs.agent_eval.runmark import (
@@ -99,7 +104,7 @@ async def _finalize_case_result(
     llm_calls: int = 0,
     node_errors: tuple[dict[str, Any], ...] = (),
     rule_engine: EvalRuleEngine | None = None,
-    judge: LlmReplyJudge | None = None,
+    judge: ReplyJudgeProtocol | None = None,
     judge_timeout_seconds: float = 30.0,
 ) -> EvalCaseResult:
     """合并基础断言、规则引擎硬/软失败拆分与可选 LLM 评审结果。"""
@@ -232,7 +237,7 @@ class GoldenEvalRunner:
         *,
         concurrency: int = 4,
         rule_engine: EvalRuleEngine | None = None,
-        judge: LlmReplyJudge | None = None,
+        judge: ReplyJudgeProtocol | None = None,
         trace_collector: DecisionTraceCollector | None = None,
         judge_timeout_seconds: float = 30.0,
         runmark_store: RunMarkStore | None = None,
@@ -456,19 +461,19 @@ class RemoteEvalConfig:
 
     concurrency: int = 4
     rule_engine: EvalRuleEngine | None = None
-    judge: LlmReplyJudge | None = None
+    judge: ReplyJudgeProtocol | None = None
     judge_timeout_seconds: float = 30.0
     runmark_store: RunMarkStore | None = None
 
 
 class RemoteSseEvalRunner:
-    """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（支持 19 类标准 SSE v1 解析）。"""
+    """面向线上/预发 Agent SSE 服务端的黄金评测并发运行器（面向 `SingleTurnEvalTransport` 窄端口）。"""
 
     def __init__(
         self,
         base_url: str | None = None,
         *,
-        transport: RemoteHttpSseEvalTransport | None = None,
+        transport: SingleTurnEvalTransport | RemoteHttpSseEvalTransport | None = None,
         transport_config: RemoteSseTransportConfig | None = None,
         config: RemoteEvalConfig | None = None,
     ) -> None:
@@ -477,18 +482,17 @@ class RemoteSseEvalRunner:
         cfg = config or RemoteEvalConfig()
         self.config = cfg
         if transport is not None:
-            self._transport = transport
+            if isinstance(transport, SingleTurnEvalTransport):
+                self._transport: SingleTurnEvalTransport = transport
+            else:
+                self._transport = RemoteSseSingleTurnTransport(transport)
             self._owns_transport = False
         else:
             assert base_url is not None
-            self._transport = RemoteHttpSseEvalTransport(base_url, config=transport_config)
+            self._transport = RemoteSseSingleTurnTransport(
+                RemoteHttpSseEvalTransport(base_url, config=transport_config)
+            )
             self._owns_transport = True
-        self._base_url = self._transport._base_url
-        self._stream_path = self._transport._stream_path
-        self._start_run_path = self._transport._start_run_path
-        self._stream_run_path = self._transport._stream_run_path
-        self._run_id_extractor = self._transport._run_id_extractor
-        self._session = self._transport._session
         self._concurrency = max(1, cfg.concurrency)
         self._rule_engine = cfg.rule_engine
         self._judge = cfg.judge
@@ -496,6 +500,12 @@ class RemoteSseEvalRunner:
         self._runmark_store = cfg.runmark_store
         self.last_runmark_reused: bool = False
         self.last_runmark_reason: str | None = None
+
+    @property
+    def _stream_path(self) -> str | None:
+        """向后兼容只读属性：委托底层传输的公开 `stream_path`，避免穿透私有成员。"""
+        val = getattr(self._transport, "stream_path", None)
+        return str(val) if isinstance(val, str) else None
 
     async def aclose(self) -> None:
         """释放内部自建的 HTTP 连接池（外部注入的 `transport` 由调用方托管）。"""
@@ -505,144 +515,35 @@ class RemoteSseEvalRunner:
     async def _run_one(self, case: EvalCase, sem: asyncio.Semaphore) -> EvalCaseResult:
         async with sem:
             t0 = time.perf_counter()
-            events: list[str] = []
-            chunks: list[str] = []
-            finish_reason: str | None = None
-            prompt_tokens = 0
-            completion_tokens = 0
-            cached_tokens = 0
-            telemetry: dict[str, Any] = {}
-            failures: list[str] = []
-            tool_calls: list[tuple[str, dict[str, Any]]] = []
-            tool_results: list[tuple[str, str]] = []
-            step_names: dict[str, str] = {}
-            ignored_step_ids: set[str] = set()
-            pending_confirm: tuple[str, dict[str, Any]] | None = None
-            transitions: list[dict[str, Any]] = []
-            node_errors: list[dict[str, Any]] = []
-            rich_buf = RichTelemetryBuffer()
-            llm_calls_counted = 0
-
-            body = {
-                "message": case.prompt,
-                "mode": case.mode,
-                "metadata": dict(case.metadata),
-            }
-            stream_method = "POST"
-            url = f"{self._base_url}{self._stream_path}"
-            stream_json: Mapping[str, Any] | None = body
             try:
-                if self._start_run_path is not None and self._stream_run_path is not None:
-                    resolved_url, err_status, err_msg = await self._session.start_two_stage_run(
-                        self._start_run_path,
-                        self._stream_run_path,
-                        json_body=body,
-                        run_id_extractor=self._run_id_extractor,
-                    )
-                    if err_msg is not None or resolved_url is None:
-                        if err_status is not None:
-                            node_errors.append({"node": f"HTTP_{err_status}", "err": err_msg or ""})
-                        failures.append(err_msg or "两段式启动失败")
-                        return await _finalize_case_result(
-                            case,
-                            elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                            full_text="",
-                            finish_reason=None,
-                            events=events,
-                            prompt_tokens=0,
-                            completion_tokens=0,
-                            cached_tokens=0,
-                            failures=failures,
-                            telemetry=telemetry,
-                            tool_calls=(),
-                            tool_results=(),
-                            pending_confirm=None,
-                            transitions=(),
-                            llm_calls=0,
-                            node_errors=tuple(node_errors),
-                            rule_engine=self._rule_engine,
-                            judge=self._judge,
-                            judge_timeout_seconds=self._judge_timeout_seconds,
-                        )
-                    stream_method = "GET"
-                    url = resolved_url
-                    stream_json = None
-
-                def _on_frame(frame: Any) -> None:
-                    nonlocal finish_reason, prompt_tokens, completion_tokens, cached_tokens
-                    nonlocal telemetry, pending_confirm, llm_calls_counted
-                    events.append(frame.event)
-                    p = frame.payload
-                    if isinstance(p, ContentDeltaPayload):
-                        chunks.append(p.delta)
-                    elif frame.event == "content_reset":
-                        chunks.clear()
-                    elif rich_buf.observe(p):
-                        return
-                    elif isinstance(p, PhaseChangedPayload):
-                        transitions.append(p.model_dump(by_alias=True, exclude_none=True))
-                        if p.to_phase in {"call_llm", "synthesis"} and not p.is_subagent:
-                            llm_calls_counted += 1
-                    elif isinstance(p, HitlRequestEventPayload):
-                        pending_confirm = _extract_hitl_pending_confirm(p)
-                    elif isinstance(p, StepStartPayload):
-                        if p.hidden:
-                            ignored_step_ids.add(p.step_id)
-                        else:
-                            step_names[p.step_id] = p.tool_name
-                            tool_calls.append((p.tool_name, dict(p.args_summary or {})))
-                    elif isinstance(p, StepEndPayload):
-                        if p.step_id not in ignored_step_ids:
-                            t_name = step_names.get(p.step_id, p.step_id)
-                            obs_summary = p.summary or p.error_code or p.status
-                            tool_results.append((t_name, str(obs_summary)))
-                    elif isinstance(p, DonePayload):
-                        finish_reason = p.finish_reason
-                        usage = p.usage or {}
-                        prompt_tokens = int(usage.get("promptTokens") or 0)
-                        completion_tokens = int(usage.get("completionTokens") or 0)
-                        cached_tokens = int(usage.get("cachedTokens") or 0)
-                        if isinstance(p.telemetry, Mapping):
-                            telemetry = dict(p.telemetry)
-                    elif isinstance(p, ErrorPayload):
-                        node_errors.append({"node": p.error_code, "err": p.message})
-                        failures.append(f"触发异常事件 {p.error_code}: {p.message}")
-
-                status_code = await self._session.stream_sse(
-                    stream_method,
-                    url,
-                    json_body=stream_json,
-                    on_frame=_on_frame,
-                )
-                if status_code >= 400:
-                    msg = f"HTTP 状态异常: {status_code}"
-                    node_errors.append({"node": f"HTTP_{status_code}", "err": msg})
-                    failures.append(msg)
+                outcome = await self._transport.run_case(case)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                node_errors.append({"node": type(exc).__name__, "err": str(exc)})
-                failures.append(f"远端 SSE 请求异常: {exc}")
-
-            rich_buf.apply_defaults(telemetry)
-            telem_llm_calls = int(telemetry.get("llmCalls") or 0)
-            eff_llm_calls = max(llm_calls_counted, telem_llm_calls)
+                outcome = SingleTurnEvalOutcome(
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    failures=(f"远端 SSE 请求异常: {exc}",),
+                    node_errors=({"node": type(exc).__name__, "err": str(exc)},),
+                )
 
             return await _finalize_case_result(
                 case,
-                elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                full_text="".join(chunks),
-                finish_reason=finish_reason,
-                events=events,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                cached_tokens=cached_tokens,
-                failures=failures,
-                telemetry=telemetry,
-                tool_calls=tuple(tool_calls),
-                tool_results=tuple(tool_results),
-                pending_confirm=pending_confirm,
-                transitions=tuple(transitions),
-                llm_calls=eff_llm_calls,
-                node_errors=tuple(node_errors),
+                elapsed_ms=outcome.elapsed_ms,
+                full_text=outcome.full_text,
+                finish_reason=outcome.finish_reason,
+                events=list(outcome.events),
+                prompt_tokens=outcome.prompt_tokens,
+                completion_tokens=outcome.completion_tokens,
+                cached_tokens=outcome.cached_tokens,
+                failures=list(outcome.failures),
+                telemetry=dict(outcome.telemetry),
+                tool_calls=outcome.tool_calls,
+                tool_results=outcome.tool_results,
+                pending_confirm=outcome.pending_confirm,
+                trace_events=outcome.trace_events,
+                transitions=outcome.transitions,
+                llm_calls=outcome.llm_calls,
+                node_errors=outcome.node_errors,
                 rule_engine=self._rule_engine,
                 judge=self._judge,
                 judge_timeout_seconds=self._judge_timeout_seconds,

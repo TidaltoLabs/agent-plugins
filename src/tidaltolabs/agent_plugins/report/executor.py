@@ -239,7 +239,7 @@ class DeepReportExecutor:
         )
         effective_theme = (
             self._pdf_client.resolve_effective_theme(req_theme)
-            if self._pdf_client is not None
+            if self._pdf_client is not None and hasattr(self._pdf_client, "resolve_effective_theme")
             else (req_theme or "formal-report")
         )
         summary_meta: dict[str, Any] = {
@@ -256,11 +256,11 @@ class DeepReportExecutor:
 
         safe_name = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", title).replace("..", "_").strip(" ._") or "report"
         if effective_format == "pdf" and self._pdf_client is not None:
-            from tidaltolabs.agent_plugins.pdf.client import PdfRenderRequest
+            from tidaltolabs.agent_plugins.pdf.client import _build_pdf_render_request
 
             render_timeout = self._stage_timeouts.get("render")
             render_coro = self._pdf_client.render_pdf(
-                PdfRenderRequest(markdown=cleaned_md, title=title, theme=req_theme)
+                _build_pdf_render_request(self._pdf_client, markdown=cleaned_md, title=title, theme=req_theme)
             )
             pdf_bytes = (
                 await asyncio.wait_for(render_coro, timeout=render_timeout)

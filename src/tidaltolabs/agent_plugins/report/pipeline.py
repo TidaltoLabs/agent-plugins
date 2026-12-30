@@ -113,7 +113,9 @@ class ReportCapability:
             draft_ttl_seconds = 1800
             default_theme = str(exec_cfg.default_theme).strip() if exec_cfg.default_theme else None
             inferred_theme = default_theme or (
-                exec_cfg.pdf_client.resolve_effective_theme(None) if exec_cfg.pdf_client is not None else None
+                exec_cfg.pdf_client.resolve_effective_theme(None)
+                if exec_cfg.pdf_client is not None and hasattr(exec_cfg.pdf_client, "resolve_effective_theme")
+                else None
             )
             eff_confirm_spec = hitl_cfg.confirm_spec or (
                 ReportPlanHitlSpec(default_theme=inferred_theme) if inferred_theme is not None else None
