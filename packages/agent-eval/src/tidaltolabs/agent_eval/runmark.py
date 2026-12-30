@@ -6,14 +6,16 @@ import copy
 import errno
 import hashlib
 import json
-import os
-import stat
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from tidaltolabs.agent_eval._runmark_io import (
+    _read_regular_text,
+    atomic_write_json,
+)
 
 RUNMARK_SCHEMA_VERSION = 1
 
@@ -58,67 +60,7 @@ def compute_case_inputs_sha256(cases: Sequence[Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _reject_symlink_path(target: Path) -> None:
-    """拒绝符号链接目标文件及非系统根级符号链接父目录（兼顾 macOS `/tmp`、`/var`）。"""
-    if target.is_symlink():
-        raise OSError(errno.ELOOP, f"拒绝访问符号链接路径：{target}", str(target))
-    cur = target.parent
-    while cur != cur.parent and not cur.exists() and not cur.is_symlink():
-        cur = cur.parent
-    if cur.is_symlink() and not (cur.is_absolute() and cur.parent == Path(cur.anchor)):
-        raise OSError(errno.ELOOP, f"拒绝通过符号链接目录访问：{cur}", str(cur))
-
-
-def _read_regular_text(path: Path) -> str:
-    """安全读取普通 UTF-8 文本文件（防软链与非普通文件阻塞）。"""
-    _reject_symlink_path(path)
-    flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"目标不是普通文件：{path}")
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "r", encoding="utf-8") as fh:
-        return fh.read()
-
-
-def atomic_write_json(path: str | Path, data: Mapping[str, Any], *, indent: int = 2) -> Path:
-    """通过防软链校验与同目录 `mkstemp` + `fsync` + `os.replace` 原子写入 UTF-8 JSON 文件。"""
-    target = Path(path)
-    _reject_symlink_path(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_path(target)
-    rendered = json.dumps(dict(data), ensure_ascii=False, indent=indent) + "\n"
-    tmp_path: Path | None = None
-    try:
-        fd, raw_tmp = tempfile.mkstemp(
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(raw_tmp)
-        try:
-            fh = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            os.close(fd)
-            raise
-        with fh:
-            fh.write(rendered)
-            fh.flush()
-            os.fsync(fh.fileno())
-        _reject_symlink_path(target)
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-    return target
+RUNMARK_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -269,13 +211,15 @@ class FileRunMarkStore:
         return self._report_cache_path
 
     def _load_json_dict(self, path: Path) -> dict[str, Any] | None:
-        """安全读取 JSON 对象文件；不存在或损坏返回 `None`，命中软链抛出 `OSError`。"""
+        """安全读取 JSON 对象文件；不存在、为目录或损坏返回 `None`，命中软链与权限错误抛出 `OSError`。"""
         try:
             text = _read_regular_text(path)
-        except FileNotFoundError:
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return None
-        except IsADirectoryError:
-            return None
+        except OSError as exc:
+            if exc.errno in (errno.EISDIR, errno.ENOTDIR):
+                return None
+            raise
         try:
             raw = json.loads(text)
         except (ValueError, TypeError):
@@ -371,13 +315,14 @@ def check_runmark_reusable(
     """检查磁盘上的 `runmark` 是否可复用，并返回 `(可复用标志, 不可复用诊断)`。"""
     target = Path(path)
     try:
-        _reject_symlink_path(target)
-        if not target.is_file():
-            return False, f"runmark 文件不存在：{target}"
         raw = json.loads(_read_regular_text(target))
         if not isinstance(raw, Mapping):
             return False, f"runmark 格式非法（期望 JSON 对象）：{target}"
         mark = RunMark.from_dict(raw)
+    except FileNotFoundError:
+        return False, f"runmark 文件不存在：{target}"
+    except (IsADirectoryError, NotADirectoryError):
+        return False, f"runmark 不是普通文件：{target}"
     except (OSError, ValueError, TypeError) as exc:
         return False, f"runmark 读取或解析失败（{type(exc).__name__}）：{exc}"
     reason = mark.why_not(

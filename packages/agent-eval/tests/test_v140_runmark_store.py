@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -399,16 +401,28 @@ def test_file_runmark_store_atomic_and_legacy_helpers(
     assert cached == {"total": 2, "ok": True}
     assert eff_sha == inp_sha and eff_cache == cache_path and reason is None
 
-    # os.replace 失败时应清理 .tmp 且保留原文件内容
+    # os.replace 失败时应以同目录 dir_fd 清理 .tmp 且保留原文件内容
     original = mark_path.read_text(encoding="utf-8")
+    replace_kwargs: dict[str, Any] = {}
+    unlink_calls: list[dict[str, Any]] = []
+    real_unlink = os.unlink
 
-    def _boom_replace(_src: Any, _dst: Any) -> None:
+    def _boom_replace(_src: Any, _dst: Any, **kwargs: Any) -> None:
+        replace_kwargs.update(kwargs)
         raise OSError("disk full simulated")
 
+    def _spy_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+        unlink_calls.append({"path": str(path), "dir_fd": dir_fd})
+        real_unlink(path, dir_fd=dir_fd)
+
     monkeypatch.setattr(os, "replace", _boom_replace)
+    monkeypatch.setattr(os, "unlink", _spy_unlink)
     with pytest.raises(OSError, match="disk full simulated"):
         atomic_write_json(mark_path, {"broken": True})
     monkeypatch.undo()
+    assert isinstance(replace_kwargs.get("src_dir_fd"), int)
+    assert replace_kwargs["src_dir_fd"] == replace_kwargs.get("dst_dir_fd")
+    assert len(unlink_calls) == 1 and unlink_calls[0]["dir_fd"] == replace_kwargs["src_dir_fd"]
     assert mark_path.read_text(encoding="utf-8") == original
     assert list(mark_path.parent.glob("*.tmp")) == []
 
@@ -482,13 +496,17 @@ def test_file_runmark_store_rejects_symlinks(tmp_path: Path) -> None:
     )
     assert cached is None and reason is not None and "符号链接" in reason
 
-    # 2) 悬空软链
+    # 2) 悬空软链（读写均拒绝）
     dangling = tmp_path / "dangling.runmark.json"
     dangling.symlink_to(tmp_path / "does_not_exist.json")
-    with pytest.raises(OSError, match="符号链接"):
+    with pytest.raises(OSError, match="符号链接") as exc_dangling_w:
         atomic_write_json(dangling, {"a": 1})
+    assert exc_dangling_w.value.errno == errno.ELOOP
+    with pytest.raises(OSError, match="符号链接") as exc_dangling_r:
+        FileRunMarkStore(dangling).load_runmark()
+    assert exc_dangling_r.value.errno == errno.ELOOP
 
-    # 3) 非系统根级父目录软链（直接父目录及未创建嵌套子目录）
+    # 3) 非系统根级父目录软链（直接父目录、未创建嵌套子目录、已存在子目录祖先）
     real_dir = tmp_path / "real_dir"
     real_dir.mkdir()
     sym_dir = tmp_path / "sym_dir"
@@ -509,6 +527,133 @@ def test_file_runmark_store_rejects_symlinks(tmp_path: Path) -> None:
         sys_tmp_store.save_runmark(RunMark("c", "i", "1"))
         loaded = sys_tmp_store.load_runmark()
         assert loaded is not None and loaded.checkpoint_sha256 == "c"
+
+
+def test_p1_4_intermediate_symlink_ancestor_and_p2_7_directory_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 P1-4（已存在子目录下的中间软链祖先绕过）与 P2-7（目录路径读取返回 None）。"""
+    import tidaltolabs.agent_eval._runmark_io as rm_io
+
+    # P1-4 PoC：link_dir -> real_target_dir 且 real_target_dir/sub 已存在
+    real_target_dir = tmp_path / "real_target_dir"
+    existing_sub = real_target_dir / "sub"
+    existing_sub.mkdir(parents=True)
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_target_dir)
+    poc_target = link_dir / "sub" / "runmark.json"
+    poc_store = FileRunMarkStore(poc_target)
+
+    with pytest.raises(OSError, match="符号链接") as exc_save:
+        poc_store.save_runmark(RunMark("c", "i", "1"))
+    assert exc_save.value.errno == errno.ELOOP
+    with pytest.raises(OSError, match="符号链接") as exc_load:
+        poc_store.load_runmark()
+    assert exc_load.value.errno == errno.ELOOP
+    assert list(existing_sub.iterdir()) == []
+
+    ok_poc, diag_poc = check_runmark_reusable(
+        poc_target,
+        checkpoint_sha256="c",
+        case_inputs_sha256="i",
+        contract_version="1",
+    )
+    assert not ok_poc and diag_poc is not None and "符号链接" in diag_poc
+
+    # 相对路径与包含 .. 的未折叠路径均须逐段拒绝中间软链
+    monkeypatch.chdir(tmp_path)
+    rel_target = Path("link_dir") / "sub" / "runmark.json"
+    with pytest.raises(OSError, match="符号链接"):
+        FileRunMarkStore(rel_target).save_runmark(RunMark("c", "i", "1"))
+    dotdot_target = link_dir / ".." / "real_target_dir" / "runmark.json"
+    with pytest.raises(OSError, match="符号链接"):
+        FileRunMarkStore(dotdot_target).save_runmark(RunMark("c", "i", "1"))
+    assert list(real_target_dir.iterdir()) == [existing_sub]
+
+    # 非根级的 tmp 软链不得享受 /tmp 白名单豁免
+    non_root_tmp = tmp_path / "tmp"
+    non_root_tmp.symlink_to(real_target_dir)
+    with pytest.raises(OSError, match="符号链接"):
+        FileRunMarkStore(non_root_tmp / "sub" / "runmark.json").save_runmark(RunMark("c", "i", "1"))
+    with pytest.raises(OSError, match="符号链接"):
+        rm_io._reject_symlink_path(non_root_tmp / "sub" / "runmark.json")
+    with pytest.raises(OSError, match="符号链接"):
+        rm_io._reject_symlink_path(poc_target)
+
+    # 非 POSIX 回退路径也须逐段拒绝已存在子目录下的中间软链
+    monkeypatch.setattr(rm_io, "_supports_dir_fd_ops", lambda: False)
+    with pytest.raises(OSError, match="符号链接"):
+        poc_store.save_runmark(RunMark("c", "i", "1"))
+    with pytest.raises(OSError, match="符号链接"):
+        poc_store.load_runmark()
+    monkeypatch.undo()
+
+    # 软链指向目录（作为目标文件）或软链指向普通文件（作为父目录）必须继续抛 ELOOP
+    with pytest.raises(OSError, match="符号链接"):
+        FileRunMarkStore(link_dir).load_runmark()
+    plain_file = tmp_path / "plain.txt"
+    plain_file.write_text("not a dir", encoding="utf-8")
+    sym_to_file = tmp_path / "sym_to_file"
+    sym_to_file.symlink_to(plain_file)
+    with pytest.raises(OSError, match="符号链接"):
+        FileRunMarkStore(sym_to_file / "runmark.json").load_runmark()
+
+    # P2-7 PoC：真实目录路径读取返回 None，写入抛 IsADirectoryError
+    existing_dir = tmp_path / "existing_dir"
+    existing_dir.mkdir()
+    dir_target_store = FileRunMarkStore(existing_dir)
+    assert dir_target_store.load_runmark() is None
+    assert dir_target_store.load_report() is None
+    with pytest.raises(IsADirectoryError):
+        dir_target_store.save_runmark(RunMark("c", "i", "1"))
+    ok_dir, diag_dir = check_runmark_reusable(
+        existing_dir,
+        checkpoint_sha256="c",
+        case_inputs_sha256="i",
+        contract_version="1",
+    )
+    assert not ok_dir and diag_dir is not None and "不是普通文件" in diag_dir
+
+    # 普通文件作父目录（非软链 ENOTDIR）与根/当前目录读取均返回 None
+    assert FileRunMarkStore(plain_file / "runmark.json").load_runmark() is None
+    with pytest.raises(NotADirectoryError):
+        FileRunMarkStore(plain_file / "runmark.json").save_runmark(RunMark("c", "i", "1"))
+    assert FileRunMarkStore(Path("/")).load_runmark() is None
+    assert FileRunMarkStore(Path(".")).load_runmark() is None
+
+    # FIFO 非阻塞拒绝且不挂起
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "pipe.runmark.json"
+        os.mkfifo(fifo_path)
+        with pytest.raises(OSError, match="不是普通文件"):
+            FileRunMarkStore(fifo_path).load_runmark()
+
+    # 权限错误语义必须保留（root 用户会忽略 chmod 000）
+    if os.name == "posix" and os.geteuid() != 0:
+        unreadable = tmp_path / "secret.runmark.json"
+        unreadable.write_text("{}", encoding="utf-8")
+        os.chmod(unreadable, 0)
+        try:
+            with pytest.raises(PermissionError):
+                FileRunMarkStore(unreadable).load_runmark()
+        finally:
+            os.chmod(unreadable, stat.S_IRUSR | stat.S_IWUSR)
+
+    # 非空目录 fsync 调用验证：写入成功路径应以 dir_fd 刷盘目录
+    fsync_fds: list[int] = []
+    real_fsync = os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_fds.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    valid_path = tmp_path / "durability" / "ok.runmark.json"
+    FileRunMarkStore(valid_path).save_runmark(RunMark("c", "i", "1"))
+    monkeypatch.undo()
+    assert len(fsync_fds) >= 2
+    assert valid_path.is_file()
 
 
 @pytest.mark.asyncio
