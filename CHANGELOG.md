@@ -2,6 +2,24 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.5.1] - 2026-12-30
+
+### 新增与端口解耦
+- **`pdf` / `safety` / `excel` / `agent-eval` 四组窄端口协议与内存参考桩**：
+  - `pdf`：新增 `PdfRendererPort`、零 `morphdoc`/`httpx` 依赖的 `SimplePdfRenderRequest` 与 `InMemoryPdfRenderer`；`PdfExportExecutor` / `PdfCapability` / `DeepReportExecutor` / `ReportExecutionConfig` 放宽接受端口协议并在缺失 `morphdoc` 时自动回退；`ReportPipeline` / `DeepReportExecutor` 兼容无 `resolve_effective_theme` 的极简实现。
+  - `safety`：新增 `LexicalSafetyMatcher`、`SemanticSafetyRecheckerPort`、`InMemoryLexicalMatcher` 与 `StubSemanticSafetyRechecker`；`SafetyCheckResult` 收敛至 `ports.py` 并由 `guard.py` 显式再导出；`SemanticSafetyRechecker.recheck` 支持 `router=None` 兜底与 `context` 参数；`TwoStageSafetyGuardHook` 保留默认复核器 `ctx=None` 词法直拦兼容，外部自定义复核器支持无 `ctx` 复核并按策略兜底且不吞 `CancelledError`。
+  - `excel`：新增 `ExportArtifactMeta`、`TabularExportWriter` 与 `InMemoryTabularExportWriter`（零 `agent-runtime` 导入）；`StreamingDualSheetWorkbookWriter` 支持 `BinaryIO`、`write_row` 与 `finalize`（兼容 `close`）；`ExcelExportExecutor` 支持可选 `writer_factory` 并兼容 `finalize`/`close`。
+  - `agent-eval`：新增 `SingleTurnEvalOutcome`、`SingleTurnEvalTransport`、`ReplyJudgeProtocol`、`RemoteSseSingleTurnTransport`、`InMemorySingleTurnEvalTransport` 与 `StubReplyJudge`；`RemoteSseEvalRunner` 面向单轮传输窄端口并兼容旧传输；`GoldenEvalRunner` / `RemoteEvalConfig` / `_finalize_case_result` 放宽接受 `ReplyJudgeProtocol`。
+
+### 修复与边界加固（R15）
+- **`excel`（P1-4）**：`ExcelExportExecutor.run` 中对 `writer.abort()` 进行 `callable` 校验与异常隔离（记录 warning），防止缺失或抛错掩盖原始异常及跳过 `tmp_path` 清理。
+- **`excel`（P1-5）**：`StreamingDualSheetWorkbookWriter.finalize` 探测流字节数时同时捕获 `AttributeError`，兼容无 `tell()`/`seek()` 的只写流。
+- **`pdf`（P1-6）**：`fallback_normalize_pdf_filename` 过滤 Unicode `Cc`/`Cf` 控制与 Bidi 字符，源名清洗为空时先回退 `fallback_title`，仍为空再落 `document.pdf`。
+- **`agent-eval`（P2-1）**：`RemoteHttpSseEvalTransport` 新增 `base_url` / `stream_path` / `start_run_path` / `stream_run_path` / `run_id_extractor` / `session` 公开只读属性，`RemoteSseSingleTurnTransport` 优先走公开属性消除私有属性穿透，并兼容旧版鸭子类型桩。
+
+### 版本与依赖同步
+- 双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）及 `__version__` 锁步升版至 `1.5.1`，全部跨仓 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖下界统一对齐至 `>=1.5.1,<2.0`（保留 `tidaltolabs-markdown-*` 与 `tidaltolabs-morphdoc` 约束不变），并刷新 `uv.lock`。
+
 ## [1.5.0] - 2026-12-30
 
 ### 新增与依赖对齐

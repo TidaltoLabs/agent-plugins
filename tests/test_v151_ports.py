@@ -169,7 +169,7 @@ async def test_in_memory_pdf_renderer_and_executors_without_morphdoc(monkeypatch
     )
     assert art.mime_type == "application/pdf"
     assert art.filename == "演示_报告.pdf"
-    assert art.content.startswith(b"%PDF-1.4")
+    assert art.content is not None and art.content.startswith(b"%PDF-1.4")
     assert isinstance(stub.requests[-1], SimplePdfRenderRequest)
     assert art.summary_payload["theme"] == "executive"
     assert events
@@ -209,7 +209,7 @@ async def test_in_memory_pdf_renderer_and_executors_without_morphdoc(monkeypatch
         _progress,
     )
     assert rep_art.filename == "营收专项.pdf"
-    assert rep_art.content.startswith(b"%PDF-1.4")
+    assert rep_art.content is not None and rep_art.content.startswith(b"%PDF-1.4")
     assert isinstance(minimal.last_request, SimplePdfRenderRequest)
 
     # PdfCapability 可直接挂载内存桩
