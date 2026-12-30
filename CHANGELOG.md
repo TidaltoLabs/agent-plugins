@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.4.0] - 2026-12-30
+
+### 新增与修复
+- **`tidaltolabs-agent-eval`**：
+  - 抽象 `RunMarkStore` 窄端口 Protocol 并提供 `FileRunMarkStore` / `InMemoryRunMarkStore` 实现，支持零磁盘纯内存续跑，同时保持旧有辅助接口兼容。
+  - 拆分内部模块 `_runmark_io.py`，实现逐段祖先目录防软链校验（仅豁免 POSIX 根级 `/tmp`、`/var`、`/etc`）与 POSIX `dir_fd`/`O_NOFOLLOW`/`O_NONBLOCK` 原子写、文件与目录 `fsync` 及失败清理；目录目标读取返回 `None` 并保留软链 `ELOOP` 与权限拒绝语义。
+- **版本与依赖同步**：双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）锁步升版至 `1.4.0`，全部跨仓 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖边界统一对齐至 `>=1.4.0,<2.0`。
+
 ## [1.3.2] - 2026-12-30
 
 ### 变更

@@ -152,7 +152,7 @@ from tidaltolabs.agent_eval.trajectory_render import (
     CanonicalTrajectoryRenderer,
 )
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 
 __all__ = [
     "__version__",

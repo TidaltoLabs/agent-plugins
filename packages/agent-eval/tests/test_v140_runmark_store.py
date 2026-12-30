@@ -330,7 +330,7 @@ async def test_in_memory_zero_disk_resume_and_drift_rebuild(
     # 2) RemoteSseEvalRunner：通过 RemoteEvalConfig 预注入默认 runmark_store
     remote_store = InMemoryRunMarkStore()
     remote_runner = RemoteSseEvalRunner(
-        transport=_FakeRemoteTransport(counts),  # type: ignore[arg-type]
+        transport=_FakeRemoteTransport(counts),
         config=RemoteEvalConfig(runmark_store=remote_store),
     )
     rr1 = await remote_runner.run(cases, checkpoint_sha256=ckpt_a, contract_version="1.0")
