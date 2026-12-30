@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.5.0] - 2026-12-30
+
+### 新增与依赖对齐
+- **`tidaltolabs-agent-eval`（G3）**：
+  - 在 `three_set_gate.py` 新增 `@runtime_checkable` 协议 `HasThreeSetSummaries`（以只读 `@property` 约束 `diag` / `regression` / `holdout`，兼容 frozen/可变 dataclass 与属性对象），并从 `tidaltolabs.agent_eval` 顶层导出。
+  - 在 `ThreeSetGate` 新增 `evaluate_three_sets(baseline, candidate)` 便捷方法，运行时校验 `HasThreeSetSummaries` 协议（不满足时抛出 `TypeError`）并直接委托 `evaluate()`。
+  - 补充回归单测覆盖 frozen/可变 dataclass、`SimpleNamespace`、`pass_rate=None` 未评分对象（`reject_ungraded`）及非法输入。
+- **版本与依赖同步**：双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）及 `__version__` 锁步升版至 `1.5.0`，全部跨仓 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖下界统一对齐至 `>=1.5.0,<2.0`（保留 `tidaltolabs-markdown-*` 与 `tidaltolabs-morphdoc` 约束不变）。
+
 ## [1.4.1] - 2026-12-30
 
 ### 修复与边界加固
