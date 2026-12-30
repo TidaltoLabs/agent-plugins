@@ -699,6 +699,125 @@ def test_three_set_gate_blocks_regression_and_overfit() -> None:
         )
 
 
+def test_three_set_gate_ungraded_none_pass_rate() -> None:
+    """F2 回归：严守 pass_rate None != 0、Fail-Closed 阻断与 N/A 渲染。"""
+    gate = ThreeSetGate(ThreeSetGateConfig(min_holdout_samples=10))
+
+    # 1) 合法与非法 None 校验
+    empty_ok = EvalSetSummary("diag", None, 0)
+    assert empty_ok.pass_rate is None and empty_ok.sample_size == 0
+    assert empty_ok.to_dict()["pass_rate"] is None
+
+    empty_zero_passed = EvalSetSummary("diag", None, 0, passed_count=0)
+    assert empty_zero_passed.pass_rate is None
+
+    ungraded_ok = EvalSetSummary("holdout", None, 5, passed_count=None)
+    assert ungraded_ok.pass_rate is None and ungraded_ok.sample_size == 5
+    assert ungraded_ok.to_dict()["pass_rate"] is None
+
+    with pytest.raises(ValueError, match="pass_rate"):
+        EvalSetSummary("diag", None, 5, passed_count=2)
+
+    # 绕过 __post_init__ 注入非法 None 仍被 evaluate 二次校验拦截
+    tampered_none = EvalSetSummary("diag", 0.5, 5, passed_count=2)
+    object.__setattr__(tampered_none, "pass_rate", None)
+    with pytest.raises(ValueError, match="pass_rate"):
+        gate.evaluate(
+            baseline_diag=tampered_none,
+            candidate_diag=EvalSetSummary("diag", 0.8, 5),
+            baseline_regression=EvalSetSummary("regression", 0.9, 10),
+            candidate_regression=EvalSetSummary("regression", 0.9, 10),
+            baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+            candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+        )
+
+    # 2) 仅 ungraded（样本量充足、其余集健康）-> reject_ungraded, delta 为 None, overfit_suspected=False
+    v_ungraded = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", 0.5, 10),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 20),
+        candidate_regression=EvalSetSummary("regression", 0.9, 20),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", None, 12, passed_count=None),
+    )
+    assert not v_ungraded.passed
+    assert v_ungraded.status == "reject_ungraded"
+    assert v_ungraded.checks["holdout"] is False
+    assert v_ungraded.checks["diag"] is True
+    assert v_ungraded.checks["regression"] is True
+    assert v_ungraded.deltas["diag"] == 0.3
+    assert v_ungraded.deltas["regression"] == 0.0
+    assert v_ungraded.deltas["holdout"] is None
+    assert v_ungraded.overfit_suspected is False
+    md = v_ungraded.to_markdown()
+    assert "reject_ungraded" in md
+    assert "holdout `N/A`" in md
+    d = v_ungraded.to_dict()
+    assert d["deltas"]["holdout"] is None and d["status"] == "reject_ungraded"
+
+    # diag 为 None 时，即使 regression 退化也不误标 overfit_suspected，且并存失败 -> reject_multiple
+    v_diag_none_reg_drop = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", None, 10, passed_count=None),
+        candidate_diag=EvalSetSummary("diag", 0.9, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 20),
+        candidate_regression=EvalSetSummary("regression", 0.7, 20),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert not v_diag_none_reg_drop.passed
+    assert v_diag_none_reg_drop.status == "reject_multiple"
+    assert v_diag_none_reg_drop.deltas["diag"] is None
+    assert v_diag_none_reg_drop.overfit_suspected is False
+    assert "diag `N/A`" in v_diag_none_reg_drop.to_markdown()
+
+    # 3) ungraded + small_sample 同时存在 -> reject_multiple
+    v_empty_and_ungraded = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", None, 0),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 10),
+        candidate_regression=EvalSetSummary("regression", 0.9, 10),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert not v_empty_and_ungraded.passed
+    assert v_empty_and_ungraded.status == "reject_multiple"
+    assert v_empty_and_ungraded.checks["diag_sample_size"] is False
+    assert v_empty_and_ungraded.checks["diag"] is False
+    assert v_empty_and_ungraded.deltas["diag"] is None
+    assert "diag `N/A`" in v_empty_and_ungraded.to_markdown()
+
+    # 4) diag 提升且 regression 退化、holdout 为 None -> 仍能正确标记 overfit_suspected=True 且 reject_multiple
+    v_overfit_with_none = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", 0.5, 10),
+        candidate_diag=EvalSetSummary("diag", 0.8, 10),
+        baseline_regression=EvalSetSummary("regression", 0.9, 20),
+        candidate_regression=EvalSetSummary("regression", 0.8, 20),
+        baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+        candidate_holdout=EvalSetSummary("holdout", None, 12, passed_count=None),
+    )
+    assert not v_overfit_with_none.passed
+    assert v_overfit_with_none.status == "reject_multiple"
+    assert v_overfit_with_none.overfit_suspected is True
+    assert v_overfit_with_none.deltas["holdout"] is None
+
+    # 5) 三集全部未评分 -> reject_ungraded 且三个 delta 均为 None，to_markdown/to_dict 正常
+    v_all_none = gate.evaluate(
+        baseline_diag=EvalSetSummary("diag", None, 10, passed_count=None),
+        candidate_diag=EvalSetSummary("diag", None, 10, passed_count=None),
+        baseline_regression=EvalSetSummary("regression", None, 10, passed_count=None),
+        candidate_regression=EvalSetSummary("regression", None, 10, passed_count=None),
+        baseline_holdout=EvalSetSummary("holdout", None, 12, passed_count=None),
+        candidate_holdout=EvalSetSummary("holdout", None, 12, passed_count=None),
+    )
+    assert not v_all_none.passed and v_all_none.status == "reject_ungraded"
+    assert v_all_none.deltas == {"diag": None, "regression": None, "holdout": None}
+    assert v_all_none.overfit_suspected is False
+    all_none_md = v_all_none.to_markdown()
+    assert "diag `N/A`" in all_none_md
+    assert "regression `N/A`" in all_none_md
+    assert "holdout `N/A`" in all_none_md
+
+
 @pytest.mark.asyncio
 async def test_demo_end_to_end_and_isolation_sentinel() -> None:
     """验证零凭据 demo 可端到端运行且导入 tidaltolabs.agent_eval 零加载 runtime/evolve。"""

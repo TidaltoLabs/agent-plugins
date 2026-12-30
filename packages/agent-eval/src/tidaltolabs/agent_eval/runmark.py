@@ -60,9 +60,6 @@ def compute_case_inputs_sha256(cases: Sequence[Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-RUNMARK_SCHEMA_VERSION = 1
-
-
 @dataclass(frozen=True)
 class RunMark:
     """评测完成双指纹标记（同时绑定检查点内容指纹、用例输入指纹与工具契约版本号）。"""
