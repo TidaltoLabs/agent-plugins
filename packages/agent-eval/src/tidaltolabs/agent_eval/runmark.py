@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import copy
+import errno
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 RUNMARK_SCHEMA_VERSION = 1
 
@@ -55,25 +58,58 @@ def compute_case_inputs_sha256(cases: Sequence[Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _reject_symlink_path(target: Path) -> None:
+    """拒绝符号链接目标文件及非系统根级符号链接父目录（兼顾 macOS `/tmp`、`/var`）。"""
+    if target.is_symlink():
+        raise OSError(errno.ELOOP, f"拒绝访问符号链接路径：{target}", str(target))
+    cur = target.parent
+    while cur != cur.parent and not cur.exists() and not cur.is_symlink():
+        cur = cur.parent
+    if cur.is_symlink() and not (cur.is_absolute() and cur.parent == Path(cur.anchor)):
+        raise OSError(errno.ELOOP, f"拒绝通过符号链接目录访问：{cur}", str(cur))
+
+
+def _read_regular_text(path: Path) -> str:
+    """安全读取普通 UTF-8 文本文件（防软链与非普通文件阻塞）。"""
+    _reject_symlink_path(path)
+    flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"目标不是普通文件：{path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
 def atomic_write_json(path: str | Path, data: Mapping[str, Any], *, indent: int = 2) -> Path:
-    """通过同目录临时文件 + `fsync` + `os.replace` 原子写入 UTF-8 JSON 文件。"""
+    """通过防软链校验与同目录 `mkstemp` + `fsync` + `os.replace` 原子写入 UTF-8 JSON 文件。"""
     target = Path(path)
+    _reject_symlink_path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _reject_symlink_path(target)
     rendered = json.dumps(dict(data), ensure_ascii=False, indent=indent) + "\n"
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
+        fd, raw_tmp = tempfile.mkstemp(
+            dir=str(target.parent),
             prefix=f".{target.name}.",
             suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(rendered)
-            tmp.flush()
-            os.fsync(tmp.fileno())
+        )
+        tmp_path = Path(raw_tmp)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _reject_symlink_path(target)
         os.replace(tmp_path, target)
         tmp_path = None
     finally:
@@ -186,21 +222,141 @@ class RunMark:
         )
 
 
+@runtime_checkable
+class RunMarkStore(Protocol):
+    """评测双指纹完成标记与缓存报告的存储无关窄端口。"""
+
+    def load_runmark(self) -> RunMark | None:
+        """读取完成标记；不存在或内容损坏时返回 `None`。"""
+        ...
+
+    def save_runmark(self, mark: RunMark) -> None:
+        """持久化完成标记。"""
+        ...
+
+    def load_report(self) -> dict[str, Any] | None:
+        """读取缓存报告字典；不存在或内容损坏时返回 `None`。"""
+        ...
+
+    def save_report(self, payload: Mapping[str, Any]) -> None:
+        """持久化缓存报告字典。"""
+        ...
+
+
+class FileRunMarkStore:
+    """基于本地文件的 `RunMarkStore` 实现（防软链 + `mkstemp` + `fsync` + `os.replace`）。"""
+
+    def __init__(
+        self,
+        runmark_path: str | Path,
+        report_cache_path: str | Path | None = None,
+    ) -> None:
+        self._runmark_path = Path(runmark_path)
+        self._report_cache_path = (
+            Path(report_cache_path)
+            if report_cache_path is not None
+            else default_report_cache_path(self._runmark_path)
+        )
+
+    @property
+    def runmark_path(self) -> Path:
+        """返回完成标记文件路径。"""
+        return self._runmark_path
+
+    @property
+    def report_cache_path(self) -> Path:
+        """返回缓存报告文件路径。"""
+        return self._report_cache_path
+
+    def _load_json_dict(self, path: Path) -> dict[str, Any] | None:
+        """安全读取 JSON 对象文件；不存在或损坏返回 `None`，命中软链抛出 `OSError`。"""
+        try:
+            text = _read_regular_text(path)
+        except FileNotFoundError:
+            return None
+        except IsADirectoryError:
+            return None
+        try:
+            raw = json.loads(text)
+        except (ValueError, TypeError):
+            return None
+        return dict(raw) if isinstance(raw, Mapping) else None
+
+    def load_runmark(self) -> RunMark | None:
+        """读取并解析 `RunMark`；不存在或损坏返回 `None`，命中软链抛出 `OSError`。"""
+        raw = self._load_json_dict(self._runmark_path)
+        if raw is None:
+            return None
+        try:
+            return RunMark.from_dict(raw)
+        except (ValueError, TypeError):
+            return None
+
+    def save_runmark(self, mark: RunMark) -> None:
+        """原子写入完成标记（拒绝符号链接目标与非系统根级符号链接目录）。"""
+        atomic_write_json(self._runmark_path, mark.to_dict())
+
+    def load_report(self) -> dict[str, Any] | None:
+        """读取缓存报告 JSON；不存在或损坏返回 `None`，命中软链抛出 `OSError`。"""
+        return self._load_json_dict(self._report_cache_path)
+
+    def save_report(self, payload: Mapping[str, Any]) -> None:
+        """原子写入缓存报告 JSON（拒绝符号链接目标与非系统根级符号链接目录）。"""
+        atomic_write_json(self._report_cache_path, payload)
+
+
+class InMemoryRunMarkStore:
+    """纯内存 `RunMarkStore` 实现（读写深拷贝隔离，零磁盘 IO）。"""
+
+    def __init__(self) -> None:
+        self._mark: RunMark | None = None
+        self._report: dict[str, Any] | None = None
+
+    def load_runmark(self) -> RunMark | None:
+        """返回完成标记的深拷贝快照；尚未保存时返回 `None`。"""
+        if self._mark is None:
+            return None
+        return copy.deepcopy(self._mark)
+
+    def save_runmark(self, mark: RunMark) -> None:
+        """深拷贝保存完成标记，避免调用方后续修改 `extra` 污染内部状态。"""
+        self._mark = copy.deepcopy(mark)
+
+    def load_report(self) -> dict[str, Any] | None:
+        """返回缓存报告字典的深拷贝副本；尚未保存时返回 `None`。"""
+        if self._report is None:
+            return None
+        return copy.deepcopy(self._report)
+
+    def save_report(self, payload: Mapping[str, Any]) -> None:
+        """深拷贝保存缓存报告字典，避免与调用方共享可变嵌套对象。"""
+        self._report = copy.deepcopy(dict(payload))
+
+
+def _resolve_runmark_store(
+    *,
+    runmark_store: RunMarkStore | None,
+    runmark_path: str | Path | None,
+    report_cache_path: str | Path | None,
+    default_store: RunMarkStore | None = None,
+) -> RunMarkStore | None:
+    """按调用级 `runmark_store` > 调用级 `runmark_path` > 默认 `default_store` 解析存储适配器。"""
+    if runmark_store is not None:
+        return runmark_store
+    if runmark_path is not None:
+        return FileRunMarkStore(runmark_path, report_cache_path=report_cache_path)
+    return default_store
+
+
 def write_runmark(path: str | Path, mark: RunMark) -> Path:
-    """将 `RunMark` 通过临时文件 + `os.replace` 原子写入目标路径。"""
+    """将 `RunMark` 通过防软链校验 + `mkstemp` + `os.replace` 原子写入目标路径。"""
     return atomic_write_json(path, mark.to_dict())
 
 
 def read_runmark(path: str | Path) -> RunMark | None:
-    """读取并解析 `RunMark`；文件不存在或损坏时返回 `None`。"""
-    target = Path(path)
-    if not target.is_file():
-        return None
+    """读取并解析 `RunMark`；文件不存在、损坏或命中软链时返回 `None`。"""
     try:
-        doc = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(doc, Mapping):
-            return None
-        return RunMark.from_dict(doc)
+        return FileRunMarkStore(path).load_runmark()
     except (OSError, ValueError, TypeError):
         return None
 
@@ -214,10 +370,11 @@ def check_runmark_reusable(
 ) -> tuple[bool, str | None]:
     """检查磁盘上的 `runmark` 是否可复用，并返回 `(可复用标志, 不可复用诊断)`。"""
     target = Path(path)
-    if not target.is_file():
-        return False, f"runmark 文件不存在：{target}"
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        _reject_symlink_path(target)
+        if not target.is_file():
+            return False, f"runmark 文件不存在：{target}"
+        raw = json.loads(_read_regular_text(target))
         if not isinstance(raw, Mapping):
             return False, f"runmark 格式非法（期望 JSON 对象）：{target}"
         mark = RunMark.from_dict(raw)
@@ -238,14 +395,69 @@ def default_report_cache_path(runmark_path: str | Path) -> Path:
 
 
 def load_cached_json(path: Path) -> Mapping[str, Any] | None:
-    """读取 JSON 对象缓存；文件不存在或解析失败返回 `None`。"""
-    if not path.is_file():
-        return None
+    """读取 JSON 对象缓存；文件不存在、解析失败或命中软链时返回 `None`。"""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_regular_text(path))
         return raw if isinstance(raw, Mapping) else None
     except (OSError, ValueError, TypeError):
         return None
+
+
+def try_resume_from_store(
+    *,
+    store: RunMarkStore | None,
+    checkpoint_sha256: str | None,
+    contract_version: str,
+    case_inputs_sha256: str | None,
+    cases: Sequence[Any],
+) -> tuple[Mapping[str, Any] | None, str | None, str | None]:
+    """通过 `RunMarkStore` 执行双指纹续跑检查，返回 `(缓存报告, 有效inputs_sha, 未复用原因)`。"""
+    if store is None:
+        return None, None, None
+    if not checkpoint_sha256:
+        raise ValueError("启用 runmark_store 或 runmark_path 时必须提供 checkpoint_sha256")
+    eff_inputs_sha = case_inputs_sha256 or compute_case_inputs_sha256(cases)
+    try:
+        mark = store.load_runmark()
+    except (OSError, ValueError, TypeError) as exc:
+        return None, eff_inputs_sha, f"runmark 读取或解析失败（{type(exc).__name__}）：{exc}"
+    if mark is None:
+        return None, eff_inputs_sha, "runmark 不存在或格式无效"
+    reason = mark.why_not(
+        checkpoint_sha256=checkpoint_sha256,
+        case_inputs_sha256=eff_inputs_sha,
+        contract_version=contract_version,
+    )
+    if reason is not None:
+        return None, eff_inputs_sha, reason
+    try:
+        cached = store.load_report()
+    except (OSError, ValueError, TypeError) as exc:
+        return None, eff_inputs_sha, f"runmark 缓存报告读取失败（{type(exc).__name__}）：{exc}"
+    if cached is not None:
+        return cached, eff_inputs_sha, None
+    return None, eff_inputs_sha, "runmark 可复用但缓存报告缺失或损坏"
+
+
+def persist_runmark_to_store(
+    *,
+    store: RunMarkStore,
+    checkpoint_sha256: str,
+    case_inputs_sha256: str,
+    contract_version: str,
+    payload: Mapping[str, Any],
+    suite: str = "",
+) -> None:
+    """先写入缓存报告，再写入双指纹完成标记（避免缓存半写状态被标记为已完成）。"""
+    store.save_report(payload)
+    store.save_runmark(
+        RunMark(
+            checkpoint_sha256=checkpoint_sha256,
+            case_inputs_sha256=case_inputs_sha256,
+            contract_version=contract_version,
+            suite=suite,
+        )
+    )
 
 
 def try_resume_from_runmark(
@@ -257,27 +469,31 @@ def try_resume_from_runmark(
     report_cache_path: str | Path | None,
     cases: Sequence[Any],
 ) -> tuple[Mapping[str, Any] | None, str | None, Path | None, str | None]:
-    """统一执行双指纹续跑检查，返回 `(缓存JSON, 有效inputs_sha, 缓存路径, 未复用原因)`。"""
+    """统一执行双指纹续跑检查（委托 `FileRunMarkStore`），返回 `(缓存JSON, 有效inputs_sha, 缓存路径, 未复用原因)`。"""
     if runmark_path is None:
         return None, None, None, None
     if not checkpoint_sha256:
         raise ValueError("启用 runmark_path 时必须提供 checkpoint_sha256")
-    eff_inputs_sha = case_inputs_sha256 or compute_case_inputs_sha256(cases)
-    eff_cache_path = (
-        Path(report_cache_path) if report_cache_path is not None else default_report_cache_path(runmark_path)
-    )
-    reusable, reason = check_runmark_reusable(
-        runmark_path,
+    store = FileRunMarkStore(runmark_path, report_cache_path=report_cache_path)
+    eff_cache_path = store.report_cache_path
+    cached, eff_inputs_sha, reason = try_resume_from_store(
+        store=store,
         checkpoint_sha256=checkpoint_sha256,
-        case_inputs_sha256=eff_inputs_sha,
         contract_version=contract_version,
+        case_inputs_sha256=case_inputs_sha256,
+        cases=cases,
     )
-    if reusable:
-        cached = load_cached_json(eff_cache_path)
-        if cached is not None:
-            return cached, eff_inputs_sha, eff_cache_path, None
+    if cached is None and reason == "runmark 不存在或格式无效":
+        _, detailed_reason = check_runmark_reusable(
+            runmark_path,
+            checkpoint_sha256=checkpoint_sha256,
+            case_inputs_sha256=eff_inputs_sha or compute_case_inputs_sha256(cases),
+            contract_version=contract_version,
+        )
+        reason = detailed_reason or reason
+    elif cached is None and reason == "runmark 可复用但缓存报告缺失或损坏":
         reason = f"runmark 可复用但缓存报告缺失或损坏：{eff_cache_path}"
-    return None, eff_inputs_sha, eff_cache_path, reason
+    return cached, eff_inputs_sha, eff_cache_path, reason
 
 
 def persist_runmark_with_cache(
@@ -289,15 +505,14 @@ def persist_runmark_with_cache(
     report_cache_path: Path,
     payload: Mapping[str, Any],
 ) -> None:
-    """先原子写入报告缓存，再原子写入双指纹完成标记（避免缓存半写状态被标记为已完成）。"""
-    atomic_write_json(report_cache_path, payload)
-    write_runmark(
-        runmark_path,
-        RunMark(
-            checkpoint_sha256=checkpoint_sha256,
-            case_inputs_sha256=case_inputs_sha256,
-            contract_version=contract_version,
-        ),
+    """先原子写入报告缓存，再原子写入双指纹完成标记（委托 `FileRunMarkStore`）。"""
+    store = FileRunMarkStore(runmark_path, report_cache_path=report_cache_path)
+    persist_runmark_to_store(
+        store=store,
+        checkpoint_sha256=checkpoint_sha256,
+        case_inputs_sha256=case_inputs_sha256,
+        contract_version=contract_version,
+        payload=payload,
     )
 
 
@@ -491,13 +706,18 @@ def deserialize_async_suite_report(raw: Mapping[str, Any]) -> Any | None:
 
 __all__ = [
     "RUNMARK_SCHEMA_VERSION",
+    "FileRunMarkStore",
+    "InMemoryRunMarkStore",
     "RunMark",
+    "RunMarkStore",
     "atomic_write_json",
     "check_runmark_reusable",
     "compute_case_inputs_sha256",
     "compute_file_sha256",
     "compute_sha256_text",
     "default_report_cache_path",
+    "persist_runmark_to_store",
     "read_runmark",
+    "try_resume_from_store",
     "write_runmark",
 ]

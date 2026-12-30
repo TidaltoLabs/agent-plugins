@@ -107,14 +107,19 @@ from tidaltolabs.agent_eval.rules import (
 )
 from tidaltolabs.agent_eval.runmark import (
     RUNMARK_SCHEMA_VERSION,
+    FileRunMarkStore,
+    InMemoryRunMarkStore,
     RunMark,
+    RunMarkStore,
     atomic_write_json,
     check_runmark_reusable,
     compute_case_inputs_sha256,
     compute_file_sha256,
     compute_sha256_text,
     default_report_cache_path,
+    persist_runmark_to_store,
     read_runmark,
+    try_resume_from_store,
     write_runmark,
 )
 from tidaltolabs.agent_eval.runner import (
@@ -190,8 +195,10 @@ __all__ = [
     "EvalSuiteReport",
     "EvalTraceView",
     "EvalUsageSummary",
+    "FileRunMarkStore",
     "GateStatus",
     "GoldenEvalRunner",
+    "InMemoryRunMarkStore",
     "InProcessRuntimeEvalTransport",
     "JUDGE_PROMPT_VERSION",
     "JudgeCallFn",
@@ -218,6 +225,7 @@ __all__ = [
     "RuleFn",
     "RuleTurnResult",
     "RunMark",
+    "RunMarkStore",
     "TelemetrySummary",
     "ThreeSetGate",
     "ThreeSetGateConfig",
@@ -253,6 +261,7 @@ __all__ = [
     "make_agent_llm_judge_call",
     "parse_judge_scores",
     "percentile_value",
+    "persist_runmark_to_store",
     "read_runmark",
     "render_baseline_diff_markdown",
     "render_eval_metrics_markdown",
@@ -262,5 +271,6 @@ __all__ = [
     "suite_report_to_baseline",
     "summarize_eval_metrics",
     "summarize_trace_events",
+    "try_resume_from_store",
     "write_runmark",
 ]

@@ -38,10 +38,13 @@ from tidaltolabs.agent_eval.models import (
 )
 from tidaltolabs.agent_eval.rules import LEXICAL_PREFIX, EvalRuleEngine
 from tidaltolabs.agent_eval.runmark import (
+    FileRunMarkStore,
+    RunMarkStore,
+    _resolve_runmark_store,
     deserialize_eval_suite_report,
-    persist_runmark_with_cache,
+    persist_runmark_to_store,
     serialize_eval_suite_report,
-    try_resume_from_runmark,
+    try_resume_from_store,
 )
 from tidaltolabs.agent_eval.trace import DecisionTraceCollector, summarize_trace_events
 
@@ -232,6 +235,7 @@ class GoldenEvalRunner:
         judge: LlmReplyJudge | None = None,
         trace_collector: DecisionTraceCollector | None = None,
         judge_timeout_seconds: float = 30.0,
+        runmark_store: RunMarkStore | None = None,
     ) -> None:
         self._app = app
         self._concurrency = max(1, concurrency)
@@ -239,6 +243,7 @@ class GoldenEvalRunner:
         self._judge = judge
         self._trace_collector = trace_collector
         self._judge_timeout_seconds = max(0.05, float(judge_timeout_seconds))
+        self._runmark_store = runmark_store
 
         self._collector_lock = asyncio.Lock()
         self._collector_refcounts: dict[int, int] = {}
@@ -393,14 +398,20 @@ class GoldenEvalRunner:
         contract_version: str = "1",
         case_inputs_sha256: str | None = None,
         report_cache_path: str | Path | None = None,
+        runmark_store: RunMarkStore | None = None,
     ) -> EvalSuiteReport:
-        """执行全部黄金评测用例并返回聚合报告（支持可选双指纹 `runmark` 原子续跑复用）。"""
-        cached_raw, eff_inputs_sha, eff_cache_path, reason = try_resume_from_runmark(
+        """执行全部黄金评测用例并返回聚合报告（支持 `runmark_store` 或 `runmark_path` 双指纹续跑复用）。"""
+        eff_store = _resolve_runmark_store(
+            runmark_store=runmark_store,
             runmark_path=runmark_path,
+            report_cache_path=report_cache_path,
+            default_store=self._runmark_store,
+        )
+        cached_raw, eff_inputs_sha, reason = try_resume_from_store(
+            store=eff_store,
             checkpoint_sha256=checkpoint_sha256,
             contract_version=contract_version,
             case_inputs_sha256=case_inputs_sha256,
-            report_cache_path=report_cache_path,
             cases=cases,
         )
         if cached_raw is not None:
@@ -409,7 +420,11 @@ class GoldenEvalRunner:
                 self.last_runmark_reused = True
                 self.last_runmark_reason = None
                 return cached
-            reason = f"runmark 缓存报告结构无效：{eff_cache_path}"
+            reason = (
+                f"runmark 缓存报告结构无效：{eff_store.report_cache_path}"
+                if isinstance(eff_store, FileRunMarkStore)
+                else "runmark 缓存报告结构无效"
+            )
         self.last_runmark_reused = False
         self.last_runmark_reason = reason
 
@@ -424,13 +439,12 @@ class GoldenEvalRunner:
         finally:
             await self._release_collector(suite_collector, managed=managed_suite)
         report = _build_suite_report(results)
-        if runmark_path is not None and checkpoint_sha256 and eff_inputs_sha and eff_cache_path is not None:
-            persist_runmark_with_cache(
-                runmark_path=runmark_path,
+        if eff_store is not None and checkpoint_sha256 and eff_inputs_sha:
+            persist_runmark_to_store(
+                store=eff_store,
                 checkpoint_sha256=checkpoint_sha256,
                 case_inputs_sha256=eff_inputs_sha,
                 contract_version=contract_version,
-                report_cache_path=eff_cache_path,
                 payload=serialize_eval_suite_report(report),
             )
         return report
@@ -438,12 +452,13 @@ class GoldenEvalRunner:
 
 @dataclass(frozen=True, kw_only=True)
 class RemoteEvalConfig:
-    """`RemoteSseEvalRunner` 并发度、规则引擎与 LLM 评审员配置。"""
+    """`RemoteSseEvalRunner` 并发度、规则引擎、LLM 评审员与默认续跑存储配置。"""
 
     concurrency: int = 4
     rule_engine: EvalRuleEngine | None = None
     judge: LlmReplyJudge | None = None
     judge_timeout_seconds: float = 30.0
+    runmark_store: RunMarkStore | None = None
 
 
 class RemoteSseEvalRunner:
@@ -478,6 +493,7 @@ class RemoteSseEvalRunner:
         self._rule_engine = cfg.rule_engine
         self._judge = cfg.judge
         self._judge_timeout_seconds = max(0.05, float(cfg.judge_timeout_seconds))
+        self._runmark_store = cfg.runmark_store
         self.last_runmark_reused: bool = False
         self.last_runmark_reason: str | None = None
 
@@ -641,14 +657,20 @@ class RemoteSseEvalRunner:
         contract_version: str = "1",
         case_inputs_sha256: str | None = None,
         report_cache_path: str | Path | None = None,
+        runmark_store: RunMarkStore | None = None,
     ) -> EvalSuiteReport:
-        """并发执行远端黄金评测用例并返回聚合报告（支持可选双指纹 `runmark` 原子续跑复用）。"""
-        cached_raw, eff_inputs_sha, eff_cache_path, reason = try_resume_from_runmark(
+        """并发执行远端黄金评测用例并返回聚合报告（支持 `runmark_store` 或 `runmark_path` 双指纹续跑复用）。"""
+        eff_store = _resolve_runmark_store(
+            runmark_store=runmark_store,
             runmark_path=runmark_path,
+            report_cache_path=report_cache_path,
+            default_store=self._runmark_store,
+        )
+        cached_raw, eff_inputs_sha, reason = try_resume_from_store(
+            store=eff_store,
             checkpoint_sha256=checkpoint_sha256,
             contract_version=contract_version,
             case_inputs_sha256=case_inputs_sha256,
-            report_cache_path=report_cache_path,
             cases=cases,
         )
         if cached_raw is not None:
@@ -657,20 +679,23 @@ class RemoteSseEvalRunner:
                 self.last_runmark_reused = True
                 self.last_runmark_reason = None
                 return cached
-            reason = f"runmark 缓存报告结构无效：{eff_cache_path}"
+            reason = (
+                f"runmark 缓存报告结构无效：{eff_store.report_cache_path}"
+                if isinstance(eff_store, FileRunMarkStore)
+                else "runmark 缓存报告结构无效"
+            )
         self.last_runmark_reused = False
         self.last_runmark_reason = reason
 
         sem = asyncio.Semaphore(self._concurrency)
         results = list(await asyncio.gather(*(self._run_one(c, sem) for c in cases)))
         report = _build_suite_report(results)
-        if runmark_path is not None and checkpoint_sha256 and eff_inputs_sha and eff_cache_path is not None:
-            persist_runmark_with_cache(
-                runmark_path=runmark_path,
+        if eff_store is not None and checkpoint_sha256 and eff_inputs_sha:
+            persist_runmark_to_store(
+                store=eff_store,
                 checkpoint_sha256=checkpoint_sha256,
                 case_inputs_sha256=eff_inputs_sha,
                 contract_version=contract_version,
-                report_cache_path=eff_cache_path,
                 payload=serialize_eval_suite_report(report),
             )
         return report

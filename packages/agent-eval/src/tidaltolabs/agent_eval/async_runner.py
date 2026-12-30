@@ -39,10 +39,13 @@ from tidaltolabs.agent_eval.async_models import (
 )
 from tidaltolabs.agent_eval.metrics import percentile_value
 from tidaltolabs.agent_eval.runmark import (
+    FileRunMarkStore,
+    RunMarkStore,
+    _resolve_runmark_store,
     deserialize_async_suite_report,
-    persist_runmark_with_cache,
+    persist_runmark_to_store,
     serialize_async_suite_report,
-    try_resume_from_runmark,
+    try_resume_from_store,
 )
 
 
@@ -535,9 +538,16 @@ class RemoteHttpSseEvalTransport:
 class AsyncMultiTurnEvalRunner:
     """多轮异步 + HITL 并发黄金评测运行器。"""
 
-    def __init__(self, transport: AsyncEvalTransport, *, concurrency: int = 2) -> None:
+    def __init__(
+        self,
+        transport: AsyncEvalTransport,
+        *,
+        concurrency: int = 2,
+        runmark_store: RunMarkStore | None = None,
+    ) -> None:
         self._transport = transport
         self._concurrency = max(1, int(concurrency))
+        self._runmark_store = runmark_store
         self.last_runmark_reused: bool = False
         self.last_runmark_reason: str | None = None
 
@@ -550,14 +560,20 @@ class AsyncMultiTurnEvalRunner:
         contract_version: str = "1",
         case_inputs_sha256: str | None = None,
         report_cache_path: str | Path | None = None,
+        runmark_store: RunMarkStore | None = None,
     ) -> AsyncEvalSuiteReport:
-        """并发执行全部多轮异步评测用例并返回聚合报告（支持可选双指纹 `runmark` 原子续跑复用）。"""
-        cached_raw, eff_inputs_sha, eff_cache_path, reason = try_resume_from_runmark(
+        """并发执行全部多轮异步评测用例并返回聚合报告（支持 `runmark_store` 或 `runmark_path` 双指纹续跑复用）。"""
+        eff_store = _resolve_runmark_store(
+            runmark_store=runmark_store,
             runmark_path=runmark_path,
+            report_cache_path=report_cache_path,
+            default_store=self._runmark_store,
+        )
+        cached_raw, eff_inputs_sha, reason = try_resume_from_store(
+            store=eff_store,
             checkpoint_sha256=checkpoint_sha256,
             contract_version=contract_version,
             case_inputs_sha256=case_inputs_sha256,
-            report_cache_path=report_cache_path,
             cases=cases,
         )
         if cached_raw is not None:
@@ -566,7 +582,11 @@ class AsyncMultiTurnEvalRunner:
                 self.last_runmark_reused = True
                 self.last_runmark_reason = None
                 return cached
-            reason = f"runmark 缓存报告结构无效：{eff_cache_path}"
+            reason = (
+                f"runmark 缓存报告结构无效：{eff_store.report_cache_path}"
+                if isinstance(eff_store, FileRunMarkStore)
+                else "runmark 缓存报告结构无效"
+            )
         self.last_runmark_reused = False
         self.last_runmark_reason = reason
 
@@ -597,13 +617,12 @@ class AsyncMultiTurnEvalRunner:
             cache_hit_pct=cache_pct,
             results=results,
         )
-        if runmark_path is not None and checkpoint_sha256 and eff_inputs_sha and eff_cache_path is not None:
-            persist_runmark_with_cache(
-                runmark_path=runmark_path,
+        if eff_store is not None and checkpoint_sha256 and eff_inputs_sha:
+            persist_runmark_to_store(
+                store=eff_store,
                 checkpoint_sha256=checkpoint_sha256,
                 case_inputs_sha256=eff_inputs_sha,
                 contract_version=contract_version,
-                report_cache_path=eff_cache_path,
                 payload=serialize_async_suite_report(report),
             )
         return report
