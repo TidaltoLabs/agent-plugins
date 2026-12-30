@@ -137,6 +137,7 @@ from tidaltolabs.agent_eval.runner import (
 from tidaltolabs.agent_eval.three_set_gate import (
     EvalSetSummary,
     GateStatus,
+    HasThreeSetSummaries,
     ThreeSetGate,
     ThreeSetGateConfig,
     ThreeSetGateVerdict,
@@ -198,6 +199,7 @@ __all__ = [
     "FileRunMarkStore",
     "GateStatus",
     "GoldenEvalRunner",
+    "HasThreeSetSummaries",
     "InMemoryRunMarkStore",
     "InProcessRuntimeEvalTransport",
     "JUDGE_PROMPT_VERSION",

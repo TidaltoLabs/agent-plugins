@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_eval.leakage import sanitize_verdict_markers
 
@@ -410,11 +410,56 @@ class ThreeSetGateVerdict:
         return "\n".join(lines)
 
 
+@runtime_checkable
+class HasThreeSetSummaries(Protocol):
+    """提供 `diag` / `regression` / `holdout` 三集 `EvalSetSummary` 汇总的结构化协议。"""
+
+    @property
+    def diag(self) -> EvalSetSummary:
+        """诊断集汇总。"""
+        ...
+
+    @property
+    def regression(self) -> EvalSetSummary:
+        """回归集汇总。"""
+        ...
+
+    @property
+    def holdout(self) -> EvalSetSummary:
+        """留出集汇总。"""
+        ...
+
+
 class ThreeSetGate:
     """三集防过拟合门禁：要求 `diag` 提升或达标、`regression` 零退化、`holdout` 不低于基线且样本充足。"""
 
     def __init__(self, config: ThreeSetGateConfig | None = None) -> None:
         self.config = config or ThreeSetGateConfig()
+
+    def evaluate_three_sets(
+        self,
+        baseline: HasThreeSetSummaries,
+        candidate: HasThreeSetSummaries,
+    ) -> ThreeSetGateVerdict:
+        """基于实现 `HasThreeSetSummaries` 协议的对象便捷执行三集门禁评估。"""
+        if not isinstance(baseline, HasThreeSetSummaries):
+            raise TypeError(
+                "baseline 必须满足 HasThreeSetSummaries 协议"
+                f"（需具备 diag / regression / holdout 属性）：{type(baseline).__name__}"
+            )
+        if not isinstance(candidate, HasThreeSetSummaries):
+            raise TypeError(
+                "candidate 必须满足 HasThreeSetSummaries 协议"
+                f"（需具备 diag / regression / holdout 属性）：{type(candidate).__name__}"
+            )
+        return self.evaluate(
+            baseline_diag=baseline.diag,
+            candidate_diag=candidate.diag,
+            baseline_regression=baseline.regression,
+            candidate_regression=candidate.regression,
+            baseline_holdout=baseline.holdout,
+            candidate_holdout=candidate.holdout,
+        )
 
     def evaluate(
         self,
@@ -620,6 +665,7 @@ class ThreeSetGate:
 __all__ = [
     "EvalSetSummary",
     "GateStatus",
+    "HasThreeSetSummaries",
     "ThreeSetGate",
     "ThreeSetGateConfig",
     "ThreeSetGateVerdict",

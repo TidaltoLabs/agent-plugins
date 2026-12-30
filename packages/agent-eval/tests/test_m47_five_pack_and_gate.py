@@ -7,7 +7,9 @@ import json
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,6 +34,7 @@ from tidaltolabs.agent_eval import (
     EvalSetSummary,
     EvalTraceView,
     GoldenEvalRunner,
+    HasThreeSetSummaries,
     JudgeResult,
     LeakageError,
     LeakageTripwire,
@@ -870,6 +873,92 @@ def test_three_set_gate_ungraded_none_pass_rate() -> None:
     assert "diag `N/A`" in all_none_md
     assert "regression `N/A`" in all_none_md
     assert "holdout `N/A`" in all_none_md
+
+
+def test_three_set_gate_evaluate_three_sets_protocol() -> None:
+    """v1.5.0 回归：HasThreeSetSummaries 协议与 ThreeSetGate.evaluate_three_sets 便捷入口。"""
+
+    @dataclass(frozen=True)
+    class _FrozenBundle:
+        diag: EvalSetSummary
+        regression: EvalSetSummary
+        holdout: EvalSetSummary
+
+    @dataclass
+    class _MutableBundle:
+        diag: EvalSetSummary
+        regression: EvalSetSummary
+        holdout: EvalSetSummary
+
+    gate = ThreeSetGate(ThreeSetGateConfig(min_holdout_samples=10))
+
+    # 1) frozen dataclass 实例（同时验证 @runtime_checkable isinstance 检查）
+    base_dc = _FrozenBundle(
+        diag=EvalSetSummary("diag", 0.5, 10),
+        regression=EvalSetSummary("regression", 0.9, 20),
+        holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    cand_dc = _MutableBundle(
+        diag=EvalSetSummary("diag", 0.8, 10),
+        regression=EvalSetSummary("regression", 0.9, 20),
+        holdout=EvalSetSummary("holdout", 0.85, 12),
+    )
+    assert isinstance(base_dc, HasThreeSetSummaries)
+    assert isinstance(cand_dc, HasThreeSetSummaries)
+    v_dc = gate.evaluate_three_sets(base_dc, cand_dc)
+    v_direct = gate.evaluate(
+        baseline_diag=base_dc.diag,
+        candidate_diag=cand_dc.diag,
+        baseline_regression=base_dc.regression,
+        candidate_regression=cand_dc.regression,
+        baseline_holdout=base_dc.holdout,
+        candidate_holdout=cand_dc.holdout,
+    )
+    assert v_dc == v_direct
+    assert v_dc.passed and v_dc.status == "pass"
+
+    # 2) SimpleNamespace 实例（鸭子类型）
+    base_ns = SimpleNamespace(
+        diag=EvalSetSummary("diag", 0.5, 10),
+        regression=EvalSetSummary("regression", 0.9, 20),
+        holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    cand_ns = SimpleNamespace(
+        diag=EvalSetSummary("diag", 0.8, 10),
+        regression=EvalSetSummary("regression", 0.9, 20),
+        holdout=EvalSetSummary("holdout", 0.8, 12),
+    )
+    assert isinstance(base_ns, HasThreeSetSummaries)
+    assert isinstance(cand_ns, HasThreeSetSummaries)
+    v_ns = gate.evaluate_three_sets(base_ns, cand_ns)
+    assert v_ns.passed and v_ns.status == "pass"
+
+    # 3) 含 pass_rate=None 的未评分对象 -> Fail-Closed 返回 reject_ungraded
+    cand_ungraded = _FrozenBundle(
+        diag=EvalSetSummary("diag", 0.8, 10),
+        regression=EvalSetSummary("regression", 0.9, 20),
+        holdout=EvalSetSummary("holdout", None, 12, passed_count=None),
+    )
+    v_ungraded = gate.evaluate_three_sets(base_dc, cand_ungraded)
+    assert not v_ungraded.passed
+    assert v_ungraded.status == "reject_ungraded"
+    assert v_ungraded.deltas["holdout"] is None
+    assert v_ungraded.overfit_suspected is False
+
+    # 4) 不满足协议的输入（缺少属性、None、字典、空对象）-> 显式 TypeError
+    missing_holdout = SimpleNamespace(
+        diag=EvalSetSummary("diag", 0.5, 10),
+        regression=EvalSetSummary("regression", 0.9, 20),
+    )
+    assert not isinstance(missing_holdout, HasThreeSetSummaries)
+    assert not isinstance({}, HasThreeSetSummaries)
+    assert not isinstance(object(), HasThreeSetSummaries)
+
+    for bad in (missing_holdout, None, {"diag": base_dc.diag}, object()):
+        with pytest.raises(TypeError, match="baseline 必须满足 HasThreeSetSummaries 协议"):
+            gate.evaluate_three_sets(bad, cand_dc)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="candidate 必须满足 HasThreeSetSummaries 协议"):
+            gate.evaluate_three_sets(base_dc, bad)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
