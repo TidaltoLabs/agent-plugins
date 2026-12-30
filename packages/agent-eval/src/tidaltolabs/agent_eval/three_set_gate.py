@@ -190,9 +190,23 @@ def _validate_pass_rate(
     sample_size: Any,
     passed_count: Any,
 ) -> float | None:
-    """校验 sample_size 与 pass_rate 的合法性（严守 None != 0，拒绝 bool 与非有限值）。"""
+    """校验 sample_size、passed_count 与 pass_rate 的合法性（严守 None != 0，拒绝 bool 与非有限值）。"""
     if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size < 0:
         raise ValueError(f"{label} 的 sample_size 必须为非负整数：{sample_size!r}")
+    if passed_count is not None and (
+        isinstance(passed_count, bool)
+        or not isinstance(passed_count, int)
+        or passed_count < 0
+        or passed_count > sample_size
+    ):
+        raise ValueError(
+            f"{label} 的 passed_count 必须为 [0, sample_size] 内的整数或 None："
+            f"passed_count={passed_count!r}, sample_size={sample_size!r}"
+        )
+    if sample_size == 0 and pass_rate is not None:
+        raise ValueError(
+            f"{label} 的 sample_size == 0 时 pass_rate 必须为 None：{pass_rate!r}"
+        )
     if pass_rate is None:
         if sample_size == 0 or passed_count is None:
             return None
@@ -254,10 +268,15 @@ class EvalSetSummary:
 
     @classmethod
     def from_suite_report(cls, name: str, report: Any) -> EvalSetSummary:
-        """从 `EvalSuiteReport` 或 `AsyncEvalSuiteReport` 构造归一化汇总（含可选失败分类与样本摘要）。"""
+        """从 `EvalSuiteReport` 或 `AsyncEvalSuiteReport` 构造归一化汇总（空集返回 None，严守 None != 0）。"""
         total = int(report.total)
-        passed = int(report.passed)
-        rate = (passed / total) if total > 0 else 0.0
+        raw_passed = int(report.passed)
+        if total == 0:
+            rate: float | None = None
+            passed: int | None = None
+        else:
+            rate = raw_passed / total
+            passed = raw_passed
         breakdown, notes = _extract_failure_summary(report)
         return cls(
             name=name,
@@ -270,12 +289,13 @@ class EvalSetSummary:
 
     @classmethod
     def from_baseline(cls, name: str, baseline: Mapping[str, Any]) -> EvalSetSummary:
-        """从 `build_eval_baseline()` 输出字典构造归一化汇总。"""
+        """从 `build_eval_baseline()` 输出字典构造归一化汇总（空集返回 None，严守 None != 0）。"""
         summary = baseline.get("summary") or {}
         cases = int(summary.get("cases") or 0)
-        passed = int(summary.get("passed") or 0)
-        rate = (passed / cases) if cases > 0 else 0.0
-        return cls(name=name, pass_rate=rate, sample_size=cases, passed_count=passed)
+        raw_passed = int(summary.get("passed") or 0)
+        if cases == 0:
+            return cls(name=name, pass_rate=None, sample_size=0, passed_count=None)
+        return cls(name=name, pass_rate=raw_passed / cases, sample_size=cases, passed_count=raw_passed)
 
 
 def _validate_finite_number(name: str, value: Any, *, non_negative: bool = False) -> float:

@@ -662,28 +662,32 @@ def test_three_set_gate_blocks_regression_and_overfit() -> None:
     )
     assert v_subset.passed and v_subset.checks["regression_coverage"] is True
 
-    # 空基线 (0.0, 0) 自动阻断（diag 与 regression 均拦）
+    # 空基线 (None, 0) 自动阻断（diag 与 regression 均拦，同时触发 small_sample 与 ungraded）
     v_empty_reg = gate.evaluate(
         baseline_diag=EvalSetSummary("diag", 0.5, 10),
         candidate_diag=EvalSetSummary("diag", 0.8, 10),
-        baseline_regression=EvalSetSummary("regression", 0.0, 0),
+        baseline_regression=EvalSetSummary("regression", None, 0),
         candidate_regression=EvalSetSummary("regression", 0.5, 2),
         baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
         candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
     )
-    assert not v_empty_reg.passed and v_empty_reg.status == "reject_small_sample"
+    assert not v_empty_reg.passed and v_empty_reg.status == "reject_multiple"
     assert v_empty_reg.checks["regression_sample_size"] is False
+    assert v_empty_reg.checks["regression"] is False
+    assert v_empty_reg.deltas["regression"] is None
 
     v_empty_diag = gate.evaluate(
-        baseline_diag=EvalSetSummary("diag", 0.0, 0),
+        baseline_diag=EvalSetSummary("diag", None, 0),
         candidate_diag=EvalSetSummary("diag", 0.8, 10),
         baseline_regression=EvalSetSummary("regression", 0.9, 10),
         candidate_regression=EvalSetSummary("regression", 0.9, 10),
         baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
         candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
     )
-    assert not v_empty_diag.passed and v_empty_diag.status == "reject_small_sample"
+    assert not v_empty_diag.passed and v_empty_diag.status == "reject_multiple"
     assert v_empty_diag.checks["diag_sample_size"] is False
+    assert v_empty_diag.checks["diag"] is False
+    assert v_empty_diag.deltas["diag"] is None
 
     # 绕过 EvalSetSummary.__post_init__ 注入 NaN/Inf/bool 仍被 evaluate 拒绝
     tampered = EvalSetSummary("diag", 0.5, 10)
@@ -717,6 +721,56 @@ def test_three_set_gate_ungraded_none_pass_rate() -> None:
 
     with pytest.raises(ValueError, match="pass_rate"):
         EvalSetSummary("diag", None, 5, passed_count=2)
+
+    # R13 P2-1 回归：sample_size==0 禁止非空 pass_rate；passed_count 拒绝 bool / 负数 / 越界
+    with pytest.raises(ValueError, match="sample_size == 0"):
+        EvalSetSummary("diag", 0.0, 0)
+    with pytest.raises(ValueError, match="sample_size == 0"):
+        EvalSetSummary("diag", 0.5, 0, None)
+    for bad_passed in (True, False, -1, 6):
+        with pytest.raises(ValueError, match="passed_count"):
+            EvalSetSummary("diag", 0.5, 5, passed_count=bad_passed)
+
+    # 绕过 __post_init__ 注入越界 passed_count 或空集非空 pass_rate 仍被 evaluate 拦截
+    tampered_count = EvalSetSummary("diag", 0.5, 5, passed_count=2)
+    object.__setattr__(tampered_count, "passed_count", 99)
+    with pytest.raises(ValueError, match="passed_count"):
+        gate.evaluate(
+            baseline_diag=tampered_count,
+            candidate_diag=EvalSetSummary("diag", 0.8, 5),
+            baseline_regression=EvalSetSummary("regression", 0.9, 10),
+            candidate_regression=EvalSetSummary("regression", 0.9, 10),
+            baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+            candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+        )
+
+    tampered_empty = EvalSetSummary("diag", None, 0)
+    object.__setattr__(tampered_empty, "pass_rate", 0.0)
+    with pytest.raises(ValueError, match="sample_size == 0"):
+        gate.evaluate(
+            baseline_diag=tampered_empty,
+            candidate_diag=EvalSetSummary("diag", 0.8, 5),
+            baseline_regression=EvalSetSummary("regression", 0.9, 10),
+            candidate_regression=EvalSetSummary("regression", 0.9, 10),
+            baseline_holdout=EvalSetSummary("holdout", 0.8, 12),
+            candidate_holdout=EvalSetSummary("holdout", 0.8, 12),
+        )
+
+    # from_suite_report 与 from_baseline 空集返回 pass_rate=None, passed_count=None
+    class _EmptyReport:
+        total = 0
+        passed = 0
+
+    s_empty_rep = EvalSetSummary.from_suite_report("diag", _EmptyReport())
+    assert s_empty_rep.sample_size == 0 and s_empty_rep.pass_rate is None and s_empty_rep.passed_count is None
+    s_empty_base = EvalSetSummary.from_baseline("regression", {"summary": {"cases": 0, "passed": 0}})
+    assert s_empty_base.sample_size == 0 and s_empty_base.pass_rate is None and s_empty_base.passed_count is None
+    s_empty_missing = EvalSetSummary.from_baseline("holdout", {})
+    assert (
+        s_empty_missing.sample_size == 0
+        and s_empty_missing.pass_rate is None
+        and s_empty_missing.passed_count is None
+    )
 
     # 绕过 __post_init__ 注入非法 None 仍被 evaluate 二次校验拦截
     tampered_none = EvalSetSummary("diag", 0.5, 5, passed_count=2)
