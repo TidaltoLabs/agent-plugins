@@ -66,10 +66,17 @@ class RemoteSseSingleTurnTransport:
     def __init__(self, transport: Any) -> None:
         self._transport = transport
 
+    def _attr(self, public: str, legacy_private: str) -> Any:
+        """优先读取 `RemoteHttpSseEvalTransport` 公开窄属性，兼容旧版鸭子类型桩。"""
+        if hasattr(self._transport, public):
+            return getattr(self._transport, public)
+        return getattr(self._transport, legacy_private, None)
+
     @property
     def stream_path(self) -> str | None:
         """返回底层远端 SSE 传输配置的流式端点路径（兼容旧调用方只读探测）。"""
-        return getattr(self._transport, "_stream_path", None)
+        val = self._attr("stream_path", "_stream_path")
+        return str(val) if isinstance(val, str) else None
 
     async def run_case(self, case: EvalCase) -> SingleTurnEvalOutcome:
         """向远端 SSE 服务发起单轮评测请求并采集事件帧与遥测。"""
@@ -92,12 +99,12 @@ class RemoteSseSingleTurnTransport:
         rich_buf = RichTelemetryBuffer()
         llm_calls_counted = 0
 
-        base_url: str = self._transport._base_url
-        stream_path: str = self._transport._stream_path
-        start_run_path: str | None = self._transport._start_run_path
-        stream_run_path: str | None = self._transport._stream_run_path
-        run_id_extractor = self._transport._run_id_extractor
-        session = self._transport._session
+        base_url: str = self._attr("base_url", "_base_url")
+        stream_path: str = self._attr("stream_path", "_stream_path")
+        start_run_path: str | None = self._attr("start_run_path", "_start_run_path")
+        stream_run_path: str | None = self._attr("stream_run_path", "_stream_run_path")
+        run_id_extractor = self._attr("run_id_extractor", "_run_id_extractor")
+        session = self._attr("session", "_session")
 
         body = {
             "message": case.prompt,

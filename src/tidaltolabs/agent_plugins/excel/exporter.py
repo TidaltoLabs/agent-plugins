@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import logging
 import os
 import tempfile
 import uuid
@@ -51,6 +52,7 @@ TabularBatchFetcher = Callable[
 ]
 
 _SYNC_BATCH_SIZE = 256
+logger = logging.getLogger(__name__)
 
 
 def _pull_sync_batch(sync_it: Iterator[Sequence[Any]], batch_size: int) -> list[Sequence[Any]]:
@@ -304,7 +306,16 @@ class ExcelExportExecutor:
                 summary = await asyncio.to_thread(writer.close, truncated=truncated)
         except BaseException:
             if writer is not None:
-                await asyncio.shield(asyncio.to_thread(writer.abort))
+                abort_fn = getattr(writer, "abort", None)
+                if callable(abort_fn):
+                    try:
+                        await asyncio.shield(asyncio.to_thread(abort_fn))
+                    except Exception as abort_exc:
+                        logger.warning(
+                            "[agent_plugins.excel] 导出写入器 abort() 执行异常: %s",
+                            type(abort_exc).__name__,
+                            exc_info=True,
+                        )
             if tmp_path is not None:
                 await asyncio.shield(asyncio.to_thread(tmp_path.unlink, True))
             raise

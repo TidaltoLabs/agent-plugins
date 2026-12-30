@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -10,14 +11,25 @@ from typing import Any, Protocol, runtime_checkable
 _UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\x00]+')
 
 
-def fallback_normalize_pdf_filename(source_file_name: str | None, fallback_title: str | None = None) -> str:
-    """在未安装 `tidaltolabs-morphdoc` 时，将源文件名或标题清洗为安全的 `.pdf` 文件名。"""
-    raw = str(source_file_name or "").strip() or str(fallback_title or "").strip() or "document"
-    cleaned = _UNSAFE_FILENAME_RE.sub("_", raw).replace("..", "_").strip(" ._")
+def _sanitize_filename_stem(raw: str | None) -> str:
+    """过滤非法字符及 Unicode 控制/格式（含 Bidi）字符并剥离尾随扩展名。"""
+    if raw is None:
+        return ""
+    replaced = _UNSAFE_FILENAME_RE.sub("_", str(raw))
+    filtered = "".join(ch for ch in replaced if unicodedata.category(ch) not in ("Cc", "Cf"))
+    cleaned = filtered.replace("..", "_").strip(" ._")
     if cleaned.lower().endswith(".pdf"):
         cleaned = cleaned[:-4].strip(" ._")
     elif cleaned.lower().endswith(".md"):
         cleaned = cleaned[:-3].strip(" ._")
+    return cleaned
+
+
+def fallback_normalize_pdf_filename(source_file_name: str | None, fallback_title: str | None = None) -> str:
+    """在未安装 `tidaltolabs-morphdoc` 时，将源文件名或标题清洗为安全的 `.pdf` 文件名。"""
+    cleaned = _sanitize_filename_stem(source_file_name)
+    if not cleaned:
+        cleaned = _sanitize_filename_stem(fallback_title)
     if not cleaned:
         cleaned = "document"
     return f"{cleaned}.pdf"

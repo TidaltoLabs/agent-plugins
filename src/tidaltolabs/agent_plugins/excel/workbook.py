@@ -579,7 +579,7 @@ class StreamingDualSheetWorkbookWriter:
                 end_pos = self._output_stream.seek(0, io.SEEK_END)
                 byte_size = int(end_pos)
                 self._output_stream.seek(cur_pos)
-            except (OSError, ValueError, io.UnsupportedOperation):
+            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
                 byte_size = None
         return ExportArtifactMeta(
             row_count=int(summary.get("rowCount", self._total_rows)),

@@ -150,3 +150,60 @@ def test_agent_eval_zero_agent_runtime_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr={proc.stderr}"
+
+
+async def test_remote_sse_single_turn_transport_uses_public_properties() -> None:
+    """P2-1：`RemoteHttpSseEvalTransport` 暴露公开窄属性，`RemoteSseSingleTurnTransport` 不依赖私有字段。"""
+    from tidaltolabs.agent_protocol import ContentDeltaPayload, DonePayload, SseEventFrame
+
+    from tidaltolabs.agent_eval import RemoteHttpSseEvalTransport, RemoteSseTransportConfig
+
+    def _sse_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                "event: content_delta\ndata: {\"seq\":1,\"delta\":\"ok\"}\n\n"
+                "event: done\ndata: {\"seq\":2,\"finishReason\":\"stop\"}\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    raw_transport = RemoteHttpSseEvalTransport(
+        "http://eval.local",
+        config=RemoteSseTransportConfig(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_sse_handler))
+        ),
+    )
+    assert raw_transport.base_url == "http://eval.local"
+    assert raw_transport.stream_path == "/runs/stream"
+    assert raw_transport.start_run_path is None
+    assert raw_transport.stream_run_path is None
+    assert raw_transport.run_id_extractor is None
+    assert raw_transport.session is not None
+
+    # 仅暴露公开属性（无任何 _base_url / _session 私有字段）的对象亦可驱动单轮采集
+    class _PublicOnlySession:
+        async def stream_sse(self, _method: str, _url: str, *, json_body: object = None, on_frame: object) -> int:
+            _ = json_body
+            assert callable(on_frame)
+            on_frame(SseEventFrame(seq=1, event="content_delta", payload=ContentDeltaPayload(seq=1, delta="pub")))
+            on_frame(SseEventFrame(seq=2, event="done", payload=DonePayload(seq=2, finish_reason="stop")))
+            return 200
+
+    class _PublicOnlyTransport:
+        base_url = "http://pub.local"
+        stream_path = "/v2/stream"
+        start_run_path = None
+        stream_run_path = None
+        run_id_extractor = None
+        session = _PublicOnlySession()
+
+        async def aclose(self) -> None:
+            return None
+
+    adapter = RemoteSseSingleTurnTransport(_PublicOnlyTransport())
+    assert adapter.stream_path == "/v2/stream"
+    outcome = await adapter.run_case(EvalCase(case_id="pub1", prompt="hi"))
+    assert outcome.full_text == "pub"
+    assert outcome.finish_reason == "stop"
+    await raw_transport.aclose()

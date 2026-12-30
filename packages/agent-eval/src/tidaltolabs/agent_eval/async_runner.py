@@ -324,6 +324,36 @@ class RemoteHttpSseEvalTransport:
         self._cleanup_callback = cfg.cleanup_callback
         self._leak_detector = cfg.leak_detector
 
+    @property
+    def base_url(self) -> str:
+        """远端服务根地址（已去除末尾斜杠）。"""
+        return self._base_url
+
+    @property
+    def stream_path(self) -> str:
+        """单段式 SSE 流式端点路径。"""
+        return self._stream_path
+
+    @property
+    def start_run_path(self) -> str | None:
+        """两段式运行启动端点路径（未启用时为 `None`）。"""
+        return self._start_run_path
+
+    @property
+    def stream_run_path(self) -> str | None:
+        """两段式运行 SSE 订阅端点路径模板（未启用时为 `None`）。"""
+        return self._stream_run_path
+
+    @property
+    def run_id_extractor(self) -> Callable[[Mapping[str, Any]], str] | None:
+        """两段式运行 `run_id` 提取回调。"""
+        return self._run_id_extractor
+
+    @property
+    def session(self) -> HttpSseSession:
+        """底层复用的 HTTP/SSE 会话对象。"""
+        return self._session
+
     async def aclose(self) -> None:
         """释放内部自建的 HTTP 连接池。"""
         await self._session.aclose()

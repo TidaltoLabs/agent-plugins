@@ -125,6 +125,11 @@ def test_pdf_port_runtime_checkable_and_dto_parity() -> None:
     assert fallback_normalize_pdf_filename("a/b:c.md", fallback_title="t") == "a_b_c.pdf"
     assert fallback_normalize_pdf_filename(None, fallback_title="季度报告.pdf") == "季度报告.pdf"
     assert fallback_normalize_pdf_filename("..", fallback_title="   ") == "document.pdf"
+    # P1-6: 过滤 Unicode Cc/Cf（含 Bidi U+202E）并在源名清洗为空时回退 fallback_title
+    assert fallback_normalize_pdf_filename("bad\x01\x1f\u202ename.pdf", fallback_title="t") == "badname.pdf"
+    assert fallback_normalize_pdf_filename("../../", fallback_title="My Report") == "My Report.pdf"
+    assert fallback_normalize_pdf_filename("...", fallback_title="My Report") == "My Report.pdf"
+    assert fallback_normalize_pdf_filename("\x01\u202e", fallback_title="备用标题") == "备用标题.pdf"
 
 
 async def test_in_memory_pdf_renderer_and_executors_without_morphdoc(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,6 +349,25 @@ def test_excel_port_meta_and_streaming_writer(tmp_path: Path) -> None:
     wrap_meta = wb_wrap.finalize()
     assert wrap_meta.byte_size is not None and wrap_meta.byte_size > 0
 
+    # P1-5: 无 tell()/seek() 属性的纯只写流不得抛 AttributeError
+    class _WriteOnlyNoSeekStream:
+        def __init__(self) -> None:
+            self._buf = io.BytesIO()
+
+        def write(self, data: bytes) -> int:
+            return self._buf.write(data)
+
+        def flush(self) -> None:
+            self._buf.flush()
+
+    wo = _WriteOnlyNoSeekStream()
+    wb_wo = StreamingDualSheetWorkbookWriter(wo, display_headers=("A",), raw_headers=("a",))  # type: ignore[arg-type]
+    wb_wo.write_row(("ok",))
+    wo_meta = wb_wo.finalize()
+    assert wo_meta.row_count == 1
+    assert wo_meta.byte_size is None
+    assert wo._buf.getvalue().startswith(b"PK")
+
 
 async def test_excel_executor_custom_writer_factory() -> None:
     captured: list[InMemoryTabularExportWriter] = []
@@ -398,6 +422,55 @@ async def test_excel_executor_custom_writer_factory() -> None:
     art2 = await legacy_exec.run("xls_2", {"title": "旧写入器"}, _make_ctx(), _progress)
     assert legacy_closed == [True]
     assert art2.summary_payload["rowCount"] == 2
+
+
+async def test_excel_executor_abort_missing_or_failing_preserves_error_and_cleans_tmp(tmp_path: Path) -> None:
+    """P1-4：自定义 writer 缺失 abort() 或 abort() 抛错时不得掩盖原异常且必须删除临时文件。"""
+
+    async def _fetcher(_payload: dict[str, Any], _ctx: AgentContext) -> tuple[list[str], list[list[Any]]]:
+        return ["id"], [[1]]
+
+    async def _progress(_stage: str, _pct: int, _msg: str) -> None:
+        return None
+
+    class _NoAbortWriter:
+        def __init__(self, dest: Any, **kwargs: Any) -> None:
+            _ = (dest, kwargs)
+
+        def write_rows(self, rows: Any) -> int:
+            _ = rows
+            raise RuntimeError("REAL_ERROR")
+
+        def finalize(self, *, truncated: bool = False) -> ExportArtifactMeta:
+            return ExportArtifactMeta(row_count=0, truncated=truncated)
+
+    no_abort_dir = tmp_path / "no_abort"
+    exec_no_abort = ExcelExportExecutor(
+        _fetcher,
+        write=ExcelWriteConfig(spool_to_disk=True, temp_dir=no_abort_dir),
+        writer_factory=_NoAbortWriter,
+    )
+    with pytest.raises(RuntimeError, match="REAL_ERROR"):
+        await exec_no_abort.run("xls_no_abort", {"title": "t"}, _make_ctx(), _progress)
+    assert list(no_abort_dir.glob("*.xlsx")) == []
+
+    abort_called: list[bool] = []
+
+    class _BoomAbortWriter(_NoAbortWriter):
+        def abort(self) -> None:
+            abort_called.append(True)
+            raise RuntimeError("ABORT_FAIL")
+
+    boom_abort_dir = tmp_path / "boom_abort"
+    exec_boom_abort = ExcelExportExecutor(
+        _fetcher,
+        write=ExcelWriteConfig(spool_to_disk=True, temp_dir=boom_abort_dir),
+        writer_factory=_BoomAbortWriter,
+    )
+    with pytest.raises(RuntimeError, match="REAL_ERROR"):
+        await exec_boom_abort.run("xls_boom_abort", {"title": "t"}, _make_ctx(), _progress)
+    assert abort_called == [True]
+    assert list(boom_abort_dir.glob("*.xlsx")) == []
 
 
 def test_excel_ports_and_package_zero_agent_runtime_import() -> None:
