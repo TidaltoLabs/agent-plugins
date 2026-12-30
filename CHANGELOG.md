@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.4.1] - 2026-12-30
+
+### 修复与边界加固
+- **`tidaltolabs-agent-eval`（F2 & R13 P2-1）**：
+  - `EvalSetSummary.pass_rate` 调整为 `float | None`，`GateStatus` 新增 `reject_ungraded`；任一评估集存在未评分项或 `pass_rate` 为 `None` 时严格 Fail-Closed 阻断（仅 ungraded 返回 `reject_ungraded`，并存其他失败返回 `reject_multiple`），对应 `delta` 保持 `None`（`to_markdown()` 渲染为 `N/A`，`to_dict()` 保留 `None`）。
+  - 修复 R13 P2-1：`EvalSetSummary.from_suite_report` 与 `from_baseline` 在 `total == 0` / `cases == 0` 时统一返回 `pass_rate=None`、`passed_count=None`（严守 `None != 0`）；`_validate_pass_rate` 补齐 `passed_count` 合法性校验（拒绝 `bool`、负数与越界值），并禁止 `sample_size == 0` 时传入非空 `pass_rate`。
+  - 清理 `runmark.py` 重复的 `RUNMARK_SCHEMA_VERSION = 1` 定义。
+- **版本与依赖同步**：双包（`tidaltolabs-agent-plugins` 与 `tidaltolabs-agent-eval`）锁步升版至 `1.4.1`，全部跨仓 `tidaltolabs-agent-*` / `tidaltolabs-safe-sql` 依赖下界统一对齐至 `>=1.4.1,<2.0`。
+
 ## [1.4.0] - 2026-12-30
 
 ### 新增与修复
